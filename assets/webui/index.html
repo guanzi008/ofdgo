@@ -65,13 +65,13 @@
 				</div>
 				<div class="tool-group">
 					<label class="toolbar-select"><select id="exportFormat" class="format-select" title="导出格式" disabled></select><span id="formatValue"></span></label>
-					<label class="toolbar-select"><select id="imageDPI" class="format-select" title="输出精度" disabled>
+					<label class="toolbar-select"><select id="imageDPI" class="format-select" title="输出精度：300 DPI" disabled>
 						<option value="96">96 DPI</option>
 						<option value="150">150 DPI</option>
 						<option value="300" selected>300 DPI</option>
 						<option value="600">600 DPI</option>
 					</select><span id="dpiValue">300</span></label>
-					<label class="toolbar-select"><select id="outputCompression" class="format-select" title="压缩模式" disabled><option value="0">原始</option><option value="1">无损</option><option value="2">轻压</option><option value="3">均衡</option><option value="4">强压</option></select><span id="compressionValue" data-short="原">原始</span></label>
+					<label class="toolbar-select"><select id="outputCompression" class="format-select" title="压缩模式：原始" disabled><option value="0">原始</option><option value="1">无损</option><option value="2">轻压</option><option value="3">均衡</option><option value="4">强压</option></select><span id="compressionValue" data-short="原">原始</span></label>
 					<button id="exportPageButton" class="button" type="button" data-short="单" disabled>单页</button>
 					<button id="exportButton" class="button" type="button" data-short="多" disabled>文档</button>
 				</div>
@@ -222,7 +222,7 @@
 				<h2 id="convertTitle" class="form-title">批量转换<span id="convertCount"></span></h2>
 				<input id="convertInput" class="file-input" type="file" accept=".pdf,.ofd" multiple>
 				<div class="convert-table"><table><thead><tr><th scope="col">文件</th><th scope="col">页码</th><th scope="col">格式</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead><tbody id="convertList"></tbody></table><div id="convertEmpty" class="convert-empty">暂无文件</div></div>
-				<div class="convert-progress"><progress id="convertProgress" max="1" value="0"></progress><div id="convertStatus"></div></div>
+				<div class="convert-progress"><div id="convertProgress" class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="1" aria-valuenow="0"><div id="convertProgressBar" class="progress-bar"></div></div><div id="convertStatus"></div></div>
 				<div class="form-actions">
 					<button id="convertAdd" class="button" type="button">添加</button><button id="convertClear" class="button" type="button">清空</button>
 					<div class="convert-options">

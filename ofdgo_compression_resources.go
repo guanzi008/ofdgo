@@ -133,7 +133,8 @@ func resourceFontUsage(ctx context.Context, resources []string, scoped map[strin
 			location := editorResourceLocation(name, root.attr("BaseLoc"), value)
 			alternate := cleanPackagePath(resolveResourcePath(name, root.attr("BaseLoc"), value))
 			id, charset := editorResourceID(font.attr("ID")), font.attr("Charset")
-			unsafe := id == "" || charset != "" && !strings.EqualFold(charset, "unicode") || location != alternate
+			usage := refs.fonts[id]
+			unsafe := refs.fontUnsafe || id == "" || charset != "" && !strings.EqualFold(charset, "unicode") || location != alternate || refs.ids[id] && usage == nil
 			for i, path := range [2]string{location, alternate} {
 				if i == 1 && path == location {
 					continue
@@ -141,7 +142,7 @@ func resourceFontUsage(ctx context.Context, resources []string, scoped map[strin
 				if result[path] == nil {
 					result[path] = newEditorFontUsage()
 				}
-				result[path].merge(refs.fonts[id], unsafe)
+				result[path].merge(usage, unsafe)
 			}
 		}
 		for media := range editorResourceNodes(root, "MultiMedias", "MultiMedia") {
@@ -293,6 +294,13 @@ func (e *Editor) compressResourceParts(parts map[string][]byte, reader *Reader, 
 // 入参: parts 输出改动, reader 原包, removed 已移除条目, generated 本次自产页面及引用
 // 返回: error 读取或取消错误
 func (e *Editor) compressResourceReferences(parts map[string][]byte, reader *Reader, removed map[string]bool, generated map[string]editorGeneratedReferences) error {
+	return e.compressResourceReferencesWithConverged(parts, reader, removed, generated, nil)
+}
+
+// compressResourceReferencesWithConverged 优化资源并记录已成功裁剪收敛的字体哈希
+// 入参: parts 输出改动, reader 原包, removed 已移除条目, generated 本次自产页面及引用, converged 已裁剪字体哈希输出集合，可为nil
+// 返回: error 读取或取消错误
+func (e *Editor) compressResourceReferencesWithConverged(parts map[string][]byte, reader *Reader, removed map[string]bool, generated map[string]editorGeneratedReferences, converged map[[32]byte]bool) error {
 	if e.output == nil || e.output.options.Mode == CompressionUnchanged || e.output.protected {
 		return nil
 	}
@@ -436,9 +444,20 @@ func (e *Editor) compressResourceReferences(parts map[string][]byte, reader *Rea
 	}
 	aliases := make(map[string]string)
 	locations := maps.Clone(actual)
-	reserved := make(map[string]bool, len(actual))
+	reserved := make(map[string]bool, len(actual)+len(removed)+len(parts))
 	for key := range actual {
-		reserved[key] = true
+		reserved[cleanPackagePath(key)] = true
+	}
+	for name := range removed {
+		reserved[cleanPackagePath(name)] = true
+	}
+	if reader != nil {
+		for name := range reader.fileNames {
+			reserved[cleanPackagePath(name)] = true
+		}
+	}
+	for name := range parts {
+		reserved[cleanPackagePath(name)] = true
 	}
 	formats := make(map[string]string)
 	seen := make(map[resourceScope]map[[32]byte]string)
@@ -547,6 +566,9 @@ func (e *Editor) compressResourceReferences(parts map[string][]byte, reader *Rea
 					data = candidate
 					parts[actual[key]] = data
 					source.key.hash = sha256.Sum256(data)
+					if converged != nil {
+						converged[source.key.hash] = true
+					}
 				}
 			}
 			if role == "MediaFile" && optimizable {
@@ -596,10 +618,10 @@ func (e *Editor) compressResourceReferences(parts map[string][]byte, reader *Rea
 							}
 							stem := strings.TrimSuffix(actual[key], ext)
 							name := stem + suffix
-							for n := 1; reserved[name]; n++ {
+							for n := 1; reserved[cleanPackagePath(name)]; n++ {
 								name = fmt.Sprintf("%s-%d%s", stem, n, suffix)
 							}
-							reserved[name] = true
+							reserved[cleanPackagePath(name)] = true
 							locations[key] = name
 							parts[name] = data
 							delete(parts, actual[key])
@@ -616,9 +638,7 @@ func (e *Editor) compressResourceReferences(parts map[string][]byte, reader *Rea
 			if first, ok := seen[scope][hash]; ok {
 				aliases[key] = first
 				removed[key] = true
-				if locations[key] != actual[key] {
-					delete(parts, locations[key])
-				}
+				delete(parts, locations[key])
 			} else {
 				seen[scope][hash] = key
 			}

@@ -42,6 +42,7 @@ type editorResourceRefs struct {
 	ids            map[string]bool
 	files          map[string]bool
 	fonts          map[string]*editorFontUsage
+	definedIDs     map[string]int
 	versions       map[string]bool
 	documents      map[string]bool
 	roles          map[string]int
@@ -413,14 +414,22 @@ func (r *editorResourceRefs) reference(name, base, key, value string, resource b
 // 入参: parts 输出条目, reader 原包，可为空, progress 保存进度回调, generated 自产引用, retired 待移除附件
 // 返回: map[string]bool 可移除条目, error 读取或取消错误
 func (e *Editor) compactResourceReferences(parts map[string][]byte, reader *Reader, progress editorProgress, generated map[string]editorGeneratedReferences, retired map[string]bool) (map[string]bool, error) {
+	prune := e.output != nil && e.output.options.Mode != CompressionUnchanged
+	return e.compactResourceReferencesWithPrune(parts, reader, progress, generated, retired, prune)
+}
+
+// compactResourceReferencesWithPrune 按指定裁剪模式清理输出资源引用与重复配置文件
+// 入参: parts 输出条目, reader 原包，可为空, progress 保存进度回调, generated 自产引用, retired 待移除附件, prune 是否启用压缩期资源裁剪与配置合并
+// 返回: map[string]bool 可移除条目, error 读取或取消错误
+func (e *Editor) compactResourceReferencesWithPrune(parts map[string][]byte, reader *Reader, progress editorProgress, generated map[string]editorGeneratedReferences, retired map[string]bool, prune bool) (map[string]bool, error) {
 	multiple := reader != nil && reader.DocumentCount() > 1
 	currentVersioned := reader != nil && reader.currentVersioned()
 	packageVersioned := reader != nil && reader.packageVersioned()
-	prune := e.output != nil && e.output.options.Mode != CompressionUnchanged
 	if e.output != nil && e.output.protected {
 		return nil, nil
 	}
-	if !multiple && len(parts) == 0 && len(retired) == 0 && e.revision == 0 && (e.output == nil || e.output.options.Mode == CompressionUnchanged) {
+	needsCompaction := e.source != nil && e.source.mayShrinkResources || readerHasUncompactedFonts(reader)
+	if !multiple && len(parts) == 0 && len(retired) == 0 && e.revision == 0 && !prune && !needsCompaction {
 		return nil, nil
 	}
 	if !multiple && !currentVersioned && !prune && len(retired) == 0 && e.canSkipResourceCompaction(reader) {
@@ -622,7 +631,7 @@ func (e *Editor) compactResourceReferences(parts map[string][]byte, reader *Read
 							usage = usageRefs.fonts[id]
 						}
 						charset := node.attr("Charset")
-						unsafe := preserved || refs.fontUnsafe || protectedFiles[location] || protectedFiles[alternate] || id == "" || charset != "" && !strings.EqualFold(charset, "unicode") || location != alternate
+						unsafe := preserved || refs.fontUnsafe || protectedFiles[location] || protectedFiles[alternate] || id == "" || charset != "" && !strings.EqualFold(charset, "unicode") || location != alternate || usageRefs.definedIDs[id] > 1
 						for _, file := range []string{location, alternate} {
 							if fontFiles[file] == nil {
 								fontFiles[file] = newEditorFontUsage()
@@ -731,7 +740,7 @@ func (s *editorSource) recordAppendOnlyFiles(files map[string][]byte) {
 // 入参: reader 原包阅读器
 // 返回: bool 是否允许短路跳过全包资源重扫
 func (e *Editor) canSkipResourceCompaction(reader *Reader) bool {
-	if e.source == nil || reader == nil || e.source.mayShrinkResources {
+	if e.source == nil || reader == nil || e.source.mayShrinkResources || readerHasUncompactedFonts(reader) {
 		return false
 	}
 	if len(e.removedPages) != 0 || len(e.source.retiredAttachments) != 0 || len(e.source.removedAttachments) != 0 {

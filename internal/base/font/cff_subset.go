@@ -21,7 +21,7 @@ import (
 	"slices"
 )
 
-// subsetCFFFont 裁剪CFF字体，保留组合组件和度量，按需重排字形并在保留编号时维护排版表
+// subsetCFFFont 裁剪CFF字体，保留组合组件、度量和原字形编号，并在需要时维护排版表
 // 入参: sfnt 已解析字体, glyphs 使用的字形, preserve 是否保留原字形编号
 // 返回: []byte 字体子集, error 裁剪错误
 func subsetCFFFont(sfnt *SFNT, glyphs []uint16, preserve bool) ([]byte, error) {
@@ -32,25 +32,13 @@ func subsetCFFFont(sfnt *SFNT, glyphs []uint16, preserve bool) ([]byte, error) {
 		}
 		keep[gid] = true
 	}
-	if !preserve {
-		if compact, ids, err := compactCFFDirect(sfnt.Tables["CFF "], int(sfnt.NumGlyphs()), keep); err == nil {
-			if result, err := compactCFFTables(sfnt, compact, ids, nil, nil); err == nil {
-				return result, nil
-			}
-		}
-	}
 	retainLayout := false
 	if preserve {
 		retainLayout = retainSFNTSubstitutions(sfnt.Tables["GSUB"], keep, sfnt.NumGlyphs())
 	}
 	data, err := subsetCFFCharstrings(sfnt.Tables["CFF "], keep)
 	if err != nil {
-		return bytes.Clone(sfnt.Write()), nil
-	}
-	if !preserve {
-		if compact, ids, err := compactCFFGlyphs(data, keep); err == nil {
-			return compactCFFTables(sfnt, compact, ids, nil, nil)
-		}
+		return sfnt.Write(), nil
 	}
 	tables := maps.Clone(sfnt.Tables)
 	tables["CFF "] = data
@@ -75,7 +63,7 @@ func subsetCFFFont(sfnt *SFNT, glyphs []uint16, preserve bool) ([]byte, error) {
 // 返回: []byte 重建的CFF数据, error 结构或依赖错误
 func subsetCFFCharstrings(data []byte, keep map[uint16]bool) ([]byte, error) {
 	font, err := readType2Font(data)
-	if err != nil {
+	if err != nil || font.cid {
 		cid, err := readCIDSubsetFont(data)
 		if err != nil {
 			return nil, err
@@ -185,7 +173,7 @@ func subsetType2Programs(fonts []*type2Font, selects []int, keep map[uint16]bool
 		}
 		font := fonts[fd]
 		steps := 0
-		state := type2State{font: font, args: stack[:0], width: font.def, widthOnly: true, seed: font.seed + uint64(gid), steps: &steps, dependencies: keep}
+		state := type2State{font: font, args: stack[:0], width: font.def, widthOnly: true, seed: font.seed + uint64(gid), steps: &steps}
 		if _, err := state.run(normalized, 0); err != nil {
 			return nil, err
 		}
@@ -262,7 +250,7 @@ func rebuildNamedCFF(data []byte, font *type2Font, chars [][]byte, ids []uint16,
 	}
 	for op := range dict {
 		switch op {
-		case 0, 1, 2, 3, 4, 5, 13, 14, 15, 16, 17, 18, 1200, 1201, 1202, 1203, 1204, 1205, 1206, 1207, 1208, 1222, 1223:
+		case 0, 1, 2, 3, 4, 5, 13, 14, 15, 16, 17, 18, 1200, 1201, 1202, 1203, 1204, 1205, 1206, 1207, 1208, 1221, 1222, 1223:
 		default:
 			return nil, fmt.Errorf("unsupported CFF top operator %d", op)
 		}
