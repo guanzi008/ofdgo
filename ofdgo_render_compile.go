@@ -29,6 +29,12 @@ const maxPatternTiles = 262144
 // OFDCompiler 使用库自有页面语义，字体和几何操作交给当前后端配置
 type OFDCompiler struct{}
 
+// pdfPageScopeNode 链式驻留页面局部资源作用域序列，确保多页并发缓存隔离且不被回收复用
+type pdfPageScopeNode struct {
+	res  *parsedRes
+	prev *pdfPageScopeNode
+}
+
 // semanticStyle 保存已继承的路径颜色、页面描边参数与对象局部描边参数
 type semanticStyle struct {
 	fill, stroke *FillColor
@@ -58,7 +64,7 @@ func newSemanticCompiler(r *Renderer) (*semanticCompiler, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &semanticCompiler{renderer: r, geometry: geometry, patterns: resourceCache[patternCellKey, []RasterCommand](r.reader.resources, 8<<20)}, nil
+	return &semanticCompiler{renderer: r, geometry: geometry, patterns: newRenderCache[patternCellKey, []RasterCommand](r.runtime(), 8<<20)}, nil
 }
 
 // paintVisible 判断画刷是否产生可见输出
@@ -160,7 +166,7 @@ func (OFDCompiler) CompilePage(ctx context.Context, r *Renderer, page *PageConte
 	r.pageContext = ctx
 	defer func() { r.pageContext = prevCtx }()
 	defer r.bindPageResources(page)()
-	box, err := r.GetPageBoxContext(ctx, page)
+	box, err := r.PageBoxContext(ctx, page)
 	if err != nil {
 		return nil, err
 	}
@@ -204,7 +210,7 @@ func (OFDCompiler) PageText(ctx context.Context, r *Renderer, page *PageContent)
 	r.pageContext = ctx
 	defer func() { r.pageContext = prevCtx }()
 	defer r.bindPageResources(page)()
-	if _, err := r.GetPageBoxContext(ctx, page); err != nil {
+	if _, err := r.PageBoxContext(ctx, page); err != nil {
 		return nil, err
 	}
 	c, err := newSemanticCompiler(r)
@@ -239,8 +245,15 @@ func (OFDCompiler) MeasureObject(ctx context.Context, r *Renderer, object Graphi
 		return ObjectMeasurement{}, err
 	}
 	boundary, ctm := editorGeometry(object)
-	if _, err := creationBox(boundary); err != nil {
+	box, err := ParseBox(boundary)
+	if err != nil {
 		return ObjectMeasurement{}, err
+	}
+	if !finite(box.X+box.W) || !finite(box.Y+box.H) {
+		return ObjectMeasurement{}, fmt.Errorf("boundary coordinates must be finite")
+	}
+	if box.W < 0 || box.H < 0 {
+		return ObjectMeasurement{}, fmt.Errorf("boundary dimensions must be non-negative")
 	}
 	if ctm != "" {
 		if _, err := creationNumbers(ctm, 6); err != nil {
@@ -530,7 +543,7 @@ func (c *semanticCompiler) objectStyle(object PathObject, defaults *DrawParam, l
 	style.localOptions.Width = c.renderer.localStrokeWidth(style.localOptions.Width, linear)
 	if scale := math.Sqrt(math.Abs(linear.a*linear.d - linear.b*linear.c)); scale > 0 {
 		style.options.Width *= scale
-		style.options.DashOffset, style.options.Dashes = scaleCanvasDash(style.options.DashOffset, style.options.Dashes, scale)
+		style.options.DashOffset, style.options.Dashes = scaleDashPattern(style.options.DashOffset, style.options.Dashes, scale)
 	} else if len(style.options.Dashes) > 0 {
 		style.options.Dashes = slices.Clone(style.options.Dashes)
 	}
@@ -538,10 +551,44 @@ func (c *semanticCompiler) objectStyle(object PathObject, defaults *DrawParam, l
 	return style
 }
 
-// scaleCanvasDash 在缩放前后按完整周期归约虚线偏移与间隔副本，避免放大矩阵导致相位溢出
+// normalizeDashPattern 按完整周期常数时间归约虚线偏移至非负半开区间
+// 入参: offset 虚线偏移, dashes 虚线间隔序列
+// 返回: float64 归约后的偏移, []float64 有效虚线间隔副本
+func normalizeDashPattern(offset float64, dashes []float64) (float64, []float64) {
+	if len(dashes) == 0 {
+		return 0, nil
+	}
+	total := 0.0
+	for _, d := range dashes {
+		if !finite(d) || d < 0 {
+			return 0, nil
+		}
+		total += d
+	}
+	if len(dashes)%2 == 1 {
+		total *= 2
+	}
+	if !finite(total) || total <= 0 {
+		return 0, nil
+	}
+	if !finite(offset) {
+		offset = 0
+	} else {
+		offset = math.Mod(offset, total)
+		if offset < 0 {
+			offset += total
+		}
+		if offset >= total || offset == 0 {
+			offset = 0
+		}
+	}
+	return offset, slices.Clone(dashes)
+}
+
+// scaleDashPattern 在缩放前后按完整周期归约虚线偏移与间隔副本，避免放大矩阵导致相位溢出
 // 入参: offset 虚线偏移, dashes 虚线间隔序列, scale 缩放因子
 // 返回: float64 缩放归约后的偏移, []float64 缩放后的虚线间隔副本
-func scaleCanvasDash(offset float64, dashes []float64, scale float64) (float64, []float64) {
+func scaleDashPattern(offset float64, dashes []float64, scale float64) (float64, []float64) {
 	if len(dashes) == 0 {
 		if finite(offset) {
 			return 0, nil
@@ -555,11 +602,11 @@ func scaleCanvasDash(offset float64, dashes []float64, scale float64) (float64, 
 		}
 		return offset, scaled
 	}
-	if normalizedOffset, scaled := normalizeCanvasDash(offset, dashes); len(scaled) > 0 {
+	if normalizedOffset, scaled := normalizeDashPattern(offset, dashes); len(scaled) > 0 {
 		for i := range scaled {
 			scaled[i] *= scale
 		}
-		return normalizeCanvasDash(normalizedOffset*scale, scaled)
+		return normalizeDashPattern(normalizedOffset*scale, scaled)
 	}
 	allZero := true
 	for _, d := range dashes {
@@ -692,11 +739,19 @@ func (c *semanticCompiler) textObject(object TextObject, state RenderState) erro
 	if !shouldFill && !shouldStroke && !needText {
 		return nil
 	}
-	positioned, err := c.renderer.positionText(object, state, c.textOnly && c.renderer.textContentOnly)
+	mode := textPosGlyphsOnly
+	if c.textOnly && c.renderer.textContentOnly {
+		mode = textPosContentOnly
+	} else if c.textOnly || (c.measure && !c.contours) {
+		mode = textPosMetricsOnly
+	} else if c.measure || needText {
+		mode = textPosFull
+	}
+	positioned, err := c.renderer.positionText(object, state, mode)
 	if err != nil {
 		return err
 	}
-	if !c.pattern && positioned.Run.Text != "" {
+	if needText && positioned.Run.Text != "" {
 		c.text.Runs = append(c.text.Runs, positioned.Run)
 	}
 	if c.textOnly || !shouldFill && !shouldStroke {

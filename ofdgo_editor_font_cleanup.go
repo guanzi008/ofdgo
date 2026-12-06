@@ -124,11 +124,11 @@ func (e *Editor) compactPackageFontsWithConverged(ctx context.Context, parts map
 			protectedFiles = merged
 		}
 	}
-	resources := e.runtimeResources
+	resources := e.runtime
 	if resources == nil {
-		resources = reader.resources
+		resources = reader.runtime
 	}
-	view := &Reader{zip: reader.zip, encrypted: reader.encryptedSource(), sourceFile: reader.sourceFile, files: maps.Clone(reader.files), documentIndex: reader.documentIndex, selectedVersion: cloneEditorData(reader.selectedVersion), resources: resources}
+	view := &Reader{zip: reader.zip, encrypted: reader.encryptedSource(), sourceFile: reader.sourceFile, files: maps.Clone(reader.files), documentIndex: reader.documentIndex, selectedVersion: cloneEditorData(reader.selectedVersion), runtime: resources, compatibility: reader.compatibility}
 	if view.files == nil {
 		view.files = make(map[string][]byte)
 	}
@@ -203,7 +203,7 @@ func (e *Editor) compactPackageFontsWithConverged(ctx context.Context, parts map
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				name := file.Location
+				name := view.resolvePackagePath(file.Location)
 				if seen[name] || removed[name] || protectedFiles[cleanPackagePath(name)] {
 					continue
 				}
@@ -239,7 +239,7 @@ func (e *Editor) compactPackageFontsWithConverged(ctx context.Context, parts map
 		if protectedFiles[cleanPackagePath(name)] {
 			continue
 		}
-		if !view.fileNames[name] {
+		if !view.hasPackageFile(name) {
 			removed[name] = true
 			delete(parts, name)
 		}
@@ -257,12 +257,13 @@ func (r *Reader) fontCleanupCandidate(ctx context.Context, name string) (bool, e
 	}
 	defer input.Close()
 	var size uint64
-	if data, ok := r.files[cleanPackagePath(name)]; ok {
+	actual := r.resolvePackagePath(name)
+	if data, ok := r.files[actual]; ok {
 		size = uint64(len(data))
-	} else if file, ok := r.packageFile(name); ok {
+	} else if file, ok := r.packageFile(actual); ok {
 		size = file.UncompressedSize64
 	} else if src := r.encryptedSource(); src != nil {
-		if entrySize, ok := src.size(name); ok {
+		if entrySize, ok := src.size(actual); ok {
 			size = entrySize
 		}
 	}
@@ -305,22 +306,32 @@ func (e *Editor) subsetPackageFonts(ctx context.Context, view *Reader, parts map
 	if err != nil || scoped == nil {
 		return err
 	}
+	actual, lower, ok := buildOutputPathIndex(names, view.compatibility.IgnorePathCase)
+	if !ok {
+		return nil
+	}
 	read := func(name string) ([]byte, error) { return view.readFileViewContext(ctx, name) }
-	usage, err := resourceFontUsage(ctx, resources, scoped, read)
+	usage, err := resourceFontUsageWithResolver(ctx, resources, scoped, read, func(p string) string { return resolveOutputPath(actual, lower, p) })
 	if err != nil {
 		return err
 	}
+	markUnsafe := func(name string) {
+		if font := usage[resolveOutputPath(actual, lower, name)]; font != nil {
+			font.unsafe = true
+		}
+		if font := usage[name]; font != nil {
+			font.unsafe = true
+		}
+	}
 	for _, source := range references {
 		for name := range source.files {
-			if font := usage[name]; font != nil && !source.versions[name] {
-				font.unsafe = true
+			if !source.versions[name] {
+				markUnsafe(name)
 			}
 		}
 		for _, definition := range source.definitions {
 			for name := range definition.files {
-				if font := usage[name]; font != nil {
-					font.unsafe = true
-				}
+				markUnsafe(name)
 			}
 		}
 	}

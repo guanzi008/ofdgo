@@ -18,7 +18,7 @@ const TAB_DISPLAY_OPTIONS = [["DocTitle", "文档标题"], ["FileName", "文件�
 const ZOOM_MODE_OPTIONS = [["Default", "默认"], ["FitWidth", "适宽"], ["FitHeight", "适高"], ["FitRect", "区域"], ["Custom", "比例"]];
 const INFO_FIELDS = ["docId", "title", "author", "subject", "abstract", "creationDate", "modDate", "docUsage", "cover", "creator", "creatorVersion"];
 const STATUS = {
-	ready: "选择 OFD、PDF 文件",
+	ready: "选择 OFD、PDF、XPS 文件",
 	opening: "正在打开文档",
 	engine: "正在准备引擎",
 	recovering: "正在恢复引擎",
@@ -41,11 +41,16 @@ const invoiceReferenceStandard = "http://www.ofdspec.org/2016";
 const createPaperSizes = { a4: [210, 297], a3: [297, 420], a5: [148, 210] };
 const sealPosition = Object.fromEntries(["Layer", "Stamp", "Image"].map(name => [name, document.querySelector(`#signPosition${name}`)]));
 const workspace = { tabs: [], active: null, sequence: 0, nextID: 0, switching: false, closing: false, objectClipboard: null, textClipboard: null, batchCredentials: null };
+let compatibilitySettings = loadCompatibilitySettings();
+let compatibilitySyncQueue = Promise.resolve();
 const busyControls = new Set();
 const credentialWaiters = [];
 const el = {
 	appearanceButton: document.querySelector("#appearanceButton"),
 	appearancePanel: document.querySelector("#appearancePanel"),
+	appearanceProgress: document.querySelector("#appearanceProgress"),
+	appearanceSpinner: document.querySelector("#appearanceSpinner"),
+	appearanceStatus: document.querySelector("#appearanceStatus"),
 	printButton: document.querySelector("#printButton"),
 	printPanel: document.querySelector("#printPanel"),
 	documentTitleBar: document.querySelector("#documentTitleBar"),
@@ -54,9 +59,22 @@ const el = {
 	aboutButton: document.querySelector("#aboutButton"),
 	aboutPanel: document.querySelector("#aboutPanel"),
 	aboutVersion: document.querySelector("#aboutVersion"),
+	compatibilitySection: document.querySelector("#compatibilitySection"),
+	compatibilityStampOpacity: document.querySelector("#compatibilityStampOpacity"),
 	associationSection: document.querySelector("#associationSection"),
 	associationCategory: document.querySelector("#associationCategory"),
-	associationMessage: document.querySelector("#associationMessage"),
+	printerSection: document.querySelector("#printerSection"),
+	printerCategory: document.querySelector("#printerCategory"),
+	printerNotice: document.querySelector("#printerNotice"),
+	printerState: document.querySelector("#printerState"),
+	printerSystemRow: document.querySelector("#printerSystemRow"),
+	printerSystemState: document.querySelector("#printerSystemState"),
+	printerInstallButton: document.querySelector("#printerInstallButton"),
+	printerUninstallButton: document.querySelector("#printerUninstallButton"),
+	printerListenAddr: document.querySelector("#printerListenAddr"),
+	printerLocalButton: document.querySelector("#printerLocalButton"),
+	printerAllButton: document.querySelector("#printerAllButton"),
+	printerOutputState: document.querySelector("#printerOutputState"),
 	signButton: document.querySelector("#signButton"),
 	signPanel: document.querySelector("#signPanel"),
 	signForm: document.querySelector("#signForm"),
@@ -792,8 +810,8 @@ function createDocumentState() {
 		ofdBytes: null,
 		sourceFile: null,
 		sourceHandle: null,
-		sourcePDF: false,
-		pdfComplete: false,
+		sourceFormat: "",
+		sourceComplete: false,
 		fileName: "ofdgo.ofd",
 		openSeq: 0,
 		sessionSeq: 0,
@@ -2295,6 +2313,11 @@ el.searchPrev.addEventListener("click", () => selectSearchMatch(Math.max(0, stat
 el.searchNext.addEventListener("click", () => selectSearchMatch(state.searchIndex + 1));
 el.searchPagePrev.addEventListener("click", () => changeSearchResultPage(-1));
 el.searchPageNext.addEventListener("click", () => changeSearchResultPage(1));
+document.addEventListener("selectstart", event => {
+	const target = event.target instanceof Element ? event.target : event.target?.parentElement;
+	const style = target && getComputedStyle(target);
+	if (!style || (style.userSelect || style.webkitUserSelect) !== "text") event.preventDefault();
+}, true);
 document.addEventListener("keydown", handleKeyDown);
 document.addEventListener("keydown", event => {
 	if (event.key === "Tab") el.viewerPanel.classList.add("keyboard-focus");
@@ -2509,10 +2532,11 @@ function handleKeyDown(event) {
 		if (!document.body.hasAttribute("data-busy") && !formDialogOpen()) exportFile(true, null, "ofd", event.shiftKey);
 		return;
 	}
-	if ((event.ctrlKey || event.metaKey) && !event.shiftKey && key.toLowerCase() === "a" && state.doc
-		&& (el.viewerPanel.contains(target) || state.editing && el.editorTools.contains(target)) && editorShortcutTarget(target)) {
+	if ((event.ctrlKey || event.metaKey) && !event.shiftKey && key.toLowerCase() === "a") {
+		const field = target.closest?.('input, textarea, [contenteditable]:not([contenteditable="false"])');
+		if (field && !field.matches('input:is([type="checkbox"], [type="radio"], [type="button"], [type="submit"], [type="reset"], [type="color"], [type="range"], [type="file"])')) return;
 		event.preventDefault();
-		if (!document.body.hasAttribute("data-busy") && !formDialogOpen()) {
+		if (state.doc && !document.body.hasAttribute("data-busy") && !formDialogOpen()) {
 			if (state.editing) canvasEditor.selectAll(state.pageIndex);
 			else selectDocumentText();
 		}
@@ -2652,20 +2676,64 @@ async function openAboutPanel() {
 	el.aboutVersion.textContent = `${day}-${match[2].slice(0, 7)}`;
 }
 
+const appearanceStatus = new Map();
+
+function activeAppearanceCategory() {
+	return el.appearancePanel.querySelector('[data-appearance-category][data-selected="true"]')?.dataset.appearanceCategory || "theme";
+}
+
+function renderAppearanceStatus() {
+	const entry = appearanceStatus.get(activeAppearanceCategory());
+	el.appearanceStatus.textContent = entry?.text || "";
+	el.appearanceSpinner.hidden = !entry?.busy;
+}
+
+function setAppearanceStatus(text = "", busy = false, category = activeAppearanceCategory(), persistent = false) {
+	if (text) appearanceStatus.set(category, { text, busy, persistent });
+	else appearanceStatus.delete(category);
+	if (category === activeAppearanceCategory()) renderAppearanceStatus();
+}
+
+function clearAppearanceIdleStatus() {
+	for (const [category, entry] of appearanceStatus) if (!entry.busy) appearanceStatus.delete(category);
+	renderAppearanceStatus();
+}
+
+function reportAppearanceError(error, category = activeAppearanceCategory()) {
+	if (el.appearancePanel.open) setAppearanceStatus(String(error?.message || error), false, category);
+	else showError(error, false);
+}
+
+function virtualPrinterStatusError(status = virtualPrinterState) {
+	return [status?.error, status?.system?.error].filter(Boolean).join("；");
+}
+
+function setVirtualPrinterStatus(message = "", status = virtualPrinterState) {
+	const fallback = virtualPrinterStatusError(status);
+	setAppearanceStatus(message || fallback, false, "printer", !message && Boolean(fallback));
+}
+
+function restoreAppearanceStatus(category) {
+	const entry = appearanceStatus.get(category);
+	if (!entry || entry.busy || entry.persistent) return;
+	const fallback = category === "printer" ? virtualPrinterStatusError() : "";
+	setAppearanceStatus(fallback, false, category, Boolean(fallback));
+}
+
 function selectAppearanceCategory(value) {
+	const previous = activeAppearanceCategory();
+	if (previous !== value) restoreAppearanceStatus(previous);
 	for (const button of el.appearancePanel.querySelectorAll("[data-appearance-category]")) button.dataset.selected = String(button.dataset.appearanceCategory === value);
 	for (const section of el.appearancePanel.querySelectorAll("[data-appearance-page]")) section.hidden = section.dataset.appearancePage !== value;
 	el.appearancePanel.querySelector(".appearance-content").scrollTop = 0;
+	renderAppearanceStatus();
 }
 
-async function refreshFileAssociations() {
+async function refreshFileAssociations(keepMessage = false) {
 	if (!nativeHost || el.associationSection.dataset.busy) return;
 	el.associationSection.dataset.busy = "true";
 	for (const control of el.associationSection.querySelectorAll("button")) control.disabled = true;
-	for (const label of el.associationSection.querySelectorAll(".association-state")) {
-		label.textContent = "查询中";
-		label.title = "";
-	}
+	for (const label of el.associationSection.querySelectorAll(".association-state")) label.textContent = "查询中";
 	try {
 		const states = await nativeHost.call("association.query", {});
 		el.associationCategory.hidden = !states.user.supported;
@@ -2673,19 +2741,20 @@ async function refreshFileAssociations() {
 			selectAppearanceCategory("theme");
 			if (el.appearancePanel.open) el.appearancePanel.querySelector('[data-appearance-category="theme"]').focus({preventScroll:true});
 		}
+		const errors = [];
 		for (const row of el.associationSection.querySelectorAll(".association-row")) {
 			const state = states[row.dataset.scope];
 			const label = row.querySelector(".association-state");
 			label.textContent = state.error || !state.writable ? "不可用" : state.complete ? "已注册" : state.registered ? "待更新" : "未注册";
-			label.title = state.error || "";
+			if (state.error) errors.push(`${row.firstElementChild.textContent}：${state.error}`);
 			row.querySelector('[data-action="register"]').disabled = !state.writable || !!state.error || state.complete;
 			row.querySelector('[data-action="remove"]').disabled = !state.writable || !!state.error || !state.registered;
 		}
+		if (!keepMessage) setAppearanceStatus(errors.join("；"), false, "association", true);
 	} catch (error) {
 		el.associationCategory.hidden = false;
 		for (const label of el.associationSection.querySelectorAll(".association-state")) label.textContent = "不可用";
-		el.associationMessage.textContent = `查询失败：${error.message}`;
-		el.associationMessage.hidden = false;
+		setAppearanceStatus(`查询失败：${error.message}`, false, "association", true);
 	} finally {
 		delete el.associationSection.dataset.busy;
 	}
@@ -2695,18 +2764,213 @@ async function changeFileAssociation(event) {
 	const button = event.target.closest("button[data-action]");
 	if (!nativeHost || !button || button.disabled || el.associationSection.dataset.busy) return;
 	const row = button.closest(".association-row");
+	const verb = button.dataset.action === "register" ? "注册" : "撤销";
+	let failed = false;
 	el.associationSection.dataset.busy = "true";
 	for (const control of el.associationSection.querySelectorAll("button")) control.disabled = true;
-	el.associationMessage.hidden = true;
-	row.querySelector(".association-state").textContent = button.dataset.action === "register" ? "注册中" : "撤销中";
+	row.querySelector(".association-state").textContent = `${verb}中`;
+	setAppearanceStatus(`正在${verb}文件关联`, true, "association");
 	try {
 		await nativeHost.call(`association.${button.dataset.action}`, {scope:row.dataset.scope});
 	} catch (error) {
-		el.associationMessage.textContent = `${row.firstElementChild.textContent}：${error.message}`;
-		el.associationMessage.hidden = false;
+		failed = true;
+		setAppearanceStatus(`${row.firstElementChild.textContent}：${error.message}`, false, "association");
 	} finally {
 		delete el.associationSection.dataset.busy;
-		await refreshFileAssociations();
+		await refreshFileAssociations(failed);
+	}
+}
+
+let virtualPrinterState = null;
+
+function parseVirtualPrinterAddr(addr) {
+	const raw = (addr || "").trim();
+	const parsePort = text => {
+		if (!/^\d+$/.test(text)) return "";
+		const parsed = Number(text);
+		return Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535 ? String(parsed) : "";
+	};
+	if (raw.startsWith("[")) {
+		const end = raw.indexOf("]");
+		if (end < 1 || raw[end + 1] !== ":") return { host: "", port: "8631", valid: false };
+		const port = parsePort(raw.slice(end + 2));
+		if (!port) return { host: "", port: "8631", valid: false };
+		return { host: raw.slice(1, end).toLowerCase(), port, valid: true };
+	}
+	const first = raw.indexOf(":");
+	const last = raw.lastIndexOf(":");
+	if (first >= 0 && first === last) {
+		const port = parsePort(raw.slice(first + 1));
+		if (!port) return { host: "", port: "8631", valid: false };
+		return { host: raw.slice(0, first).toLowerCase(), port, valid: true };
+	}
+	return { host: "", port: "8631", valid: false };
+}
+
+function syncVirtualPrinterPresetButtons(addr = el.printerListenAddr.value) {
+	const { host, valid } = parseVirtualPrinterAddr(addr);
+	el.printerLocalButton.dataset.pressed = String(valid && (host === "127.0.0.1" || host === "localhost" || host === "::1"));
+	el.printerAllButton.dataset.pressed = String(valid && (host === "" || host === "::" || host === "0.0.0.0"));
+}
+
+function renderVirtualPrinter(status, message = "") {
+	if (!status) {
+		setAppearanceStatus(message, false, "printer");
+		return;
+	}
+	virtualPrinterState = status;
+	const check = (name, value) => {
+		const input = el.printerSection.querySelector(`input[name="${name}"][value="${value}"]`);
+		if (input) input.checked = true;
+	};
+	const external = Boolean(status.external);
+	el.printerNotice.textContent = external ? "已有打印服务运行，当前设置仅供查看" : "虚拟打印机仅在程序运行时可用";
+	const saveDirectory = status.saveDirectory || "";
+	const saveMode = status.saveMode === "silent" && saveDirectory ? "silent" : "prompt";
+	check("printerEnabled", status.running ? "true" : "false");
+	check("printerOutputMode", saveMode);
+	const listenAddress = status.listenAddress || "127.0.0.1:8631";
+	el.printerListenAddr.value = listenAddress;
+	syncVirtualPrinterPresetButtons(listenAddress);
+	el.printerOutputState.dataset.directory = saveDirectory;
+	el.printerOutputState.textContent = saveMode === "silent" ? saveDirectory : "另存为";
+	el.printerState.textContent = status.error ? "不可用" : status.running ? "运行中" : "未启用";
+	const system = status.system || {};
+	el.printerSystemRow.hidden = !system.supported;
+	el.printerSystemState.textContent = system.error || !system.available ? "不可用" : system.complete ? "已添加" : system.installed ? "待更新" : "未添加";
+	syncVirtualPrinterControls();
+	setVirtualPrinterStatus(message, status);
+}
+
+function readVirtualPrinterControls() {
+	const saveMode = el.printerSection.querySelector('input[name="printerOutputMode"]:checked')?.value === "silent" ? "silent" : "prompt";
+	return {
+		enabled: el.printerSection.querySelector('input[name="printerEnabled"]:checked')?.value === "true",
+		saveMode,
+		saveDirectory: saveMode === "silent" ? (el.printerOutputState.dataset.directory || "").trim() : "",
+		listenAddress: el.printerListenAddr.value.trim() || "127.0.0.1:8631",
+	};
+}
+
+function sameVirtualPrinterConfig(a, b) {
+	return Boolean(a && b)
+		&& Boolean(a.running) === Boolean(b.enabled)
+		&& (a.saveMode || "prompt") === (b.saveMode || "prompt")
+		&& (a.saveDirectory || "") === (b.saveDirectory || "")
+		&& (a.listenAddress || "") === (b.listenAddress || "");
+}
+
+function syncVirtualPrinterControls() {
+	const busy = Boolean(el.printerSection.dataset.busy);
+	const locked = busy || Boolean(virtualPrinterState?.external);
+	for (const input of el.printerSection.querySelectorAll('input[name="printerEnabled"], input[name="printerOutputMode"]')) input.disabled = locked;
+	el.printerListenAddr.disabled = locked;
+	el.printerLocalButton.disabled = locked;
+	el.printerAllButton.disabled = locked;
+	const isSilent = el.printerSection.querySelector('input[name="printerOutputMode"]:checked')?.value === "silent" && Boolean(el.printerOutputState.dataset.directory);
+	el.printerOutputState.disabled = locked || !isSilent;
+	const system = virtualPrinterState?.system;
+	el.printerInstallButton.textContent = system?.installed && !system?.complete ? "更新" : "添加";
+	el.printerInstallButton.disabled = busy || !virtualPrinterState?.running || !system?.available || Boolean(system?.error) || Boolean(system?.complete);
+	el.printerUninstallButton.disabled = busy || !system?.available || Boolean(system?.error) || !system?.installed;
+}
+
+function setVirtualPrinterBusy(busy) {
+	if (busy) el.printerSection.dataset.busy = "true";
+	else delete el.printerSection.dataset.busy;
+	for (const control of el.printerSection.querySelectorAll("input, button")) control.disabled = busy;
+	if (!busy) syncVirtualPrinterControls();
+}
+
+async function refreshVirtualPrinter() {
+	if (!nativeHost || el.printerSection.dataset.busy) return;
+	setVirtualPrinterBusy(true);
+	el.printerState.textContent = "查询中";
+	if (!el.printerSystemRow.hidden) el.printerSystemState.textContent = "查询中";
+	if (!virtualPrinterState) setAppearanceStatus("正在查询打印状态", true, "printer");
+	try {
+		renderVirtualPrinter(await nativeHost.call("printer.query", {}));
+	} catch (error) {
+		el.printerState.textContent = "不可用";
+		el.printerSystemState.textContent = "不可用";
+		setAppearanceStatus(`查询失败：${error.message}`, false, "printer", true);
+	} finally {
+		setVirtualPrinterBusy(false);
+	}
+}
+
+async function applyVirtualPrinterSettings(next = readVirtualPrinterControls()) {
+	if (!nativeHost || el.printerSection.dataset.busy || virtualPrinterState?.external) return;
+	if (sameVirtualPrinterConfig(virtualPrinterState, next)) {
+		setVirtualPrinterStatus();
+		return;
+	}
+	setVirtualPrinterBusy(true);
+	try {
+		renderVirtualPrinter(await nativeHost.call("printer.update", next));
+	} catch (error) {
+		renderVirtualPrinter(virtualPrinterState, error.message);
+	} finally {
+		setVirtualPrinterBusy(false);
+	}
+}
+
+function fillVirtualPrinterHost(host) {
+	const { port } = parseVirtualPrinterAddr(el.printerListenAddr.value);
+	el.printerListenAddr.value = host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`;
+	syncVirtualPrinterPresetButtons();
+	void applyVirtualPrinterSettings();
+}
+
+async function pickVirtualPrinterDirectory() {
+	if (!nativeHost || el.printerSection.dataset.busy || virtualPrinterState?.external) return;
+	setVirtualPrinterBusy(true);
+	let picked = "";
+	try {
+		picked = await nativeHost.call("printer.directory", {});
+	} catch (error) {
+		renderVirtualPrinter(virtualPrinterState, error.message);
+		return;
+	} finally {
+		setVirtualPrinterBusy(false);
+	}
+	if (!picked) {
+		renderVirtualPrinter(virtualPrinterState);
+		return;
+	}
+	el.printerOutputState.dataset.directory = picked;
+	el.printerOutputState.textContent = picked;
+	el.printerSection.querySelector('input[name="printerOutputMode"][value="silent"]').checked = true;
+	syncVirtualPrinterControls();
+	await applyVirtualPrinterSettings();
+}
+
+function handleVirtualPrinterChange(event) {
+	if (event.target?.name === "printerOutputMode") {
+		if (event.target.value === "silent") {
+			void pickVirtualPrinterDirectory();
+			return;
+		}
+		el.printerOutputState.dataset.directory = "";
+		el.printerOutputState.textContent = "另存为";
+		syncVirtualPrinterControls();
+	}
+	void applyVirtualPrinterSettings();
+}
+
+async function changeSystemPrinter(action) {
+	if (!nativeHost || el.printerSection.dataset.busy) return;
+	setVirtualPrinterBusy(true);
+	const isUpdate = action === "install" && Boolean(virtualPrinterState?.system?.installed && !virtualPrinterState?.system?.complete);
+	const verb = action === "install" ? (isUpdate ? "更新" : "添加") : "移除";
+	el.printerSystemState.textContent = `${verb}中`;
+	setAppearanceStatus(`正在${verb}系统打印机`, true, "printer");
+	try {
+		renderVirtualPrinter(await nativeHost.call(`printer.${action}`, {}));
+	} catch (error) {
+		renderVirtualPrinter(virtualPrinterState, error.message);
+	} finally {
+		setVirtualPrinterBusy(false);
 	}
 }
 
@@ -3712,6 +3976,19 @@ async function mountDocumentTab(tab) {
 		let completed = false;
 		try {
 			let configured = false;
+			if (tab.compatibilityPending && !state.saving && !state.wasmExited) {
+				setBusy(true, "正在同步文档", null, "", tab);
+				const sentCompatibility = compatibilitySettings;
+				const compatResult = await callWASM("ofdgoSetCompatibility", compatibilityPayload(sentCompatibility));
+				if (sameCompatibilitySettings(compatibilitySettings, sentCompatibility)) tab.compatibilityPending = false;
+				if (compatResult?.reloaded && compatResult.doc) state.doc = normalizeDocument(compatResult.doc);
+				configured = true;
+				state.pageCache.clear();
+				state.thumbCache.clear();
+				state.detachedPages.clear();
+				pageView.releasePageResources(state);
+				if (tab.print?.context) tab.print.reload(state.doc ? { pageCount: state.doc.pageCount, permissions: state.doc.permissions } : null);
+			}
 			if (tab.configurePending && !state.wasmExited) {
 				setBusy(true, "正在同步文档", null, "", tab);
 				state.doc = await callWASM("ofdgoConfigure", await fontManager.files(fontManager.records()), state.renderAnnotations);
@@ -3730,7 +4007,7 @@ async function mountDocumentTab(tab) {
 				state.documentSelection = null;
 				canvasEditor.pendingSelection = null;
 			}
-			const pendingAutoFonts = Boolean(tab.pendingAutoFonts) && (!state.sourcePDF || state.pdfComplete || Boolean(state.editorInfo));
+			const pendingAutoFonts = Boolean(tab.pendingAutoFonts) && (!state.sourceFormat || state.sourceComplete || Boolean(state.editorInfo));
 			await openDocument({ doc: state.wasmExited ? undefined : state.doc, documentIndex: state.doc.documentIndex, versionID: state.doc.documentVersion, pageIndex: state.pageIndex, fitMode: state.fitMode || "free", scale: state.scale,
 				skipAutoFonts: !tab.initialLoad && !pendingAutoFonts, keepLocalFonts: !tab.initialLoad && pendingAutoFonts, keepSearch: !tab.refreshPending, keepCache: !tab.refreshPending && !configured, restoreTab: !tab.initialLoad, resetScroll: Boolean(tab.initialLoad), openSeq });
 			if (!isForegroundDocument(tab) || openSeq !== state.openSeq) return;
@@ -5011,8 +5288,18 @@ async function createDocument(event) {
 		tab.opening = null;
 		accepted = true;
 		if (isForegroundDocument(tab)) {
-			await openDocument({doc, skipAutoFonts: true, openSeq: tab.state.openSeq});
-			if (isForegroundDocument(tab)) { updateTextFonts(null, true); updateControls(); }
+			let activeDoc = doc;
+			if (tab.compatibilityPending && !tab.state.saving && !tab.state.wasmExited) {
+				const sentCompatibility = compatibilitySettings;
+				const compatResult = await callTabWASM(tab, "ofdgoSetCompatibility", compatibilityPayload(sentCompatibility));
+				if (tab.closed) return;
+				if (sameCompatibilitySettings(compatibilitySettings, sentCompatibility)) tab.compatibilityPending = false;
+				if (compatResult?.reloaded && compatResult.doc) activeDoc = tab.state.doc = normalizeDocument(compatResult.doc);
+			}
+			if (isForegroundDocument(tab)) {
+				await openDocument({doc: activeDoc, skipAutoFonts: true, openSeq: tab.state.openSeq});
+				if (isForegroundDocument(tab)) { updateTextFonts(null, true); updateControls(); }
+			}
 		}
 		updateWorkspaceDirty();
 	} catch (err) {
@@ -6725,7 +7012,7 @@ async function openOFDFile() {
 	}
 	if (!nativeHost && window.showOpenFilePicker) {
 		try {
-			const handles = await window.showOpenFilePicker({multiple: true, types: [{description: "OFD、PDF", accept: {"application/ofd": [".ofd"], "application/pdf": [".pdf"]}}]});
+			const handles = await window.showOpenFilePicker({multiple: true, types: [{description: "OFD、PDF、XPS", accept: {"application/ofd": [".ofd"], "application/pdf": [".pdf"], "application/vnd.ms-xpsdocument": [".xps"], "application/oxps": [".oxps"]}}]});
 			if (fontManager.canReadLocal() && fontManager.permission === "granted" && !fontManager.catalogLoaded) {
 				await fontManager.queryLocal().catch(() => {});
 			}
@@ -6838,16 +7125,202 @@ function resizeViewer() {
 	}
 }
 
+function normalizeCompatibilitySettings(raw) {
+	const value = raw && typeof raw === "object" ? raw : {};
+	const parsed = Number(value.stampOpacity);
+	const stampOpacity = !Number.isFinite(parsed) || parsed <= 0 || parsed >= 100 ? 100 : Math.min(100, Math.max(1, Math.round(parsed)));
+	return {
+		pathCase: value.pathCase === "ignore" ? "ignore" : "strict",
+		imageMask: value.imageMask === "relaxed" ? "relaxed" : "strict",
+		stampBackground: value.stampBackground === "transparent" ? "transparent" : "keep",
+		stampOpacity,
+	};
+}
+
+function loadCompatibilitySettings() {
+	if (nativeHost) return normalizeCompatibilitySettings(null);
+	return normalizeCompatibilitySettings(window.ofdgoConfig.read().compatibility);
+}
+
+function sameCompatibilitySettings(a, b) {
+	return a.pathCase === b.pathCase
+		&& a.imageMask === b.imageMask
+		&& a.stampBackground === b.stampBackground
+		&& a.stampOpacity === b.stampOpacity;
+}
+
+function compatibilityPayload(value = compatibilitySettings) {
+	return {
+		ignorePathCase: value.pathCase === "ignore",
+		relaxImageMask: value.imageMask === "relaxed",
+		transparentStampBackground: value.stampBackground === "transparent",
+		stampOpacity: value.stampOpacity >= 100 ? 0 : value.stampOpacity,
+	};
+}
+
+function readCompatibilityControls() {
+	const root = el.compatibilitySection;
+	const rawOpacity = el.compatibilityStampOpacity.value.trim();
+	const parsedOpacity = Number(rawOpacity);
+	const stampOpacity = rawOpacity === "" ? 100 : Number.isFinite(parsedOpacity) ? Math.min(100, Math.max(1, Math.round(parsedOpacity))) : compatibilitySettings.stampOpacity;
+	return normalizeCompatibilitySettings({
+		pathCase: root.querySelector('input[name="compatibilityPathCase"]:checked')?.value,
+		imageMask: root.querySelector('input[name="compatibilityImageMask"]:checked')?.value,
+		stampBackground: root.querySelector('input[name="compatibilityStampBackground"]:checked')?.value,
+		stampOpacity,
+	});
+}
+
+function syncCompatibilityControls() {
+	const root = el.compatibilitySection;
+	const check = (name, value) => {
+		const input = root.querySelector(`input[name="${name}"][value="${value}"]`);
+		if (input) input.checked = true;
+	};
+	check("compatibilityPathCase", compatibilitySettings.pathCase);
+	check("compatibilityImageMask", compatibilitySettings.imageMask);
+	check("compatibilityStampBackground", compatibilitySettings.stampBackground);
+	el.compatibilityStampOpacity.value = String(compatibilitySettings.stampOpacity);
+}
+
+function syncActiveCompatibility() {
+	compatibilitySyncQueue = compatibilitySyncQueue.then(async () => {
+		const tab = documentTab();
+		if (!tab || tab.closed) return;
+		if (tab.opening || tab.state.saving) {
+			tab.compatibilityPending = true;
+			return;
+		}
+		const tabState = tab.state;
+		if (tabState.wasmExited) return;
+		if (!tabState.ready) {
+			tab.compatibilityPending = true;
+			return;
+		}
+		const openSeq = tabState.openSeq;
+		const sentCompatibility = compatibilitySettings;
+		const result = await callTabWASM(tab, "ofdgoSetCompatibility", compatibilityPayload(sentCompatibility));
+		if (tab.closed || openSeq !== tabState.openSeq) return;
+		if (sameCompatibilitySettings(compatibilitySettings, sentCompatibility)) tab.compatibilityPending = false;
+		if (!tabState.doc) return;
+		if (result?.reloaded && result.doc) tabState.doc = normalizeDocument(result.doc);
+		if (!isForegroundDocument(tab)) {
+			tab.compatibilityPending = true;
+			return;
+		}
+		if (canvasEditor.input || canvasEditor.crop) {
+			tabState.fontRenderPending = true;
+			tabState.pageCache.clear();
+			tabState.thumbCache.clear();
+			tabState.detachedPages.clear();
+			pageView.releasePageResources(tabState);
+			return;
+		}
+		if (tabState.pageWindow) pageView.syncCurrentPageFromScroll();
+		await openDocument({
+			doc: tabState.doc,
+			pageIndex: tabState.pageIndex,
+			fitMode: tabState.fitMode,
+			scale: tabState.scale,
+			skipAutoFonts: true,
+			keepPreview: Boolean(tabState.editorInfo),
+			previewScroll: { scrollLeft: el.viewerPanel.scrollLeft, scrollTop: el.viewerPanel.scrollTop },
+			keepSearch: true,
+			restoreTab: true,
+		});
+		if (tab.print?.context) tab.print.reload(tabState.doc ? { pageCount: tabState.doc.pageCount, permissions: tabState.doc.permissions } : null);
+	}).catch(error => reportAppearanceError(error, "compatibility"));
+}
+
+function applyCompatibilitySettings(raw, persist = true) {
+	const next = normalizeCompatibilitySettings(raw);
+	const changed = !sameCompatibilitySettings(compatibilitySettings, next);
+	compatibilitySettings = next;
+	syncCompatibilityControls();
+	if (!changed) return;
+	if (persist) {
+		if (nativeHost) {
+			void nativeHost.call("compatibility", compatibilitySettings).catch(error => reportAppearanceError(error, "compatibility"));
+		} else {
+			window.ofdgoConfig.write({ compatibility: compatibilitySettings });
+		}
+	}
+	const active = documentTab();
+	for (const target of workspace.tabs) if (target !== active) target.compatibilityPending = true;
+	syncActiveCompatibility();
+}
+
 async function boot() {
 	pageView.scrollbarWidth();
-	window.ofdgoTheme.connect(nativeHost, error => showError(error, false));
+	window.ofdgoTheme.connect(nativeHost, error => reportAppearanceError(error, "theme"));
+	if (nativeHost) {
+		el.printerCategory.hidden = false;
+		try {
+			const stored = await nativeHost.call("config.query", {});
+			applyCompatibilitySettings(stored?.compatibility, false);
+		} catch {}
+	}
+	syncCompatibilityControls();
 	el.appearanceButton.addEventListener("click", () => {
-		el.associationMessage.hidden = true;
+		clearAppearanceIdleStatus();
+		syncCompatibilityControls();
 		documentDialogs.showApplication(el.appearancePanel);
-		if (nativeHost) void refreshFileAssociations();
+		if (nativeHost) {
+			void refreshFileAssociations();
+			void refreshVirtualPrinter();
+		}
+	});
+	el.appearanceProgress.addEventListener("click", () => {
+		if (window.getSelection()?.toString()) return;
+		const category = activeAppearanceCategory();
+		const entry = appearanceStatus.get(category);
+		if (entry && !entry.busy) setAppearanceStatus("", false, category);
 	});
 	for (const button of el.appearancePanel.querySelectorAll("[data-appearance-category]")) button.addEventListener("click", () => selectAppearanceCategory(button.dataset.appearanceCategory));
 	for (const button of el.appearancePanel.querySelectorAll("[data-theme-choice]")) button.addEventListener("click", () => window.ofdgoTheme.set(button.dataset.themeChoice));
+	el.appearancePanel.querySelector('[data-appearance-page="theme"]').addEventListener("click", event => {
+		if (event.target.closest("button")) setAppearanceStatus("", false, "theme");
+	});
+	el.compatibilitySection.addEventListener("change", () => {
+		setAppearanceStatus("", false, "compatibility");
+		applyCompatibilitySettings(readCompatibilityControls());
+	});
+	el.printerSection.addEventListener("change", event => handleVirtualPrinterChange(event));
+	el.printerSection.querySelector('input[name="printerOutputMode"][value="silent"]').addEventListener("click", () => {
+		if (virtualPrinterState?.saveMode === "silent") void pickVirtualPrinterDirectory();
+	});
+	el.printerLocalButton.addEventListener("click", () => fillVirtualPrinterHost("127.0.0.1"));
+	el.printerAllButton.addEventListener("click", () => fillVirtualPrinterHost(""));
+	el.printerOutputState.addEventListener("click", () => void pickVirtualPrinterDirectory());
+	el.printerInstallButton.addEventListener("click", () => void changeSystemPrinter("install"));
+	el.printerUninstallButton.addEventListener("click", () => void changeSystemPrinter("uninstall"));
+	el.printerListenAddr.addEventListener("input", () => {
+		syncVirtualPrinterPresetButtons();
+		restoreAppearanceStatus("printer");
+	});
+	el.printerListenAddr.addEventListener("keydown", event => {
+		if (event.key === "Enter") {
+			event.preventDefault();
+			event.target.blur();
+		}
+	});
+	el.appearancePanel.addEventListener("close", () => {
+		clearAppearanceIdleStatus();
+		applyCompatibilitySettings(readCompatibilityControls());
+		if (nativeHost && virtualPrinterState && !virtualPrinterState.external && (el.printerListenAddr.value.trim() || "127.0.0.1:8631") !== (virtualPrinterState.listenAddress || "127.0.0.1:8631")) {
+			void applyVirtualPrinterSettings();
+		}
+	});
+	el.compatibilityStampOpacity?.addEventListener("keydown", event => {
+		if (event.key === "Enter") {
+			event.preventDefault();
+			event.target.blur();
+		}
+	});
+	window.addEventListener("storage", event => {
+		if (nativeHost || event.key !== window.ofdgoConfig.storageKey && event.key !== null) return;
+		applyCompatibilitySettings(loadCompatibilitySettings(), false);
+	});
 	documentDialogs = new DocumentDialogs({document, titlebar: el.documentTitleBar,
 		targets: () => [...document.body.children].filter(node => node !== el.documentTitleBar)});
 	for (const panel of document.querySelectorAll("dialog.form-dialog")) if (panel !== el.printPanel) documentDialogs.register(panel, {persistent: panel === batchElements.Panel, backdropClose: panel === el.exportPanel});
@@ -6868,7 +7341,7 @@ async function boot() {
 		}
 		if (openSeq === state.openSeq) setProgress("引擎准备完成", 70);
 		await loadExportFormats();
-		if (openSeq === state.openSeq) setEmpty("选择 OFD、PDF 文件");
+		if (openSeq === state.openSeq) setEmpty("选择 OFD、PDF、XPS 文件");
 		updateFontSummary();
 		renderFontList();
 		updateControls();
@@ -7218,7 +7691,14 @@ async function ensureTabEngine(tab) {
 		return;
 	}
 	if (!tab.promise) {
-		tab.promise = loadWASM(tab).finally(() => {
+		tab.promise = (async () => {
+			await loadWASM(tab);
+			if (!tab.closed) {
+				const sentCompatibility = compatibilitySettings;
+				await callTabWASM(tab, "ofdgoSetCompatibility", compatibilityPayload(sentCompatibility));
+				if (!tab.closed) tab.compatibilityPending = !sameCompatibilitySettings(compatibilitySettings, sentCompatibility);
+			}
+		})().finally(() => {
 			tab.promise = null;
 		});
 	}
@@ -7265,9 +7745,9 @@ async function loadWASM(tab = documentTab()) {
 				if (visible) setProgress(data.text, data.percent);
 			} else if (data.type === "conversion") {
 				const request = wasmRequests.get(data.id);
-				if (request?.name === "ofdgoLoadPDF") {
+				if (request?.name === "ofdgoLoadSource") {
 					for (const pending of wasmRequests.values()) if (pending.tab === tab && pending.preparing) operationProgress(pending, data);
-				} else if (request?.name === "ofdgoOpenPDF") {
+				} else if (request?.name === "ofdgoOpenSource") {
 					const text = data.phase === "open" ? "正在读取文档" : data.phase === "pages" ? "正在整理页面" : "正在准备阅读";
 					tab.progress = {text, percent:null};
 					if (visible && !el.cancelExportButton.disabled) setProgress(text, null);
@@ -7366,7 +7846,7 @@ function markWASMExited(wasmSeq = state.wasmSeq, err, tab = documentTab()) {
 		setStatus(tab.status);
 	}
 	updateControls();
-	scheduleWASMRecovery();
+	if (err) scheduleWASMRecovery();
 	return stopped;
 }
 
@@ -7494,7 +7974,7 @@ async function openOFD(file, remote = null, handle = file?.handle) {
 	if (!remote && !isDocumentFile(file)) {
 		el.ofdInput.value = "";
 		await releaseNative([file, handle]);
-		showError(new Error("选择 OFD、PDF 文件"), !state.doc);
+		showError(new Error("选择 OFD、PDF、XPS 文件"), !state.doc);
 		return;
 	}
 	const previous = documentTab();
@@ -7545,13 +8025,14 @@ async function openOFD(file, remote = null, handle = file?.handle) {
 		tab.state.ofdBytes = bytes;
 		tab.state.sourceFile = !nativeHost && bytes instanceof File ? bytes : null;
 		tab.state.sourceHandle = !nativeHost && !remote && handle ? handle : null;
-		tab.state.sourcePDF = format === "pdf";
+		const external = ["pdf", "xps", "oxps"].includes(format);
+		tab.state.sourceFormat = external ? format : "";
 		const name = (downloaded ? downloaded.name : file.name) || `ofdgo.${format}`;
 		let convertedDoc;
 		if (!current()) {
 			return;
 		}
-		if (format === "pdf") {
+		if (external) {
 			setProgress("正在转换文档", 25, "", tab);
 			await ensureTabEngine(tab);
 			if (!current()) return;
@@ -7574,7 +8055,7 @@ async function openOFD(file, remote = null, handle = file?.handle) {
 		tab.state.saveHandle = format === "ofd" && !remote ? handle || null : null;
 		tab.state.saveStamp = tab.state.saveHandle && !nativeHost ? {size: file.size, modified: file.lastModified} : null;
 		tab.state.conversionWarnings = [];
-		tab.state.fileName = (name || "ofdgo.ofd").replace(/\.pdf$/i, ".ofd");
+		tab.state.fileName = (name || "ofdgo.ofd").replace(/\.(pdf|xps|oxps)$/i, ".ofd");
 		if (remote && !/\.ofd$/i.test(tab.state.fileName)) tab.state.fileName += ".ofd";
 		tab.state.doc = doc;
 		tab.state.pageIndex = remote?.pageIndex || 0;
@@ -7584,11 +8065,21 @@ async function openOFD(file, remote = null, handle = file?.handle) {
 		accepted = true;
 		if (isForegroundDocument(tab)) {
 			const openSeq = tab.state.openSeq;
-			await openDocument({doc, pageIndex: tab.state.pageIndex, activateActions: true, resetScroll: true, openSeq});
-			if (isForegroundDocument(tab) && openSeq === tab.state.openSeq) tab.initialLoad = false;
+			let activeDoc = doc;
+			if (tab.compatibilityPending && !tab.state.saving && !tab.state.wasmExited) {
+				const sentCompatibility = compatibilitySettings;
+				const compatResult = await callTabWASM(tab, "ofdgoSetCompatibility", compatibilityPayload(sentCompatibility));
+				if (tab.closed || openSeq !== tab.state.openSeq) return;
+				if (sameCompatibilitySettings(compatibilitySettings, sentCompatibility)) tab.compatibilityPending = false;
+				if (compatResult?.reloaded && compatResult.doc) activeDoc = tab.state.doc = normalizeDocument(compatResult.doc);
+			}
+			if (isForegroundDocument(tab) && openSeq === tab.state.openSeq) {
+				await openDocument({doc: activeDoc, pageIndex: tab.state.pageIndex, activateActions: true, resetScroll: true, openSeq});
+				if (isForegroundDocument(tab) && openSeq === tab.state.openSeq) tab.initialLoad = false;
+			}
 		}
 		else tab.status = "文档已打开";
-		if (tab.state.sourcePDF) completePDF(tab);
+		if (tab.state.sourceFormat) completeSource(tab);
 	} catch (err) {
 		if (current()) {
 			tab.error = err.name === "AbortError" ? "打开已取消" : err.message;
@@ -7614,7 +8105,7 @@ async function openOFD(file, remote = null, handle = file?.handle) {
 }
 
 function isDocumentFile(file) {
-	return /\.(ofd|pdf)$/i.test(file.name || "");
+	return /\.(ofd|pdf|xps|oxps)$/i.test(file.name || "");
 }
 
 async function openSelectedFonts(event) {
@@ -7766,7 +8257,7 @@ async function runPendingAutoFonts(tab = documentTab()) {
 	if (!tab || tab.closed || !tab.pendingAutoFonts || !isForegroundDocument(tab)) return;
 	const state = tab.state;
 	if (!state.doc || !state.ready || tab.opening || tab.editTask || tab.fontTask || document.body.hasAttribute("data-busy") || canvasEditor.input || canvasEditor.crop) return;
-	if (state.sourcePDF && !state.pdfComplete && !state.editorInfo) return;
+	if (state.sourceFormat && !state.sourceComplete && !state.editorInfo) return;
 	tab.pendingAutoFonts = false;
 	if (!fontManager.canReadLocal() || fontManager.permission === "denied") return;
 	const openSeq = state.openSeq;
@@ -8233,10 +8724,10 @@ async function requestBatchCredentials(code, pdf = false, fileName = "") {
 	return null;
 }
 
-async function openWithCredentials(fonts, openSeq, data = state.ofdBytes, importing = false, pdf = false, tab = documentTab()) {
+async function openWithCredentials(fonts, openSeq, data = state.ofdBytes, importing = false, external = false, tab = documentTab()) {
 	const state = tab.state, wasmSeq = state.wasmSeq;
 	const callWASM = (name, ...args) => callTabWASM(tab, name, ...args);
-	pdf ||= !importing && state.sourcePDF;
+	external ||= !importing && Boolean(state.sourceFormat);
 	const current = () => !tab.closed && (importing
 		? wasmSeq === state.wasmSeq && openSeq === state.importSeq
 		: (!tab.opening || !tab.opening.controller.signal.aborted) && (Boolean(tab.opening) || openSeq === state.openSeq));
@@ -8245,37 +8736,38 @@ async function openWithCredentials(fonts, openSeq, data = state.ofdBytes, import
 	try {
 		while (current()) {
 			try {
-				if (pdf) {
+				if (external) {
 					if (fontManager.canReadLocal() && (nativeHost || fontManager.permission === "granted" || fontManager.catalogPromise) && !fontManager.catalogLoaded) {
 						await (fontManager.catalogPromise || fontManager.queryLocal()).catch(() => {});
 						if (!current()) break;
 					}
-					state.pdfComplete = false;
-					tab.pdfTask = null;
-					const result = await callWASM("ofdgoOpenPDF", data, fonts, credentials?.password || null, state.renderAnnotations);
+					state.sourceComplete = false;
+					tab.sourceTask = null;
+					const result = await callWASM("ofdgoOpenSource", data, fonts, credentials?.password || null, state.renderAnnotations);
 					state.savedEncrypted = Boolean(result.encryption?.encrypted);
 					state.editorSyncPending = false;
 					return result;
 				}
 				if (importing) return await callWASM("ofdgoLoadImport", data?.nativeFile ? data : data.slice(), credentials);
-				const result = await callWASM("ofdgoOpen", data, fonts, state.renderAnnotations, credentials);
+				const result = await callWASM("ofdgoOpen", data, fonts, state.renderAnnotations, credentials, compatibilityPayload());
 				state.savedEncrypted = Boolean(result.encryption?.encrypted);
 				state.editorSyncPending = false;
 				return result;
 			} catch (err) {
 				if (!current()) break;
-				if (!(pdf ? err.code === "pdfPassword" : ["credentialsRequired", "invalidCredentials"].includes(err.code))) throw err;
-				const code = pdf ? credentials ? "invalidCredentials" : "credentialsRequired" : err.code;
+				const pdfPassword = err.code === "pdfPassword";
+				if (!(external ? pdfPassword : ["credentialsRequired", "invalidCredentials", "pdfPassword"].includes(err.code))) throw err;
+				const code = pdfPassword ? credentials ? "invalidCredentials" : "credentialsRequired" : err.code;
 				credentials?.password.fill(0);
 				credentials?.key?.fill(0);
 				credentials?.keyPassword?.fill(0);
-				credentials = await requestCredentials(code, openSeq, pdf, tab, fileName);
+				credentials = await requestCredentials(code, openSeq, pdfPassword, tab, fileName);
 				if (!credentials || !current()) {
 					const canceled = new Error("打开已取消");
 					canceled.name = "AbortError";
 					throw canceled;
 				}
-				setProgress(pdf ? "正在读取文档" : "正在解析文档", null, "", tab);
+				setProgress(external ? "正在读取文档" : "正在解析文档", null, "", tab);
 				if (isForegroundDocument(tab)) el.progressPanel.hidden = false;
 			}
 		}
@@ -8405,8 +8897,9 @@ async function openDocument(options = {}) {
 		if (state.editing) await initializeTextFont(tab);
 		if (openSeq !== state.openSeq) return;
 		tab.worker.configurePages?.(needsPageSource ? {
-			file: state.ofdBytes, fonts: pageFonts, pdf: state.sourcePDF, fontNames: state.sourcePDF ? [...fontManager.localEntries().keys()] : [], annotations: state.renderAnnotations, document: doc.documentIndex, version: doc.documentVersion
+			file: state.ofdBytes, fonts: pageFonts, external: Boolean(state.sourceFormat), fontNames: state.sourceFormat ? [...fontManager.localEntries().keys()] : [], annotations: state.renderAnnotations, document: doc.documentIndex, version: doc.documentVersion, compatibility: compatibilityPayload()
 		} : null);
+		let previewErrors = null;
 		if (options.keepPreview) {
 			pageView.resetPageLoading();
 			state.pageCache.clear();
@@ -8427,7 +8920,16 @@ async function openDocument(options = {}) {
 			pageView.releasePageResources(state);
 			const indices = new Set([pageIndex, ...previewIDs.map(id => pageIndexByID(doc.pages, id)).filter(index => index >= 0)]);
 			for (const index of indices) {
-				await pageView.loadPageData(index, { openSeq, priority: 0, refresh: true });
+				if (options.throwError) {
+					await pageView.loadPageData(index, { openSeq, priority: 0, refresh: true });
+				} else {
+					try {
+						await pageView.loadPageData(index, { openSeq, priority: 0, refresh: true });
+					} catch (err) {
+						previewErrors ??= new Map();
+						previewErrors.set(index, err);
+					}
+				}
 				if (openSeq !== state.openSeq) {
 					return;
 				}
@@ -8458,6 +8960,10 @@ async function openDocument(options = {}) {
 			for (const [index, page] of state.pageCache) {
 				if (!page.previewOnly) pageView.mountPageSVG(index, page, openSeq);
 			}
+			if (previewErrors?.size) {
+				for (const [index, err] of previewErrors) pageView.markFlowPageError(index, err);
+				showError(previewErrors.values().next().value, false);
+			}
 			pageView.releasePageResources();
 		}
 		pageView.applyFit(false);
@@ -8477,7 +8983,7 @@ async function openDocument(options = {}) {
 		} else {
 			pageView.scrollToPage(pageIndex);
 		}
-		if (options.keepPreview) {
+		if (options.keepPreview && !previewErrors?.size) {
 			setStatus(pageStatus(pageIndex, pageCount));
 		}
 		if (openSeq !== state.openSeq) {
@@ -8530,24 +9036,24 @@ async function openDocument(options = {}) {
 	}
 }
 
-function completePDF(tab) {
+function completeSource(tab) {
 	const state = tab.state, source = state.ofdBytes, wasmSeq = state.wasmSeq;
-	if (state.pdfComplete || !state.sourcePDF || state.editorInfo) return Promise.resolve();
-	if (tab.pdfTask?.wasmSeq === wasmSeq && tab.pdfTask.source === source) return tab.pdfTask.promise;
+	if (state.sourceComplete || !state.sourceFormat || state.editorInfo) return Promise.resolve();
+	if (tab.sourceTask?.wasmSeq === wasmSeq && tab.sourceTask.source === source) return tab.sourceTask.promise;
 	const task = {wasmSeq, source};
-	tab.pdfTask = task;
-	const current = () => !tab.closed && tab.pdfTask === task && state.ofdBytes === source && state.wasmSeq === wasmSeq;
+	tab.sourceTask = task;
+	const current = () => !tab.closed && tab.sourceTask === task && state.ofdBytes === source && state.wasmSeq === wasmSeq;
 	task.promise = (async () => {
 		while (current()) {
 			await new Promise(resolve => setTimeout(resolve, 0));
 			if (!current()) break;
 			let result;
 			try {
-				result = await callTabWASM(tab, "ofdgoLoadPDF");
+				result = await callTabWASM(tab, "ofdgoLoadSource");
 			} catch (err) {
 				if (err?.name === "AbortError" && current() && !state.wasmExited) {
-					if (state.editorInfo || state.pdfComplete) {
-						tab.pdfTask = null;
+					if (state.editorInfo || state.sourceComplete) {
+						tab.sourceTask = null;
 						return;
 					}
 					continue;
@@ -8556,8 +9062,8 @@ function completePDF(tab) {
 			}
 			if (!current()) break;
 			if (!result.done) continue;
-			state.pdfComplete = true;
-			tab.pdfTask = null;
+			state.sourceComplete = true;
+			tab.sourceTask = null;
 			state.conversionWarnings = JSON.parse(result.warnings || "null") || [];
 			if (!state.editorInfo && result.doc) {
 				const normalized = normalizeDocument(result.doc);
@@ -8572,7 +9078,7 @@ function completePDF(tab) {
 	})();
 	task.promise.catch(err => {
 		if (!current()) return;
-		tab.pdfTask = null;
+		tab.sourceTask = null;
 		if (err.name !== "AbortError") {
 			tab.status = err.message;
 			if (isForegroundDocument(tab)) showError(err, false);
@@ -8585,7 +9091,7 @@ async function loadDocumentDetails(openSeq, details) {
 	const tab = documentTab(), state = tab.state;
 	const callWASM = (name, ...args) => callTabWASM(tab, name, ...args);
 	if (openSeq !== state.openSeq || !state.doc) return;
-	if (state.sourcePDF && !state.pdfComplete && !state.editorInfo) { completePDF(tab); return; }
+	if (state.sourceFormat && !state.sourceComplete && !state.editorInfo) { completeSource(tab); return; }
 	try {
 		details ||= await callWASM("ofdgoDocumentInfo");
 		if (openSeq !== state.openSeq) return;
@@ -9454,7 +9960,7 @@ function renderInvoiceFields(container, draft) {
 		draft.field = JSON.stringify([field, item]);
 		const binding = draft.bindings.find(value => value.field === field && value.item === item);
 		draft.binding = 0;
-		draft.page = binding?.page ?? state.pageIndex;
+		draft.page = binding?.pageIndex ?? state.pageIndex;
 		draft.object = binding?.objectId || "";
 	}
 	const fresh = !draft.entry || item >= 0 && draft.addedItems.has(draft.invoice.items[item]);
@@ -9534,23 +10040,23 @@ function renderInvoiceAppearance(container, draft) {
 		draft.field = choices[0]?.[0] || "";
 		const binding = draft.bindings.find(binding => JSON.stringify([binding.field, binding.item]) === draft.field);
 		draft.binding = 0;
-		draft.page = binding?.page ?? state.pageIndex;
+		draft.page = binding?.pageIndex ?? state.pageIndex;
 		draft.object = binding?.objectId || "";
 	}
 	settingsSelect(container, "字段", "InvoiceBindingField", choices, draft.field, value => {
 		draft.field = value;
 		draft.binding = 0;
 		const binding = draft.bindings.find(binding => JSON.stringify([binding.field, binding.item]) === value);
-		draft.page = binding?.page ?? state.pageIndex;
+		draft.page = binding?.pageIndex ?? state.pageIndex;
 		draft.object = binding?.objectId || "";
 		renderDocumentSettings();
 	});
 	const bound = draft.bindings.filter(binding => JSON.stringify([binding.field, binding.item]) === draft.field);
 	if (bound.length) {
 		draft.binding = Math.min(draft.binding || 0, bound.length - 1);
-		settingsSelect(container, "引用", "InvoiceBinding", bound.map((binding, index) => [index, `第${binding.page + 1}页 · ${binding.objectId}`]), draft.binding, value => {
+		settingsSelect(container, "引用", "InvoiceBinding", bound.map((binding, index) => [index, `第${binding.pageIndex + 1}页 · ${binding.objectId}`]), draft.binding, value => {
 			draft.binding = Number(value);
-			draft.page = bound[draft.binding].page;
+			draft.page = bound[draft.binding].pageIndex;
 			draft.object = bound[draft.binding].objectId;
 			renderDocumentSettings();
 		});
@@ -9581,14 +10087,14 @@ function renderInvoiceAppearance(container, draft) {
 		settingsButton("绑定", () => {
 			if (!draft.object || !draft.field) throw new Error("请选择字段和图元");
 			const [field, item] = JSON.parse(draft.field);
-			if (draft.bindings.some(binding => binding.page === draft.page && binding.objectId === draft.object && (binding.field !== field || binding.item !== item))) throw new Error("此图元已绑定其他字段");
+			if (draft.bindings.some(binding => binding.pageIndex === draft.page && binding.objectId === draft.object && (binding.field !== field || binding.item !== item))) throw new Error("此图元已绑定其他字段");
 			draft.bindings = draft.bindings.filter(binding => binding.field !== field || binding.item !== item);
-			draft.bindings.push({ field, item, page: draft.page, objectId: draft.object });
+			draft.bindings.push({ field, item, pageIndex: draft.page, objectId: draft.object });
 			invoiceDirty(draft, "bindings");
 			renderDocumentSettings();
 		}, !writable || !capabilities.bind || !draft.field, "InvoiceBind", actions, capabilities.reasons?.bind);
 		settingsButton("解绑", () => {
-			draft.bindings = draft.bindings.filter(binding => !(JSON.stringify([binding.field, binding.item]) === draft.field && binding.page === draft.page && binding.objectId === draft.object));
+			draft.bindings = draft.bindings.filter(binding => !(JSON.stringify([binding.field, binding.item]) === draft.field && binding.pageIndex === draft.page && binding.objectId === draft.object));
 			invoiceDirty(draft, "bindings");
 			renderDocumentSettings();
 		}, !writable || !capabilities.bind || !bound.length, "InvoiceUnbind", actions);
@@ -10844,7 +11350,7 @@ async function loadManagedReferences(index = 0) {
 	const refFragment = document.createDocumentFragment();
 	for (let index = 0; index < references.length; index++) {
 		const ref = references[index];
-		refFragment.append(new Option(`${ref.page >= 0 ? `第${ref.page + 1}页` : ref.file}${ref.object ? ` · ${ref.object}` : ""} · ${roles[ref.role] || ref.role}`, String(offset + index)));
+		refFragment.append(new Option(`${ref.pageIndex >= 0 ? `第${ref.pageIndex + 1}页` : ref.file}${ref.object ? ` · ${ref.object}` : ""} · ${roles[ref.role] || ref.role}`, String(offset + index)));
 	}
 	resourceElements.Reference.replaceChildren(refFragment);
 	if (!references.length) resourceElements.Reference.add(new Option(!item || item.complete ? "暂无引用" : "引用未知", ""));
@@ -10896,8 +11402,8 @@ function updateResourceControls() {
 async function syncResourceReference() {
 	const tab = documentTab(), resourceManager = tab.resources;
 	const reference = resourceManager.references[Number(resourceElements.Reference.value) - resourceManager.referenceOffset];
-	if (reference?.page >= 0 && ensurePageSelectOption(resourceElements.Page, reference.page)) resourceElements.Page.value = String(reference.page);
-	await loadResourceTargets(reference?.page >= 0 ? reference.object : "");
+	if (reference?.pageIndex >= 0 && ensurePageSelectOption(resourceElements.Page, reference.pageIndex)) resourceElements.Page.value = String(reference.pageIndex);
+	await loadResourceTargets(reference?.pageIndex >= 0 ? reference.object : "");
 	if (isForegroundDocument(tab)) updateResourceControls();
 }
 
@@ -10906,7 +11412,7 @@ async function loadResourceTargets(preferred) {
 	const resource = resourceManager.selected;
 	if (preferred === undefined) {
 		const reference = resourceManager.references[Number(resourceElements.Reference.value) - resourceManager.referenceOffset];
-		preferred = resourceElements.Object.value || (reference?.page === Number(resourceElements.Page.value) ? reference.object : "");
+		preferred = resourceElements.Object.value || (reference?.pageIndex === Number(resourceElements.Page.value) ? reference.object : "");
 	}
 	resourceManager.targets = [];
 	resourceElements.Object.replaceChildren(new Option("选择", ""));
@@ -11031,7 +11537,7 @@ function chooseResourceFile(action) {
 	if (!item) return;
 	resourceManager.fileAction = {action, item, sequence: state.openSeq, scope: documentPanelScope(state)};
 	resourceElements.File.value = "";
-	resourceElements.File.accept = {Audio: "audio/*", Video: "video/*", Image: ".png,.jpg,.jpeg,.bmp,.tif,.tiff,.jb2,.jbig2"}[item.kind] || "";
+	resourceElements.File.accept = {Audio: "audio/*", Video: "video/*", Image: ".png,.jpg,.jpeg,.bmp,.tif,.tiff,.jb2,.jbig2,.wdp,.hdp,.jxr"}[item.kind] || "";
 	resourceElements.File.click();
 }
 
@@ -11094,9 +11600,17 @@ async function previewManagedResource() {
 	}
 	if (!isForegroundDocument(tab) || previewSequence !== resourceManager.sequence || openSeq !== state.openSeq || !resourceElements.Panel.open) return;
 	const format = item.kind === "Font" ? "svg" : item.format.toLowerCase();
-	const mime = {svg: "image/svg+xml", mp3: "audio/mpeg", wav: "audio/wav", ogg: "audio/ogg", m4a: "audio/mp4", mp4: "video/mp4", webm: "video/webm", png: "image/png", jpeg: "image/jpeg", jpg: "image/jpeg", bmp: "image/bmp"}[format] || "application/octet-stream";
+	let previewBlob;
+	if (item.kind === "Image" && /^(tiff?|jb2|jbig2|gbig2|wdp|hdp|jxr)$/.test(format)) {
+		const preview = await callTabWASM(tab, "ofdgoImagePreview", new Uint8Array(await result.blob.arrayBuffer()), 1600);
+		if (!isForegroundDocument(tab) || previewSequence !== resourceManager.sequence || openSeq !== state.openSeq || !resourceElements.Panel.open) return;
+		previewBlob = new Blob([preview.bytes], {type: "image/png"});
+	} else {
+		const mime = {svg: "image/svg+xml", mp3: "audio/mpeg", wav: "audio/wav", ogg: "audio/ogg", m4a: "audio/mp4", mp4: "video/mp4", webm: "video/webm", png: "image/png", jpeg: "image/jpeg", jpg: "image/jpeg", bmp: "image/bmp"}[format] || "application/octet-stream";
+		previewBlob = new Blob([result.bytes || result.blob], {type: mime});
+	}
 	if (resourceManager.url) URL.revokeObjectURL(resourceManager.url);
-	resourceManager.url = URL.createObjectURL(new Blob([result.bytes || result.blob], {type: mime}));
+	resourceManager.url = URL.createObjectURL(previewBlob);
 	const image = item.kind === "Image" || item.kind === "Font";
 	const element = document.createElement(image ? "img" : item.kind === "Audio" ? "audio" : "video");
 	element.src = resourceManager.url;
@@ -11765,7 +12279,7 @@ function addBatchFiles(files) {
 	let added = false;
 	const discarded = [];
 	for (const file of files) {
-		if (!/\.(ofd|pdf)$/i.test(file.name)) {
+		if (!/\.(ofd|pdf|xps|oxps)$/i.test(file.name)) {
 			rejected = true;
 			discarded.push(file);
 			continue;
@@ -11774,7 +12288,7 @@ function addBatchFiles(files) {
 		added = true;
 	}
 	if (discarded.length) releaseNative(discarded);
-	if (rejected) batchElements.Status.textContent = "仅支持PDF、OFD";
+	if (rejected) batchElements.Status.textContent = "仅支持OFD、PDF、XPS";
 	if (added && !batch.running) {
 		if (!rejected) batchElements.Status.textContent = "";
 		setBatchProgress(0, 1);
@@ -11893,10 +12407,15 @@ function renderBatchList(force = true) {
 	if (force) updateBatchControls();
 }
 
+function batchItemFontMode(formatValue) {
+	return formatValue === "ofd" ? Number(batchElements.FontMode.value) : 0;
+}
+
 function updateBatchControls() {
 	for (const name of ["Add", "Clear", "Format", "Compression", "FontMode", "Destination", "DPI"]) batchElements[name].disabled = batch.running;
-	batchElements.FontRow.hidden = !(batch.items.length ? batch.items : [null]).some(item => (item?.format || batchElements.Format.value) === "ofd");
-	batchElements.Compression.disabled ||= batchElements.Destination.value !== "archive" && (batch.items.length ? batch.items : [null]).every(item => (item?.format || batchElements.Format.value) === "txt");
+	const targets = batch.items.length ? batch.items : [null];
+	batchElements.FontRow.hidden = !targets.some(item => (item?.format || batchElements.Format.value) === "ofd");
+	batchElements.Compression.disabled ||= batchElements.Destination.value !== "archive" && targets.every(item => (item?.format || batchElements.Format.value) === "txt");
 	batchElements.Clear.disabled ||= !batch.items.length;
 	batchElements.Start.disabled = batch.running || !batch.items.length || !batch.formats.length;
 	batchElements.Start.hidden = batch.running;
@@ -11904,7 +12423,7 @@ function updateBatchControls() {
 	batchElements.Cancel.disabled = batch.canceled;
 	batchElements.Close.textContent = batch.running ? "收起" : "关闭";
 	batchElements.Count.textContent = batch.items.length ? `${batch.items.length}个文件` : "";
-	batchElements.DPIRow.hidden = !(batch.items.length ? batch.items : [null]).some(batchUsesDPI);
+	batchElements.DPIRow.hidden = !targets.some(batchUsesDPI);
 	batchElements.DPIValue.textContent = batchElements.DPI.value;
 	batchElements.Button.toggleAttribute("data-running", batch.running);
 }
@@ -11912,8 +12431,11 @@ function updateBatchControls() {
 function batchUsesDPI(item) {
 	const format = item?.format || batchElements.Format.value;
 	if (batch.formats.find(value => value.value === format)?.raster) return true;
-	return Boolean(item && /\.pdf$/i.test(item.file.name) && format !== "txt"
-		&& (format !== "pdf" || item.pages.trim()));
+	if (!item || format === "txt") return false;
+	const name = item.file.name || "";
+	if (/\.pdf$/i.test(name)) return format !== "pdf" || Boolean(item.pages.trim());
+	if (/\.(xps|oxps)$/i.test(name)) return format !== "xps" && format !== "oxps";
+	return false;
 }
 
 function batchStatus(item, status, text) {
@@ -11971,12 +12493,19 @@ function setBatchProgress(value, max = 1, indeterminate = false) {
 	batchElements.ProgressBar.style.width = `${current / limit * 100}%`;
 }
 
+function batchStageLabel(phase, format) {
+	if (phase === "compress" || phase === "write.compress" || phase?.includes("compress")) return "压缩";
+	if (phase?.startsWith("write.")) return "写入";
+	const fontMode = String(batchItemFontMode(format || batchElements.Format.value));
+	return { open: "读取", pages: "解析", convert: "转换", prepare: "准备", fonts: { 1: "嵌入", 2: "外置" }[fontMode] || "整理", "fonts.prepare": "准备", "fonts.scan": "检查", "fonts.commit": "整理", resources: "资源", references: "检查", write: "写入", export: "导出", pack: "打包", commit: "保存" }[phase] || "处理";
+}
+
 function updateBatchProgress() {
 	if (batch.canceled) return;
 	for (const item of batch.activeJobs) {
 		if (item.status !== "running" || !item.progress) continue;
 		const progress = item.progress.progress;
-		const stage = progress.phase?.includes("compress") ? "压缩" : progress.phase?.startsWith("write") ? "写入" : { open: "读取", pages: "解析", convert: "转换", prepare: "准备", fonts: "字体", export: "导出" }[progress.phase] || "处理";
+		const stage = batchStageLabel(progress.phase, item.format);
 		batchStatus(item, "running", `${stage}${progress.total > 0 ? `\n${progress.completed}/${progress.total}` : ""}`);
 	}
 	if (!batch.progress) {
@@ -11984,14 +12513,11 @@ function updateBatchProgress() {
 		setBatchProgress(batch.counts.completed, batch.jobs.length || 1);
 		return;
 	}
-	const { item, position, count, progress, started } = batch.progress;
-	const compressing = progress.phase === "compress" || progress.phase === "write.compress";
-	const fontMode = (item?.format || batchElements.Format.value) === "ofd" ? batchElements.FontMode.value : "0";
-	const stage = compressing ? "压缩" : progress.phase?.startsWith("write.") ? "写入" : { open: "读取", pages: "解析", convert: "转换", prepare: "准备", fonts: { 1: "嵌入", 2: "外置" }[fontMode] || "整理", "fonts.prepare": "准备", "fonts.scan": "检查", "fonts.commit": "整理", resources: "资源", references: "检查", write: "写入", export: "导出", pack: "打包", commit: "保存" }[progress.phase] || "处理";
-	const detail = progress.total > 0 ? `${progress.completed}/${progress.total}` : (compressing || progress.phase === "fonts") ? `已处理 ${progress.completed || 0} 项` : "";
+	const { progress, started } = batch.progress;
+	const stage = batchStageLabel(progress.phase);
+	const detail = progress.total > 0 ? `${progress.completed}/${progress.total}` : "";
 	const seconds = Math.floor((performance.now() - started) / 1000);
-	if (item) batchStatus(item, "running", stage);
-	batchElements.Status.textContent = `${progress.phase === "pack" ? "" : `文件 ${position + 1}/${count} · `}正在${stage}${detail ? ` · ${detail}` : ""}${seconds ? ` · ${seconds}秒` : ""}`;
+	batchElements.Status.textContent = `正在${stage}${detail ? ` · ${detail}` : ""}${seconds ? ` · ${seconds}秒` : ""}`;
 	setBatchProgress(progress.completed, progress.total || 1, !(progress.total > 0));
 }
 
@@ -12097,7 +12623,7 @@ async function runBatch() {
 	for (const item of batch.items) {
 		item.inBatch = false;
 		const format = batch.formats.find(format => format.value === (item.format || defaultFormat.value));
-		const key = JSON.stringify([format.value, pageRange(item), batchUsesDPI(item) ? dpi : 0, archive, backend, fontKey, compression, format.value === "ofd" ? Number(batchElements.FontMode.value) : 0]);
+		const key = JSON.stringify([format.value, pageRange(item), batchUsesDPI(item) ? dpi : 0, archive, backend, fontKey, compression, compatibilityPayload(), batchItemFontMode(format.value)]);
 		if (item.settingsKey !== key) {
 			item.status = "pending";
 			item.text = "待转";
@@ -12135,7 +12661,7 @@ async function runBatch() {
 	let packed = false;
 	let batchFontKey = "";
 	const results = new Array(jobs.length);
-	const needsLocalFonts = jobs.some(item => /\.pdf$/i.test(item.file.name) || !["ofd", "txt"].includes(item.format || defaultFormat.value)
+	const needsLocalFonts = jobs.some(item => /\.(pdf|xps|oxps)$/i.test(item.file.name) || !["ofd", "txt"].includes(item.format || defaultFormat.value)
 		|| (item.format || defaultFormat.value) === "ofd" && batchElements.FontMode.value === "1");
 	try {
 		if (needsLocalFonts && fontManager.canReadLocal() && (nativeHost || fontManager.permission === "granted") && !fontManager.catalogLoaded) {
@@ -12177,8 +12703,8 @@ async function runBatch() {
 			const outputName = () => (format.paged ? unique : `${unique}.${format.extension}`).toLowerCase();
 			for (let suffix = 2; names.has(outputName()); suffix++) unique = `${base} (${suffix})`;
 			names.add(outputName());
-			const options = { format: format.value, pages: pageRange(item), dpi, backend, archive, compression, base: unique, credentials: null,
-				fontNames: [...batch.localFonts.keys()], fontMode: format.value === "ofd" ? Number(batchElements.FontMode.value) : 0 };
+			const options = { format: format.value, pages: pageRange(item), dpi, backend, archive, compression, compatibility: compatibilityPayload(), base: unique, credentials: null,
+				fontNames: [...batch.localFonts.keys()], fontMode: batchItemFontMode(format.value) };
 			return { item, format, options };
 		});
 		const limits = nativeHost ? await nativeHost.call("batch", {}) : engineLimits();
@@ -12204,8 +12730,8 @@ async function runBatch() {
 						try {
 							const result = await batchCall(slot, "ofdgoConvertFile", [item.file, options, batchFontArg, destination], progress => batchProgress(item, position, jobs.length, progress));
 							results[position] = result.files;
-							item.details = (result.pdf?.Warnings || []).map(conversionWarningText);
-							for (const font of result.fonts || []) item.details.push(`${font.name}：${font.changed ? options.fontMode === 1 ? "已嵌入" : "已外置" : `未处理 · ${fontBindingError(font.reason)}`}`);
+							item.details = (result.warnings || []).map(conversionWarningText);
+							for (const font of result.fontChanges || []) item.details.push(`${font.name}：${font.changed ? options.fontMode === 1 ? "已嵌入" : "已外置" : `未处理 · ${fontBindingError(font.reason)}`}`);
 							if (result.unchanged && !result.bytes) {
 								batchStatus(item, "unchanged", "原样");
 								item.details = ["无需转换，源文件未改动"];
@@ -12387,7 +12913,7 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 	}
 	const compression = compressionOptions(el.outputCompression.value);
 	const outputOptions = compression.mode ? [compression] : [];
-	const archive = whole && !saving && format.value !== "pdf" && format.value !== "txt";
+	const archive = whole && !saving && !["pdf", "txt", "xps", "oxps"].includes(format.value);
 	const label = archive ? "ZIP" : format.label;
 	const extension = archive ? "zip" : format.extension;
 	const mime = archive ? "application/zip" : format.mime;
@@ -12434,14 +12960,14 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 		if (tab.closed || wasmSeq !== state.wasmSeq) {
 			return;
 		}
-		const readingSave = saving && !state.sourcePDF && !state.editorInfo && indices === null && compression.mode === 0;
-		const pdfLossySave = saving && state.sourcePDF && !state.editorInfo && !state.doc.encryption?.encrypted && indices === null && compression.mode === 2;
+		const readingSave = saving && !state.sourceFormat && !state.editorInfo && indices === null && compression.mode === 0;
+		const sourceLossySave = saving && Boolean(state.sourceFormat) && !state.editorInfo && !state.doc.encryption?.encrypted && indices === null && compression.mode === 2;
 		await detachOverwrittenSources(file, readingSave ? tab : null);
 		if (tab.closed || wasmSeq !== state.wasmSeq) {
 			return;
 		}
 		const destination = !nativeHost && file && file === state.saveHandle && state.saveStamp ? {fileHandle: file, saveStamp: state.saveStamp} : file;
-		if (saving && indices === null && !readingSave && !pdfLossySave) {
+		if (saving && indices === null && !readingSave && !sourceLossySave) {
 			snapshotPrepared = true;
 			savedRevision = state.editorInfo?.revision;
 			encryptionDirty = state.encryptionDirty;
@@ -12449,7 +12975,7 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 			snapshotPending = true;
 			if (tab.closed || wasmSeq !== state.wasmSeq) return;
 		}
-		if (saving && indices === null && !readingSave && !pdfLossySave) {
+		if (saving && indices === null && !readingSave && !sourceLossySave) {
 			background = true;
 			state.exporting = false;
 			setBusy(false, "", 0, "", tab);
@@ -12588,6 +13114,7 @@ async function exportFile(whole, indices = null, value = el.exportFormat.value, 
 		} finally {
 			finishSave?.();
 			if (tab.saveCompletion === saveCompletion) tab.saveCompletion = null;
+			if (!retrySaveAs && !tab.closed && tab.compatibilityPending && !state.wasmExited && active()) syncActiveCompatibility();
 		}
 	}
 	if (retrySaveAs && active() && wasmSeq === state.wasmSeq) return exportFile(whole, indices, value, true);
@@ -13270,8 +13797,8 @@ async function pasteEditorContent(event) {
 			setStatus("一次粘贴一张图片");
 			return;
 		}
-		if (!/^image\/(png|jpeg|bmp|tiff|webp|gif)$/.test(files[0].type)) {
-			setStatus("仅支持PNG、JPG、BMP、TIFF、WebP、GIF图片");
+		if (!/^image\/(png|jpeg|bmp|tiff|webp|gif|jxr|vnd\.ms-photo)$/.test(files[0].type) && !/\.(png|jpe?g|bmp|tiff?|webp|gif|wdp|hdp|jxr|jb2|jbig2)$/i.test(files[0].name || "")) {
+			setStatus("仅支持PNG、JPG、BMP、TIFF、JBIG2、JPEG XR、WebP、GIF图片");
 			return;
 		}
 		await changeDocument("ofdgoInsertImage", null, index, normalizeImageBytes(files[0]), x, y, width);
@@ -14617,16 +15144,31 @@ function enablePageDrag(button, index) {
 
 function conversionWarningText(warning) {
 	const location = [];
-	if (warning.Page > 0) location.push(`第${warning.Page}页`);
-	if (warning.Offset > 0) location.push(`位置${warning.Offset}`);
+	const doc = warning.document || 0;
+	const page = warning.page || 0;
+	const offset = warning.offset || 0;
+	const part = warning.part || "";
+	const element = warning.element || "";
+	const rawMessage = warning.message || "";
+	if (doc > 1) location.push(`第${doc}文档`);
+	if (page > 0) location.push(`第${page}页`);
+	if (part) location.push(part);
+	if (element) location.push(element);
+	if (offset > 0) location.push(`位置${offset}`);
 	const messages = [
 		[/^PDF output intents preserved as metadata; not applied to rendering$/, "输出配置仅保留元数据"],
 		[/^PDF annotation has no usable static appearance$/, "注解缺少可用外观"],
 		[/^invalid PDF widget appearance replaced from field properties$/, "控件外观已按属性重建"],
 		[/^PDF 3D rendering unavailable; normal appearance retained:/, "三维内容使用静态外观"],
-		[/^PDF 3D markup default view visibility applied; view switching not transferred$/, "三维视图仅保留默认状态"]
+		[/^PDF 3D markup default view visibility applied; view switching not transferred$/, "三维视图仅保留默认状态"],
+		[/^package part has no declared ContentType, skipped unless referenced$/, "包内未声明类型的孤立部件已跳过"],
+		[/^(?:PNG pHYs chunk|JPEG JFIF header|JPEG EXIF header|TIFF header) has zero (?:physical density|pixel density|resolution), falling back to 96 DPI$/, "图像物理分辨率缺失或为零，已回退为 96 DPI"],
+		[/^cross-dialect structure namespace /, "文档结构混用跨方言命名空间，已按兼容模式读取"],
+		[/^OpenType cmap subtable .* has non-zero language /, "字体编码表携带非标准语言标记，已忽略"],
+		[/^JPEG XR container tag .* exceeds available /, "JPEG XR 码流声明长度越界，已按实际长度截断"],
+		[/^JPEG XR frequency mode subsequent header bytes used 0xFF escape/, "JPEG XR 频率模式头使用非标逃逸值，已恢复"]
 	];
-	const message = messages.find(([pattern]) => pattern.test(warning.Message))?.[1] || warning.Message;
+	const message = messages.find(([pattern]) => pattern.test(rawMessage))?.[1] || rawMessage;
 	return `${location.length ? location.join(" · ") + "：" : ""}${message}`;
 }
 
@@ -15960,7 +16502,7 @@ function finishOperation(request) {
 }
 
 function cancelDocumentPreparation(tab) {
-	if (!tab.state.sourcePDF || tab.state.pdfComplete) return;
+	if (!tab.state.sourceFormat || tab.state.sourceComplete) return;
 	for (const [id, request] of wasmRequests) if (request.tab === tab && (request.preparing || request.name === "ofdgoPrepareSave")) cancelOperation(id);
 }
 
@@ -15988,7 +16530,7 @@ async function prepareOperation(id, request) {
 	}
 	operationProgress(request);
 	try {
-		await completePDF(tab);
+		await completeSource(tab);
 		if (wasmRequests.get(id) !== request || request.canceled || tab.closed) return;
 		request.preparing = false;
 		request.send();
@@ -16031,13 +16573,13 @@ async function callTabWASM(tab, name, ...args) {
 		wasmRequests.set(id, request);
 		if (request.cancellable && visible) { el.cancelExportButton.hidden = false; el.cancelExportButton.disabled = false; }
 		if (name === "ofdgoExportMedia") wasmRequests.get(id).mediaID = args[0];
-		if (name === "ofdgoOpenPDF" || state.sourcePDF && !state.editorInfo) {
+		if (name === "ofdgoOpenSource" || state.sourceFormat && !state.editorInfo) {
 			const request = wasmRequests.get(id);
 			request.localFonts = fontManager.localEntries();
 			request.fontData = new Map();
-			if (name === "ofdgoOpenPDF") args.push([...request.localFonts.keys()]);
+			if (name === "ofdgoOpenSource") args.push([...request.localFonts.keys()]);
 		}
-		if (name === "ofdgoImportDocuments" || name === "ofdgoImportImages" || name === "ofdgoExportImages" || name === "ofdgoOpenPDF" || name === "ofdgoExportPage" || name === "ofdgoExportDocument" || name === "ofdgoExportAttachment" || name === "ofdgoExportResource" || name === "ofdgoExportVersion" || name === "ofdgoSaveDocument" || name === "ofdgoSaveSigned" || name === "ofdgoImportPages") {
+		if (name === "ofdgoImportDocuments" || name === "ofdgoImportImages" || name === "ofdgoExportImages" || name === "ofdgoOpenSource" || name === "ofdgoExportPage" || name === "ofdgoExportDocument" || name === "ofdgoExportAttachment" || name === "ofdgoExportResource" || name === "ofdgoExportVersion" || name === "ofdgoSaveDocument" || name === "ofdgoSaveSigned" || name === "ofdgoImportPages") {
 			state.exportRequestID = id;
 			if (visible) {
 				el.cancelExportButton.hidden = false;
@@ -16052,7 +16594,7 @@ async function callTabWASM(tab, name, ...args) {
 			}
 			if (name === "ofdgoLoadImport" && ArrayBuffer.isView(args[0]) && !nativeHost) transfer.push(args[0].buffer);
 			const message = {id, name, args};
-			if (name === "ofdgoLoadPDF") message.background = true;
+			if (name === "ofdgoLoadSource") message.background = true;
 			if (name === "ofdgoRenderPage") {
 				const priority = typeof args[7] === "number" ? args[7] : (args[6] ? 5 : 2);
 				message.priority = priority;

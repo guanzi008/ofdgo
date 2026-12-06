@@ -41,7 +41,7 @@ func packagePagePath(directory, id string) string {
 	return path.Join(directory, "Pages", "Page_"+id, "Content.xml")
 }
 
-// appendOFDXMLBeforeClosing 在标准OFD 2016根元素闭合标签前直接追加子XML片段
+// appendOFDXMLBeforeClosing 在标准OFD根元素闭合标签前直接追加子XML片段
 // 入参: data 原XML字节, localName 根元素本地名, addition 待追加子片段
 // 返回: []byte 追加结果, bool 是否满足安全快路径
 func appendOFDXMLBeforeClosing(data []byte, localName string, addition []byte) ([]byte, bool) {
@@ -86,11 +86,12 @@ func appendRawXMLBeforeClosing(data []byte, openPrefix, closeTag string, additio
 	return out, true
 }
 
-// packageAvailableName 仅在包内同名条目冲突时添加序号，路径区分大小写
+// packageAvailableName 在包内同名条目冲突时添加序号，启用路径大小写非标准兼容时按忽略大小写查重
 // 入参: reader 原包，可为nil, files 待写入条目, name 期望路径
 // 返回: string 未占用路径
 func packageAvailableName(reader *Reader, files map[string][]byte, name string) string {
 	base, extension := strings.TrimSuffix(name, path.Ext(name)), path.Ext(name)
+	ignoreCase := reader != nil && reader.compatibility.IgnorePathCase
 	for i := 0; ; i++ {
 		candidate := name
 		if i != 0 {
@@ -98,11 +99,18 @@ func packageAvailableName(reader *Reader, files map[string][]byte, name string) 
 		}
 		occupied := false
 		if reader != nil {
-			_, occupied = reader.packageFile(candidate)
-			_, cached := reader.files[candidate]
-			occupied = occupied || cached || reader.encryptedSource().has(candidate)
+			occupied = reader.hasPackageFile(candidate)
 		}
 		_, pending := files[candidate]
+		if !pending && ignoreCase {
+			cleanCandidate := cleanPackagePath(candidate)
+			for existing := range files {
+				if strings.EqualFold(cleanPackagePath(existing), cleanCandidate) {
+					pending = true
+					break
+				}
+			}
+		}
 		occupied = occupied || pending
 		if !occupied {
 			return candidate
@@ -117,7 +125,7 @@ func packageDataEqual(ctx context.Context, reader *Reader, name string, data []b
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	name = cleanPackagePath(name)
+	name = reader.resolvePackagePath(name)
 	if current, ok := reader.files[name]; ok {
 		return bytes.Equal(current, data), ctx.Err()
 	}
@@ -167,10 +175,7 @@ func mergePackageResources(ctx context.Context, reader *Reader, parts map[string
 		parts[name] = added
 		return name, true, nil
 	}
-	name := reader.ResPath(doc.CommonData.DocumentRes[0])
-	if file, ok := reader.packageFile(name); ok {
-		name = cleanPackagePath(file.Name)
-	}
+	name := reader.resolvePackagePath(reader.ResPath(doc.CommonData.DocumentRes[0]))
 	data, ok := parts[name]
 	if !ok {
 		var err error
@@ -320,9 +325,7 @@ func (e *Editor) packageName(relative string) string {
 		}
 		occupied := false
 		if reader != nil {
-			_, occupied = reader.packageFile(candidate)
-			_, cached := reader.files[candidate]
-			occupied = occupied || cached || reader.encryptedSource().has(candidate)
+			occupied = reader.hasPackageFile(candidate)
 		}
 		if !occupied {
 			_, occupied = cache.used[candidate]

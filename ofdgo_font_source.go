@@ -24,11 +24,16 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"sync"
+	"sync/atomic"
 
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
 )
+
+// processFontCacheLimit 限制进程级只读系统字体解包缓存总字节数
+const processFontCacheLimit = 64 << 20
 
 // 字体来源：文件、文件系统和系统字体
 const (
@@ -39,6 +44,21 @@ const (
 
 // systemFontIndex 按需建立只读系统字体索引
 var systemFontIndex = sync.OnceValue(indexSystemFonts)
+
+// processFontMu、processFontBytes与processFontMap共同维护进程级只读磁盘字体缓存
+var (
+	processFontMu    sync.RWMutex
+	processFontBytes int
+	processFontMap   = make(map[processFontKey][]byte)
+)
+
+// processFontKey 区分磁盘系统字体路径、大小、修改时间及集合面索引
+type processFontKey struct {
+	path    string
+	size    int64
+	modTime int64
+	face    int
+}
 
 // fontSourceKind 字体来源类型
 type fontSourceKind uint8
@@ -88,14 +108,6 @@ type fontFaceResolveError struct {
 	err error
 }
 
-// Error 返回字面解析错误描述
-// 返回: string 错误信息
-func (e fontFaceResolveError) Error() string { return e.err.Error() }
-
-// Unwrap 返回底层字面解析错误
-// 返回: error 底层错误
-func (e fontFaceResolveError) Unwrap() error { return e.err }
-
 // sharedFontSourceIndex 为派生渲染器提供并发安全的目录、文件系统与字体候选共享索引
 type sharedFontSourceIndex struct {
 	mu          sync.RWMutex
@@ -115,6 +127,42 @@ type fontSourceCache struct {
 	fallbackRead bool
 }
 
+// getProcessFontCache 读取进程级只读磁盘字体缓存
+// 入参: key 磁盘字体缓存键
+// 返回: []byte 只读字体数据, bool 是否命中
+func getProcessFontCache(key processFontKey) ([]byte, bool) {
+	processFontMu.RLock()
+	data, ok := processFontMap[key]
+	processFontMu.RUnlock()
+	return data, ok
+}
+
+// putProcessFontCache 写入进程级只读磁盘字体缓存，超总字节预算时清空重填
+// 入参: key 磁盘字体缓存键, data 只读字体数据
+func putProcessFontCache(key processFontKey, data []byte) {
+	if len(data) == 0 || len(data) > processFontCacheLimit/2 {
+		return
+	}
+	processFontMu.Lock()
+	if _, exists := processFontMap[key]; !exists {
+		if processFontBytes+len(data) > processFontCacheLimit {
+			clear(processFontMap)
+			processFontBytes = 0
+		}
+		processFontMap[key] = data
+		processFontBytes += len(data)
+	}
+	processFontMu.Unlock()
+}
+
+// Error 返回字面解析错误描述
+// 返回: string 错误信息
+func (e fontFaceResolveError) Error() string { return e.err.Error() }
+
+// Unwrap 返回底层字面解析错误
+// 返回: error 底层错误
+func (e fontFaceResolveError) Unwrap() error { return e.err }
+
 // newSharedFontSourceIndex 创建并发安全的共享字体来源索引
 // 返回: *sharedFontSourceIndex 共享字体来源索引
 func newSharedFontSourceIndex() *sharedFontSourceIndex {
@@ -122,14 +170,14 @@ func newSharedFontSourceIndex() *sharedFontSourceIndex {
 }
 
 // newFontSourceCache 创建独立字体来源缓存
-// 入参: resources 共享资源策略
+// 入参: runtime 共享运行时策略
 // 返回: *fontSourceCache 字体来源缓存
-func newFontSourceCache(resources *Resources) *fontSourceCache {
+func newFontSourceCache(runtime *Runtime) *fontSourceCache {
 	return &fontSourceCache{
 		shared:      newSharedFontSourceIndex(),
-		data:        resourceCache[fontSourceKey, fontSourceData](resources, 64<<20),
-		collections: resourceCache[fontSourceKey, []byte](resources, 64<<20),
-		resolved:    resourceCache[fontSourceKey, fontSourceResolved](resources, 64<<20),
+		data:        newRenderCache[fontSourceKey, fontSourceData](runtime, 64<<20),
+		collections: newRenderCache[fontSourceKey, []byte](runtime, 64<<20),
+		resolved:    newRenderCache[fontSourceKey, fontSourceResolved](runtime, 64<<20),
 	}
 }
 
@@ -156,18 +204,53 @@ func appendFontSource(sources []fontSource, seen map[fontSourceKey]bool, source 
 	return append(sources, source)
 }
 
-// indexSystemFonts 递归读取系统字体名称，保留集合索引
+// indexSystemFonts 并发读取系统字体表头名称并按原序确定性汇总，保留集合索引
 // 返回: []basefont.FileCandidate 字体候选
 func indexSystemFonts() []basefont.FileCandidate {
 	files := basefont.SystemFiles()
 	candidates := basefont.FileCandidates(files, filepath.Base)
-	for i, candidate := range candidates {
-		file, err := os.Open(candidate.Name)
-		if err != nil {
-			continue
+	n := len(candidates)
+	if n == 0 {
+		return candidates
+	}
+	workers := min(runtime.GOMAXPROCS(0), 8, n)
+	if workers <= 1 {
+		for i, candidate := range candidates {
+			file, err := os.Open(candidate.Name)
+			if err != nil {
+				continue
+			}
+			candidates = basefont.AppendFileNames(candidates, i, basefont.FileNames(file))
+			file.Close()
 		}
-		candidates = basefont.AppendFileNames(candidates, i, basefont.FileNames(file))
-		file.Close()
+		return candidates
+	}
+	allNames := make([][][]string, n)
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= n {
+					return
+				}
+				file, err := os.Open(candidates[i].Name)
+				if err != nil {
+					continue
+				}
+				allNames[i] = basefont.FileNames(file)
+				file.Close()
+			}
+		}()
+	}
+	wg.Wait()
+	for i := range n {
+		if len(allNames[i]) != 0 {
+			candidates = basefont.AppendFileNames(candidates, i, allNames[i])
+		}
 	}
 	return candidates
 }
@@ -283,6 +366,18 @@ func (r *Renderer) readFontSourceKey(key fontSourceKey) ([]byte, error) {
 	if cached, ok := r.fontSourcesCache.data.get(key); ok {
 		return cached.data, cached.err
 	}
+	var procKey processFontKey
+	useProcCache := false
+	if key.kind == fontSourceFile {
+		if info, err := os.Stat(key.name); err == nil && info.Mode().IsRegular() {
+			procKey = processFontKey{path: filepath.Clean(key.name), size: info.Size(), modTime: info.ModTime().UnixNano(), face: key.face}
+			useProcCache = true
+			if cached, ok := getProcessFontCache(procKey); ok {
+				r.fontSourcesCache.data.put(key, fontSourceData{cached, nil}, len(cached)+256)
+				return cached, nil
+			}
+		}
+	}
 	fileKey := key
 	fileKey.face = 0
 	ctx := r.pageContext
@@ -307,6 +402,9 @@ func (r *Renderer) readFontSourceKey(key fontSourceKey) ([]byte, error) {
 	}
 	if err == nil {
 		data, _, err = basefont.SymbolProgram(ctx, data, "")
+	}
+	if err == nil && useProcCache {
+		putProcessFontCache(procKey, data)
 	}
 	if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
 		r.fontSourcesCache.data.put(key, fontSourceData{data, err}, len(data)+256)

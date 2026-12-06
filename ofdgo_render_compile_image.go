@@ -105,7 +105,7 @@ func (c *semanticCompiler) imageObject(object ImageObject, state RenderState) er
 		if err != nil {
 			return err
 		}
-		img, err = imageWithEffects(c.renderer.pageContext, img, mask, imgAlpha)
+		img, err = imageWithEffectsCompat(c.renderer.pageContext, img, mask, imgAlpha, c.renderer.compatibility.RelaxImageMask, c.renderer.renderingStamp && c.renderer.compatibility.TransparentStampBackground)
 		if err != nil {
 			return err
 		}
@@ -177,8 +177,11 @@ func (c *semanticCompiler) drawStampContent(stamp Stamp) error {
 	}
 	if stamp.Type == "ofd" {
 		var opts []ReaderOption
-		if c.renderer.reader != nil && c.renderer.reader.resources != nil {
-			opts = append(opts, WithResources(c.renderer.reader.resources))
+		if runtime := c.renderer.runtime(); runtime != nil {
+			opts = append(opts, WithRuntime(runtime))
+		}
+		if c.renderer.compatibility.IgnorePathCase {
+			opts = append(opts, WithCompatibility(CompatibilityOptions{IgnorePathCase: true}))
 		}
 		reader, err := NewReader(&Input{reader: bytes.NewReader(stamp.Data), size: int64(len(stamp.Data))}, opts...)
 		if err != nil {
@@ -211,6 +214,19 @@ func (c *semanticCompiler) drawStampContent(stamp Stamp) error {
 		}
 		renderer := c.renderer.syncChildRenderer(reader)
 		renderer.transparentBackground = true
+		renderer.compatibility = CompatibilityOptions{
+			IgnorePathCase:             c.renderer.compatibility.IgnorePathCase,
+			RelaxImageMask:             c.renderer.compatibility.RelaxImageMask,
+			TransparentStampBackground: c.renderer.compatibility.TransparentStampBackground,
+		}
+		renderer.renderingStamp = true
+		if len(clip) > 0 {
+			if alpha := c.renderer.compatibility.stampAlphaByte(); alpha < 255 {
+				if c.BeginTransparencyGroup(alpha) {
+					defer c.EndTransparencyGroup()
+				}
+			}
+		}
 		for _, reference := range document.Pages.Page {
 			content, err := reader.PageContentContext(ctx, reference)
 			if err != nil {
@@ -234,7 +250,7 @@ func (c *semanticCompiler) drawStampContent(stamp Stamp) error {
 						stroke := *command.Stroke
 						scale := math.Sqrt(math.Abs(matrix.a*matrix.d - matrix.b*matrix.c))
 						stroke.Width *= scale
-						stroke.DashOffset, stroke.Dashes = scaleCanvasDash(stroke.DashOffset, stroke.Dashes, scale)
+						stroke.DashOffset, stroke.Dashes = scaleDashPattern(stroke.DashOffset, stroke.Dashes, scale)
 						command.Stroke = &stroke
 					}
 				}
@@ -259,6 +275,14 @@ func (c *semanticCompiler) drawStampContent(stamp Stamp) error {
 	img, _, err := baseimage.DecodeContext(ctx, stamp.Data)
 	if err != nil {
 		return err
+	}
+	transparentWhite := c.renderer.compatibility.TransparentStampBackground
+	alpha := c.renderer.compatibility.stampAlphaByte()
+	if transparentWhite || alpha < 255 {
+		img, err = baseimage.ApplyStampCompatibility(ctx, img, transparentWhite, alpha)
+		if err != nil {
+			return err
+		}
 	}
 	return c.stampImage(wrapEncodedImage(img), stamp)
 }

@@ -763,7 +763,8 @@ func (r *Reader) EditorContext(ctx context.Context) (*Editor, error) {
 		}
 	}
 	e := NewEditor()
-	e.runtimeResources = r.resources
+	e.compatibility = r.compatibility
+	e.runtime = r.runtime
 	e.sourceFile = r.sourceFile
 	e.pdfDestinations = r.pdfDestinations.clone()
 	directory := cleanPackagePath(reader.rootDir)
@@ -1129,8 +1130,8 @@ func (e *Editor) sourceMaxID(progress editorProgress) (uint64, error) {
 		}
 	}
 	workers := runtime.GOMAXPROCS(0)
-	if e.runtimeResources != nil && e.runtimeResources.options.Parallelism > 0 && e.runtimeResources.options.Parallelism < workers {
-		workers = e.runtimeResources.options.Parallelism
+	if e.runtime != nil && e.runtime.options.Parallelism > 0 && e.runtime.options.Parallelism < workers {
+		workers = e.runtime.options.Parallelism
 	}
 	archiveMax := uint64(0)
 	if workers <= 1 || len(pending) < 32 {
@@ -1146,7 +1147,7 @@ func (e *Editor) sourceMaxID(progress editorProgress) (uint64, error) {
 			}
 			maximum = max(maximum, id)
 			if cacheableArchive {
-				if _, inFiles := reader.files[cleanPackagePath(name)]; !inFiles {
+				if _, inFiles := reader.files[reader.resolvePackagePath(name)]; !inFiles {
 					archiveMax = max(archiveMax, id)
 				}
 			}
@@ -1193,7 +1194,7 @@ func (e *Editor) sourceMaxID(progress editorProgress) (uint64, error) {
 						}
 						chunkMax = max(chunkMax, id)
 						if cacheableArchive {
-							if _, inFiles := reader.files[cleanPackagePath(name)]; !inFiles {
+							if _, inFiles := reader.files[reader.resolvePackagePath(name)]; !inFiles {
 								chunkArchMax = max(chunkArchMax, id)
 							}
 						}
@@ -1941,7 +1942,7 @@ func (e *Editor) validateImageMask(id string, size image.Point) error {
 	if err != nil {
 		return err
 	}
-	return validateImageMask(context.Background(), mask, size)
+	return validateImageMaskCompat(context.Background(), mask, size, e.compatibility.RelaxImageMask)
 }
 
 // pageAreaBox 解析目标页面的有效区域框并按标准顺序回退

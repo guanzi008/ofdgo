@@ -16,16 +16,24 @@ package ofdgo
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/binary"
 	"fmt"
 	"image"
 	"image/color"
 	"math"
 	"slices"
+	"sync"
+	"sync/atomic"
 
+	"github.com/xiaoqidun/gfxgo"
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
-	"golang.org/x/image/draw"
+)
+
+// 光栅色彩空间枚举
+const (
+	_ rasterColorSpaceKind = iota
+	rasterColorSpaceLinear
+	rasterColorSpaceSRGB
+	rasterColorSpaceGamma
 )
 
 // 光栅后端接收的路径指令
@@ -50,6 +58,26 @@ const (
 	RasterRadial
 	RasterMesh
 )
+
+// renderRGBAPoolLimit 限制池化复用的单张RGBA画布最大字节数，避免超大页常驻堆内存
+const renderRGBAPoolLimit = 64 << 20
+
+// renderRGBAPool 跨单页PNG与JPEG导出并发安全复用临时RGBA画布
+var renderRGBAPool = sync.Pool{}
+
+// rasterColorSpaceKind 表示光栅输出的色彩空间类型
+type rasterColorSpaceKind uint8
+
+// RasterColorSpace 指定光栅输出的色彩空间，零值采用默认色彩空间
+type RasterColorSpace struct {
+	kind  rasterColorSpaceKind
+	gamma float64
+}
+
+// DefaultBackend 内置页面编译与绘制后端，ColorSpace仅影响光栅输出
+type DefaultBackend struct {
+	ColorSpace RasterColorSpace
+}
 
 // RasterPage 已解析的光栅绘制页面，单位为毫米，页面坐标原点在左上角
 // DPI决定像素尺寸和编译时的字形、描边精度，修改DPI后应重新编译
@@ -155,6 +183,21 @@ type RasterSceneReuseBackend interface {
 	PrepareReuse(page *RasterPage, previous RasterScene) (RasterScene, error)
 }
 
+// rasterContextScene 包内可选的带Context取消绘制场景Interface
+type rasterContextScene interface {
+	renderContext(ctx context.Context) (image.Image, error)
+}
+
+// rasterPooledScene 包内可选的复用持久化或池化RGBA画布绘制Interface，调用方用毕须执行归还回调
+type rasterPooledScene interface {
+	renderPooledContext(ctx context.Context, scratch **image.RGBA) (*image.RGBA, func(), error)
+}
+
+// rasterContextPreparer 包内可选的带Context取消场景预编译Interface
+type rasterContextPreparer interface {
+	prepareContext(ctx context.Context, page *RasterPage) (RasterScene, error)
+}
+
 // rasterPreparationKey 隔离渲染器私有的前次场景
 type rasterPreparationKey struct{}
 
@@ -170,17 +213,74 @@ type rasterScene struct {
 	page    *RasterPage
 }
 
-// rasterLinearPixel 保存单遍线性降采样中的预乘浮点累积像素
-type rasterLinearPixel struct {
-	r, g, b, a float64
+// gfxCompiledScene 保存不可变预编译矢量场景与像素尺寸
+type gfxCompiledScene struct {
+	scene *gfxgo.Scene
+	w, h  int
 }
 
-// rasterBoxSpan 保存单个目标像素对应的水平源像素区间与首尾覆盖权重
-type rasterBoxSpan struct {
-	start  int
-	end    int
-	wFirst float64
-	wLast  float64
+// gfxRasterScene 持有预编译gfxgo不可变场景，支持并发无锁重复渲染与原子更新
+type gfxRasterScene struct {
+	backend DefaultBackend
+	space   gfxgo.ColorSpace
+	current atomic.Pointer[gfxCompiledScene]
+}
+
+// init 注册默认渲染后端组合
+func init() {
+	if err := RegisterRenderBackend("default", defaultRenderBackends); err != nil {
+		panic(err)
+	}
+}
+
+// acquireRenderRGBA 从画布池获取指定尺寸的紧密RGBA缓冲并返回归还回调
+// 入参: w 图像宽度, h 图像高度
+// 返回: *image.RGBA 目标画布, func() 归还函数
+func acquireRenderRGBA(w, h int) (*image.RGBA, func()) {
+	need := 4 * w * h
+	var buf *image.RGBA
+	if v := renderRGBAPool.Get(); v != nil {
+		buf = v.(*image.RGBA)
+	}
+	if buf == nil || cap(buf.Pix) < need {
+		buf = image.NewRGBA(image.Rect(0, 0, w, h))
+	} else {
+		buf.Pix = buf.Pix[:need]
+		buf.Stride = 4 * w
+		buf.Rect = image.Rect(0, 0, w, h)
+	}
+	released := false
+	return buf, func() {
+		if released {
+			return
+		}
+		released = true
+		if cap(buf.Pix) <= renderRGBAPoolLimit {
+			renderRGBAPool.Put(buf)
+		}
+	}
+}
+
+// LinearColorSpace 返回线性光栅色彩空间
+// 返回: RasterColorSpace 线性色彩空间
+func LinearColorSpace() RasterColorSpace {
+	return RasterColorSpace{kind: rasterColorSpaceLinear}
+}
+
+// SRGBColorSpace 返回sRGB光栅色彩空间
+// 返回: RasterColorSpace sRGB色彩空间
+func SRGBColorSpace() RasterColorSpace {
+	return RasterColorSpace{kind: rasterColorSpaceSRGB}
+}
+
+// GammaColorSpace 返回指定Gamma值的光栅色彩空间，非正或非有限值回退默认色彩空间
+// 入参: gamma 伽马指数
+// 返回: RasterColorSpace Gamma色彩空间
+func GammaColorSpace(gamma float64) RasterColorSpace {
+	if !finite(gamma) || gamma <= 0 {
+		return RasterColorSpace{}
+	}
+	return RasterColorSpace{kind: rasterColorSpaceGamma, gamma: gamma}
 }
 
 // PrepareRasterScene 准备绘制快照，未实现预编译的后端复用公共指令
@@ -199,634 +299,108 @@ func PrepareRasterScene(backend RasterBackend, page *RasterPage) (RasterScene, e
 	return &rasterScene{backend: backend, page: cloneRasterPage(page)}, nil
 }
 
-// rasterPositive 判断正有限数
-// 入参: v 待检查数值
-// 返回: bool 是否为正有限数
-func rasterPositive(v float64) bool { return v > 0 && !math.IsInf(v, 0) && !math.IsNaN(v) }
+// Name 返回默认后端标识
+// 返回: string 后端标识
+func (DefaultBackend) Name() string { return "default" }
 
-// rasterRadialDomain 求延伸区间内半径非负的最后一个双圆参数
-// 入参: a 二次项系数, b 一次项系数, c 常数项, radius 起始半径, delta 半径变化, extend 延伸标志
-// 返回: float64 参数, bool 是否覆盖采样点
-func rasterRadialDomain(a, b, c, radius, delta float64, extend int) (float64, bool) {
-	x, y := math.NaN(), math.NaN()
-	if a == 0 {
-		if b != 0 {
-			x = -c / b
-		}
-	} else if d := b*b - 4*a*c; d >= 0 {
-		q := -.5 * (b + math.Copysign(math.Sqrt(d), b))
-		if q == 0 {
-			x = -b / (2 * a)
-		} else {
-			x, y = q/a, c/q
-		}
-	}
-	best := math.Inf(-1)
-	for _, t := range []float64{x, y} {
-		if !finite(t) || radius+delta*t < 0 || t < 0 && extend&1 == 0 || t > 1 && extend&2 == 0 {
-			continue
-		}
-		best = math.Max(best, t)
-	}
-	return best, !math.IsInf(best, -1)
+// OpenFont 使用独立字体后端读取字体度量
+// 入参: data 字体数据
+// 返回: FontMetrics 字体度量, error 解析错误
+func (DefaultBackend) OpenFont(data []byte) (FontMetrics, error) {
+	return (SFNTBackend{}).OpenFont(data)
 }
 
-// rasterRadialPosition 求双圆渐变中半径非负的有效参数
-// 入参: a 二次项系数, b 一次项系数, c 常数项, radius 起始半径, delta 半径增量
-// 返回: float64 渐变位置，范围为0至1
-func rasterRadialPosition(a, b, c, radius, delta float64) float64 {
-	x, y := math.NaN(), math.NaN()
-	if a == 0 {
-		if b != 0 {
-			x = -c / b
-		}
-	} else if d := b*b - 4*a*c; d >= 0 {
-		q := -0.5 * (b + math.Copysign(math.Sqrt(d), b))
-		if q == 0 {
-			x = -b / (2 * a)
-		} else {
-			x, y = q/a, c/q
-			if x > y {
-				x, y = y, x
-			}
-		}
-	}
-	for _, t := range []float64{y, x} {
-		if t >= 0 && t <= 1 && radius+delta*t >= 0 {
-			return t
-		}
-	}
-	for _, t := range []float64{x, y} {
-		if t > 0 && radius+delta*t >= 0 {
-			return 1
-		}
-	}
-	return 0
+// ResolveFont 使用独立字体后端解析字体来源
+// 入参: r 渲染器, id 字体标识, exact 是否禁止无关回退
+// 返回: ResolvedFont 字体与来源, error 解析错误
+func (DefaultBackend) ResolveFont(r *Renderer, id string, exact bool) (ResolvedFont, error) {
+	return (SFNTBackend{}).ResolveFont(r, id, exact)
 }
 
-// rasterCommandGeometry 共用指令的页面变换、描边与裁剪，不修改路径或样式
-// 入参: geometry 几何后端, command 绘制指令
-// 返回: GeometryPath 页面轮廓, error 几何或指令错误
-func rasterCommandGeometry(geometry GeometryBackend, command RasterCommand) (GeometryPath, error) {
-	if command.Group != RasterGroupNone {
-		return nil, nil
+// CompilePage 使用公共OFD语义编译器编译页面
+// 入参: ctx 取消Context, r 渲染器, page 页面内容
+// 返回: *RasterPage 绘制页面, error 编译或取消错误
+func (DefaultBackend) CompilePage(ctx context.Context, r *Renderer, page *PageContent) (*RasterPage, error) {
+	if r == nil {
+		return nil, fmt.Errorf("renderer is nil")
 	}
-	if command.Clip != nil && len(command.Clip) == 0 {
-		return nil, nil
+	if page == nil {
+		return nil, fmt.Errorf("page is nil")
 	}
-	var path GeometryPath
-	if command.Image != nil {
-		bounds := command.Image.Bounds()
-		if bounds.Empty() {
-			return nil, nil
-		}
-		path = geometryRectangle(Box{X: float64(bounds.Min.X), Y: float64(bounds.Min.Y), W: float64(bounds.Dx()), H: float64(bounds.Dy())})
-	} else {
-		if len(command.Path) == 0 || command.Paint.Gradient == nil && command.Paint.Color.A == 0 {
-			return nil, nil
-		}
-		for _, segment := range command.Path {
-			if segment.Verb > RasterClose {
-				return nil, fmt.Errorf("unsupported raster path verb %d", segment.Verb)
-			}
-		}
-		path = geometryFromRaster(command.Path)
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	matrix := MatrixFromValues([6]float64(command.Transform))
-	path, err := geometry.Transform(path, matrix)
+	prefetch := &pageImagePrefetch{}
+	ctx = context.WithValue(ctx, pageImagePrefetchKey{}, prefetch)
+	return (OFDCompiler{}).CompilePage(ctx, r, page)
+}
+
+// PageText 使用公共OFD语义编译器提取页面原文与坐标
+// 入参: ctx 取消Context, r 渲染器, page 页面内容
+// 返回: *PageText 页面文字, error 提取或取消错误
+func (DefaultBackend) PageText(ctx context.Context, r *Renderer, page *PageContent) (*PageText, error) {
+	return (OFDCompiler{}).PageText(ctx, r, page)
+}
+
+// MeasureObject 使用公共OFD语义编译器计算对象精确范围与可选轮廓
+// 入参: ctx 取消Context, r 渲染器, object 对象, options 度量选项
+// 返回: ObjectMeasurement 对象度量, error 度量或取消错误
+func (DefaultBackend) MeasureObject(ctx context.Context, r *Renderer, object GraphicObject, options MeasureOptions) (ObjectMeasurement, error) {
+	return (OFDCompiler{}).MeasureObject(ctx, r, object, options)
+}
+
+// Prepare 预编译只读光栅页面为不可变矢量场景，重复渲染时免去指令录制开销
+// 入参: page 只读页面
+// 返回: RasterScene 可重复绘制场景, error 准备错误
+func (b DefaultBackend) Prepare(page *RasterPage) (RasterScene, error) {
+	return b.prepareContext(context.Background(), page)
+}
+
+// Render 按取消Context绘制已编译页面，不修改输入数据
+// 入参: ctx 取消Context, page 只读页面
+// 返回: image.Image 图像, error 绘制或取消错误
+func (b DefaultBackend) Render(ctx context.Context, page *RasterPage) (image.Image, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	compiled, err := b.compileGfxScene(ctx, page)
 	if err != nil {
 		return nil, err
 	}
-	if command.Image == nil && command.Stroke != nil {
-		if err := validateStrokeOptions(*command.Stroke); err != nil {
-			return nil, err
-		}
-		path, err = geometry.Stroke(path, *command.Stroke)
-		if err != nil {
-			return nil, err
-		}
-	} else if command.EvenOdd && command.Clip != nil {
-		path, err = geometry.Normalize(path, true)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if command.Clip != nil {
-		for _, segment := range command.Clip {
-			if segment.Verb > RasterClose {
-				return nil, fmt.Errorf("unsupported raster clip verb %d", segment.Verb)
-			}
-		}
-		clip := geometryFromRaster(command.Clip)
-		path, err = clipGeometry(geometry, path, &clip)
-		if err != nil {
-			return nil, err
-		}
-	}
-	return path, nil
-}
-
-// rasterClipKey 区分页面尺寸、分辨率和裁剪路径
-// 入参: page 页面, path 页面坐标路径
-// 返回: [32]byte 缓存键
-func rasterClipKey(page *RasterPage, path []RasterSegment) [32]byte {
-	hash := sha256.New()
-	var data [8]byte
-	number := func(v float64) {
-		binary.LittleEndian.PutUint64(data[:], math.Float64bits(v))
-		hash.Write(data[:])
-	}
-	number(page.Width)
-	number(page.Height)
-	number(page.DPI)
-	for _, s := range path {
-		hash.Write([]byte{byte(s.Verb)})
-		for _, p := range []RasterPoint{s.End, s.Control1, s.Control2} {
-			number(p.X)
-			number(p.Y)
-		}
-	}
-	var key [32]byte
-	copy(key[:], hash.Sum(nil))
-	return key
-}
-
-// rasterClipMask 使用所选后端生成区域化透明度蒙版，同页相同裁剪可复用并响应取消
-// 入参: ctx 取消上下文, backend 光栅后端, page 页面, path 页面坐标裁剪, cache 蒙版缓存
-// 返回: *image.Alpha 页面像素坐标蒙版, error 绘制或取消错误
-func rasterClipMask(ctx context.Context, backend RasterBackend, page *RasterPage, path []RasterSegment, cache *renderCache[[32]byte, *image.Alpha]) (*image.Alpha, error) {
-	if err := ctx.Err(); err != nil {
+	img := image.NewRGBA(image.Rect(0, 0, compiled.w, compiled.h))
+	if err := gfxgo.RenderInto(ctx, compiled.scene, img, gfxgo.RenderOptions{
+		ColorSpace: b.ColorSpace.gfxSpace(),
+	}); err != nil {
 		return nil, err
 	}
-	key := rasterClipKey(page, path)
-	if mask, ok := cache.get(key); ok {
-		return mask, nil
+	return img, nil
+}
+
+// RenderInto 按取消Context在调用方独占的紧密RGBA缓冲中重新绘制，不修改页面或保留缓冲
+// 入参: ctx 取消Context, page 只读页面, target 原点为零且尺寸匹配的目标缓冲
+// 返回: error 参数、取消或绘制错误
+func (b DefaultBackend) RenderInto(ctx context.Context, page *RasterPage, target *image.RGBA) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	w, h, err := page.PixelSize()
 	if err != nil {
-		return nil, err
-	}
-	matrix := page.PixelTransform(RasterMatrix{1, 0, 0, 1, 0, 0}, h)
-	minX, minY, maxX, maxY := math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
-	include := func(p RasterPoint) {
-		p = matrix.Apply(p)
-		minX = math.Min(minX, p.X)
-		minY = math.Min(minY, p.Y)
-		maxX = math.Max(maxX, p.X)
-		maxY = math.Max(maxY, p.Y)
-	}
-	for _, s := range path {
-		switch s.Verb {
-		case RasterMove, RasterLine:
-			include(s.End)
-		case RasterQuad:
-			include(s.End)
-			include(s.Control1)
-		case RasterCubic:
-			include(s.End)
-			include(s.Control1)
-			include(s.Control2)
-		case RasterClose:
-		default:
-			return nil, fmt.Errorf("invalid clip path command %d", s.Verb)
-		}
-	}
-	if len(path) == 0 || minX > maxX || minY > maxY {
-		return image.NewAlpha(image.Rectangle{}), nil
-	}
-	if !finite(minX) || !finite(minY) || !finite(maxX) || !finite(maxY) {
-		return nil, fmt.Errorf("invalid clip coordinates")
-	}
-	bounds := image.Rect(int(math.Max(0, math.Min(float64(w), math.Floor(minX)-1))), int(math.Max(0, math.Min(float64(h), math.Floor(minY)-1))), int(math.Max(0, math.Min(float64(w), math.Ceil(maxX)+1))), int(math.Max(0, math.Min(float64(h), math.Ceil(maxY)+1))))
-	mask := image.NewAlpha(bounds)
-	if !bounds.Empty() {
-		scale := page.DPI / 25.4
-		local := &RasterPage{Width: float64(bounds.Dx()) / scale, Height: float64(bounds.Dy()) / scale, DPI: page.DPI}
-		local.Commands = []RasterCommand{{Path: path, Paint: RasterPaint{Color: color.RGBA{255, 255, 255, 255}}, Transform: RasterMatrix{1, 0, 0, 1, -float64(bounds.Min.X) / scale, (matrix[5] - float64(bounds.Min.Y)) / scale}}}
-		pixels, err := backend.Render(ctx, local)
-		if cancelErr := ctx.Err(); cancelErr != nil {
-			return nil, cancelErr
-		}
-		if err != nil {
-			return nil, err
-		}
-		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-			if (y-bounds.Min.Y)&63 == 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
-				}
-			}
-			start := mask.PixOffset(bounds.Min.X, y)
-			row := mask.Pix[start : start+bounds.Dx()]
-			for x := range row {
-				row[x] = uint8(baseimage.AlphaAt(pixels, x, y-bounds.Min.Y) >> 8)
-			}
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	cache.put(key, mask, len(mask.Pix)+256)
-	return mask, nil
-}
-
-// rasterLinearUnit16 将归一化浮点分量裁切并舍入为十六位无符号整型
-// 入参: v 归一化通道值
-// 返回: uint16 十六位分量值
-func rasterLinearUnit16(v float64) uint16 {
-	if v <= 0 || math.IsNaN(v) {
-		return 0
-	}
-	if v >= 1 {
-		return 65535
-	}
-	return uint16(v*65535 + 0.5)
-}
-
-// rasterBoxSpans 预计算面积盒滤波降采样在水平轴上的源像素覆盖区间与权重
-// 入参: srcLen 源宽度, dstLen 目标宽度
-// 返回: []rasterBoxSpan 水平覆盖表
-func rasterBoxSpans(srcLen, dstLen int) []rasterBoxSpan {
-	spans := make([]rasterBoxSpan, dstLen)
-	scale := float64(srcLen) / float64(dstLen)
-	for dx := range dstLen {
-		x0 := float64(dx) * scale
-		x1 := float64(dx+1) * scale
-		start := int(math.Floor(x0))
-		end := min(srcLen, int(math.Ceil(x1)))
-		if end <= start {
-			end = min(srcLen, start+1)
-		}
-		wFirst := min(float64(start+1), x1) - max(float64(start), x0)
-		wLast := min(float64(end), x1) - max(float64(end-1), x0)
-		spans[dx] = rasterBoxSpan{start: start, end: end, wFirst: wFirst, wLast: wLast}
-	}
-	return spans
-}
-
-// accumulateLinearRow 按源像素布局将单行源像素查表转为线性预乘颜色并累加至目标行缓冲
-// 入参: acc 目标行累加缓冲, src 源图像, sb 源边界, rowY 相对行偏移, wy 垂直权重, xSpans 水平覆盖表, lut 非线性转线性查表, palLinear 调色板线性预乘表
-func accumulateLinearRow(acc []rasterLinearPixel, src image.Image, sb image.Rectangle, rowY int, wy float64, xSpans []rasterBoxSpan, lut *[256]float64, palLinear []rasterLinearPixel) {
-	sw := sb.Dx()
-	y := sb.Min.Y + rowY
-	switch s := src.(type) {
-	case *image.NRGBA:
-		start := s.PixOffset(sb.Min.X, y)
-		row := s.Pix[start : start+sw*4]
-		for dx, sp := range xSpans {
-			var lr, lg, lb, la float64
-			for x := sp.start; x < sp.end; x++ {
-				o := x * 4
-				a := row[o+3]
-				if a == 0 {
-					continue
-				}
-				wx := 1.0
-				if x == sp.start {
-					wx = sp.wFirst
-				} else if x == sp.end-1 {
-					wx = sp.wLast
-				}
-				if a == 255 {
-					lr += lut[row[o]] * wx
-					lg += lut[row[o+1]] * wx
-					lb += lut[row[o+2]] * wx
-					la += wx
-				} else {
-					wa := wx * float64(a) / 255.0
-					lr += lut[row[o]] * wa
-					lg += lut[row[o+1]] * wa
-					lb += lut[row[o+2]] * wa
-					la += wa
-				}
-			}
-			acc[dx].r += lr * wy
-			acc[dx].g += lg * wy
-			acc[dx].b += lb * wy
-			acc[dx].a += la * wy
-		}
-	case *image.RGBA:
-		start := s.PixOffset(sb.Min.X, y)
-		row := s.Pix[start : start+sw*4]
-		for dx, sp := range xSpans {
-			var lr, lg, lb, la float64
-			for x := sp.start; x < sp.end; x++ {
-				o := x * 4
-				a := row[o+3]
-				if a == 0 {
-					continue
-				}
-				wx := 1.0
-				if x == sp.start {
-					wx = sp.wFirst
-				} else if x == sp.end-1 {
-					wx = sp.wLast
-				}
-				if a == 255 {
-					lr += lut[row[o]] * wx
-					lg += lut[row[o+1]] * wx
-					lb += lut[row[o+2]] * wx
-					la += wx
-				} else {
-					ua := uint32(a)
-					r := uint8(min(255, (uint32(row[o])*255+ua/2)/ua))
-					g := uint8(min(255, (uint32(row[o+1])*255+ua/2)/ua))
-					b := uint8(min(255, (uint32(row[o+2])*255+ua/2)/ua))
-					wa := wx * float64(a) / 255.0
-					lr += lut[r] * wa
-					lg += lut[g] * wa
-					lb += lut[b] * wa
-					la += wa
-				}
-			}
-			acc[dx].r += lr * wy
-			acc[dx].g += lg * wy
-			acc[dx].b += lb * wy
-			acc[dx].a += la * wy
-		}
-	case *image.Gray:
-		start := s.PixOffset(sb.Min.X, y)
-		row := s.Pix[start : start+sw]
-		for dx, sp := range xSpans {
-			var ly, la float64
-			for x := sp.start; x < sp.end; x++ {
-				wx := 1.0
-				if x == sp.start {
-					wx = sp.wFirst
-				} else if x == sp.end-1 {
-					wx = sp.wLast
-				}
-				ly += lut[row[x]] * wx
-				la += wx
-			}
-			v := ly * wy
-			acc[dx].r += v
-			acc[dx].g += v
-			acc[dx].b += v
-			acc[dx].a += la * wy
-		}
-	case *image.Paletted:
-		start := s.PixOffset(sb.Min.X, y)
-		row := s.Pix[start : start+sw]
-		for dx, sp := range xSpans {
-			var lr, lg, lb, la float64
-			for x := sp.start; x < sp.end; x++ {
-				idx := int(row[x])
-				if idx >= len(palLinear) {
-					continue
-				}
-				p := palLinear[idx]
-				if p.a == 0 {
-					continue
-				}
-				wx := 1.0
-				if x == sp.start {
-					wx = sp.wFirst
-				} else if x == sp.end-1 {
-					wx = sp.wLast
-				}
-				lr += p.r * wx
-				lg += p.g * wx
-				lb += p.b * wx
-				la += p.a * wx
-			}
-			acc[dx].r += lr * wy
-			acc[dx].g += lg * wy
-			acc[dx].b += lb * wy
-			acc[dx].a += la * wy
-		}
-	case *image.YCbCr:
-		for dx, sp := range xSpans {
-			var lr, lg, lb, la float64
-			for x := sp.start; x < sp.end; x++ {
-				wx := 1.0
-				if x == sp.start {
-					wx = sp.wFirst
-				} else if x == sp.end-1 {
-					wx = sp.wLast
-				}
-				yc := s.YCbCrAt(sb.Min.X+x, y)
-				r, g, b := color.YCbCrToRGB(yc.Y, yc.Cb, yc.Cr)
-				lr += lut[r] * wx
-				lg += lut[g] * wx
-				lb += lut[b] * wx
-				la += wx
-			}
-			acc[dx].r += lr * wy
-			acc[dx].g += lg * wy
-			acc[dx].b += lb * wy
-			acc[dx].a += la * wy
-		}
-	default:
-		for dx, sp := range xSpans {
-			var lr, lg, lb, la float64
-			for x := sp.start; x < sp.end; x++ {
-				c := baseimage.NRGBAAt(src, sb.Min.X+x, y)
-				if c.A == 0 {
-					continue
-				}
-				wx := 1.0
-				if x == sp.start {
-					wx = sp.wFirst
-				} else if x == sp.end-1 {
-					wx = sp.wLast
-				}
-				if c.A == 255 {
-					lr += lut[c.R] * wx
-					lg += lut[c.G] * wx
-					lb += lut[c.B] * wx
-					la += wx
-				} else {
-					wa := wx * float64(c.A) / 255.0
-					lr += lut[c.R] * wa
-					lg += lut[c.G] * wa
-					lb += lut[c.B] * wa
-					la += wa
-				}
-			}
-			acc[dx].r += lr * wy
-			acc[dx].g += lg * wy
-			acc[dx].b += lb * wy
-			acc[dx].a += la * wy
-		}
-	}
-}
-
-// downsampleRasterImage 对缩小超过两倍的八位大图执行单遍线性空间面积盒滤波降采样并同步调整指令变换
-// 入参: ctx 取消上下文, src 源像素图像, command 图像绘制指令, page 光栅页面, pageH 整页像素高度, lut 非线性转线性查表
-// 返回: *image.NRGBA64 线性十六位降采样图像, RasterCommand 调整后的指令, bool 是否执行了预降采样, error 取消错误
-func downsampleRasterImage(ctx context.Context, src image.Image, command RasterCommand, page *RasterPage, pageH int, lut *[256]float64) (*image.NRGBA64, RasterCommand, bool, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, command, false, err
-	}
-	if lut == nil || baseimage.HighPrecision(src) {
-		return nil, command, false, nil
-	}
-	if _, padded := src.(*rasterPaddedImage); padded {
-		return nil, command, false, nil
-	}
-	sb := src.Bounds()
-	sw, sh := sb.Dx(), sb.Dy()
-	if sw <= 0 || sh <= 0 || int64(sw)*int64(sh) < 256*256 {
-		return nil, command, false, nil
-	}
-	m := page.PixelTransform(command.Transform, pageH)
-	sx, sy := math.Hypot(m[0], m[1]), math.Hypot(m[2], m[3])
-	if !finite(sx) || !finite(sy) || sx <= 0 || sy <= 0 || sx >= 0.5 || sy >= 0.5 {
-		return nil, command, false, nil
-	}
-	dw := max(1, int(math.Ceil(float64(sw)*sx*1.5)))
-	dh := max(1, int(math.Ceil(float64(sh)*sy*1.5)))
-	if dw >= sw || dh >= sh || int64(dw)*int64(dh)*2 >= int64(sw)*int64(sh) {
-		return nil, command, false, nil
-	}
-	var palLinear []rasterLinearPixel
-	if pal, ok := src.(*image.Paletted); ok {
-		palLinear = make([]rasterLinearPixel, len(pal.Palette))
-		for idx, c := range pal.Palette {
-			nc := color.NRGBAModel.Convert(c).(color.NRGBA)
-			if nc.A == 0 {
-				continue
-			}
-			if nc.A == 255 {
-				palLinear[idx] = rasterLinearPixel{r: lut[nc.R], g: lut[nc.G], b: lut[nc.B], a: 1}
-			} else {
-				af := float64(nc.A) / 255.0
-				palLinear[idx] = rasterLinearPixel{r: lut[nc.R] * af, g: lut[nc.G] * af, b: lut[nc.B] * af, a: af}
-			}
-		}
-	}
-	xSpans := rasterBoxSpans(sw, dw)
-	acc := make([]rasterLinearPixel, dw)
-	down := image.NewNRGBA64(image.Rect(0, 0, dw, dh))
-	yScale := float64(sh) / float64(dh)
-	invArea := (float64(dw) * float64(dh)) / (float64(sw) * float64(sh))
-	for dy := range dh {
-		if err := ctx.Err(); err != nil {
-			return nil, command, false, err
-		}
-		clear(acc)
-		y0 := float64(dy) * yScale
-		y1 := float64(dy+1) * yScale
-		sy0 := int(math.Floor(y0))
-		sy1 := min(sh, int(math.Ceil(y1)))
-		for rowY := sy0; rowY < sy1; rowY++ {
-			wy := min(float64(rowY+1), y1) - max(float64(rowY), y0)
-			if wy <= 0 {
-				continue
-			}
-			accumulateLinearRow(acc, src, sb, rowY, wy, xSpans, lut, palLinear)
-		}
-		dstRow := down.Pix[dy*down.Stride : dy*down.Stride+dw*8]
-		for dx, p := range acc {
-			a16 := rasterLinearUnit16(p.a * invArea)
-			if a16 == 0 || p.a <= 0 {
-				continue
-			}
-			invA := 1.0 / p.a
-			r16 := rasterLinearUnit16(p.r * invA)
-			g16 := rasterLinearUnit16(p.g * invA)
-			b16 := rasterLinearUnit16(p.b * invA)
-			off := dx * 8
-			dstRow[off], dstRow[off+1] = byte(r16>>8), byte(r16)
-			dstRow[off+2], dstRow[off+3] = byte(g16>>8), byte(g16)
-			dstRow[off+4], dstRow[off+5] = byte(b16>>8), byte(b16)
-			dstRow[off+6], dstRow[off+7] = byte(a16>>8), byte(a16)
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, command, false, err
-	}
-	if sb.Min != (image.Point{}) {
-		command.Transform[4] += command.Transform[0]*float64(sb.Min.X) + command.Transform[2]*float64(sb.Min.Y)
-		command.Transform[5] += command.Transform[1]*float64(sb.Min.X) + command.Transform[3]*float64(sb.Min.Y)
-	}
-	scaleX, scaleY := float64(sw)/float64(dw), float64(sh)/float64(dh)
-	command.Transform[0] *= scaleX
-	command.Transform[1] *= scaleX
-	command.Transform[2] *= scaleY
-	command.Transform[3] *= scaleY
-	return down, command, true, nil
-}
-
-// drawRasterImageCommandOffset 在带页面像素偏移的目标缓冲上绘制图像与裁剪蒙版
-// 入参: ctx 取消上下文, backend 当前后端, page 页面, dst 目标图像, offset 目标左上角在整页像素中的偏移, pageH 整页像素高度, src 原始图像, command 图像指令, cache 蒙版缓存
-// 返回: error 裁剪绘制或取消错误
-func drawRasterImageCommandOffset(ctx context.Context, backend RasterBackend, page *RasterPage, dst draw.Image, offset image.Point, pageH int, src image.Image, command RasterCommand, cache *renderCache[[32]byte, *image.Alpha]) error {
-	if err := ctx.Err(); err != nil {
 		return err
 	}
-	m := page.PixelTransform(command.Transform, pageH)
-	localM := m
-	localM[4] -= float64(offset.X)
-	localM[5] -= float64(offset.Y)
-	if command.Clip == nil {
-		baseimage.DrawPixelsInterpolate(dst, src, localM, draw.Over, command.Interpolate)
-		return ctx.Err()
+	if target == nil || target.Rect != image.Rect(0, 0, w, h) || target.Stride != 4*w || len(target.Pix) < 4*w*h {
+		return fmt.Errorf("invalid raster target buffer")
 	}
-	mask, err := rasterClipMask(ctx, backend, page, command.Clip, cache)
+	compiled, err := b.compileGfxScene(ctx, page)
 	if err != nil {
 		return err
 	}
-	if mask.Rect.Empty() {
-		return nil
-	}
-	dstPageBounds := dst.Bounds().Add(offset)
-	bounds := mask.Rect.Intersect(dstPageBounds).Intersect(baseimage.TransformBounds(src.Bounds(), m, dstPageBounds))
-	if bounds.Empty() {
-		return nil
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	var layer draw.Image
-	if _, isRGBA := dst.(*image.RGBA); isRGBA && !baseimage.HighPrecision(src) {
-		layer = image.NewRGBA(bounds)
-	} else {
-		layer = image.NewRGBA64(bounds)
-	}
-	baseimage.DrawPixelsInterpolate(layer, baseimage.PixelSource(src), m, draw.Src, command.Interpolate)
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	draw.DrawMask(dst, bounds.Sub(offset), layer, bounds.Min, mask, bounds.Min, draw.Over)
-	return ctx.Err()
-}
-
-// cloneRasterPage 隔离可变指令，源图片按接口约定只读借用
-// 入参: page 绘制页面
-// 返回: *RasterPage 指令快照
-func cloneRasterPage(page *RasterPage) *RasterPage {
-	result := *page
-	result.Commands = slices.Clone(page.Commands)
-	for i := range result.Commands {
-		cmd := &result.Commands[i]
-		cmd.Path, cmd.Clip = slices.Clone(cmd.Path), slices.Clone(cmd.Clip)
-		if cmd.Interpolate != nil {
-			v := *cmd.Interpolate
-			cmd.Interpolate = &v
-		}
-		if cmd.Stroke != nil {
-			stroke := *cmd.Stroke
-			stroke.Dashes = slices.Clone(stroke.Dashes)
-			cmd.Stroke = &stroke
-		}
-		if cmd.Paint.Gradient != nil {
-			gradient := *cmd.Paint.Gradient
-			gradient.Stops = slices.Clone(gradient.Stops)
-			if gradient.Mesh != nil {
-				mesh := *gradient.Mesh
-				mesh.Triangles = slices.Clone(mesh.Triangles)
-				gradient.Mesh = &mesh
-			}
-			if gradient.Spread != nil {
-				spread := *gradient.Spread
-				gradient.Spread = &spread
-			}
-			cmd.Paint.Gradient = &gradient
-		}
-	}
-	return &result
+	return gfxgo.RenderInto(ctx, compiled.scene, target, gfxgo.RenderOptions{
+		ColorSpace: b.ColorSpace.gfxSpace(),
+		Background: &gfxgo.Transparent,
+	})
 }
 
 // PixelSize 检查页面尺寸并计算目标像素大小，合法正尺寸至少保留一个像素
@@ -855,8 +429,8 @@ func (p *RasterPage) Bounds(geometry GeometryBackend) (Box, error) {
 	return p.BoundsContext(context.Background(), geometry)
 }
 
-// BoundsContext 按上下文度量只读绘制指令，取消或失败时不返回部分范围
-// 入参: ctx 取消上下文, geometry 几何后端
+// BoundsContext 按Context度量只读绘制指令，取消或失败时不返回部分范围
+// 入参: ctx 取消Context, geometry 几何后端
 // 返回: Box 毫米坐标范围, error 取消、几何或指令错误
 func (p *RasterPage) BoundsContext(ctx context.Context, geometry GeometryBackend) (Box, error) {
 	if err := ctx.Err(); err != nil {
@@ -960,6 +534,647 @@ func (m RasterMatrix) Inverse() (RasterMatrix, error) {
 		return RasterMatrix{}, fmt.Errorf("invalid raster transform")
 	}
 	return RasterMatrix(inverse.Values()), nil
+}
+
+// At 采样局部坐标下的渐变，使用预乘颜色插值
+// 入参: x 横坐标, y 纵坐标
+// 返回: color.RGBA 采样颜色
+func (g *RasterGradient) At(x, y float64) color.RGBA {
+	if g.Kind == RasterMesh {
+		return g.Mesh.At(x, y)
+	}
+	dx, dy := g.End.X-g.Start.X, g.End.Y-g.Start.Y
+	px, py := x-g.Start.X, y-g.Start.Y
+	t := 0.0
+	if g.Kind == RasterRadial {
+		dr := g.R1 - g.R0
+		a, b, c := dx*dx+dy*dy-dr*dr, -2*(px*dx+py*dy+g.R0*dr), px*px+py*py-g.R0*g.R0
+		if g.Spread == nil {
+			t = rasterRadialPosition(a, b, c, g.R0, dr)
+		} else if math.Hypot(dx, dy) < math.Abs(dr) {
+			d := b*b - 4*a*c
+			if a == 0 || !(d >= 0) {
+				return color.RGBA{}
+			}
+			t = (-b - math.Copysign(math.Sqrt(d), dr)) / (2 * a)
+		} else {
+			var ok bool
+			t, ok = rasterRadialDomain(a, b, c, g.R0, dr, g.Spread.Extend)
+			if !ok {
+				return color.RGBA{}
+			}
+		}
+	} else if length := dx*dx + dy*dy; length > 0 {
+		t = (px*dx + py*dy) / length
+	}
+	if spread := g.Spread; spread != nil {
+		if math.IsNaN(t) || math.IsInf(t, 0) {
+			return color.RGBA{}
+		}
+		if t < 0 && spread.Extend&1 == 0 || t > 1 && spread.Extend&2 == 0 {
+			return color.RGBA{}
+		}
+		period := spread.Period
+		if period <= 0 {
+			period = 1
+		}
+		switch spread.MapType {
+		case "Repeat":
+			t = math.Mod(t, period)
+			if t < 0 {
+				t += period
+			}
+			t /= period
+		case "Reflect":
+			t = reflectShdPosition(math.Mod(t, 2*period) / period)
+		}
+	}
+	return g.colorAt(t)
+}
+
+// PreparePage 编译并准备当前配置的独立页面快照，按后端能力复用未修改指令
+// 每次重新解释源页面，按内容使模板、签章、字体及样式派生数据失效
+// 入参: page 源页面
+// 返回: RasterScene 可重复绘制场景, error 编译或准备错误
+func (r *Renderer) PreparePage(page *PageContent) (RasterScene, error) {
+	return r.PreparePageContext(context.Background(), page)
+}
+
+// PreparePageContext 按取消Context编译并准备当前配置的独立页面快照
+// 入参: ctx 取消Context，nil使用后台Context, page 源页面
+// 返回: RasterScene 可重复绘制场景, error 编译、准备或取消错误
+func (r *Renderer) PreparePageContext(ctx context.Context, page *PageContent) (RasterScene, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if r.backends.Raster == nil {
+		return nil, fmt.Errorf("raster scene: %w", ErrBackendUnavailable)
+	}
+	compiled, err := r.CompilePageContext(ctx, page)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if backend, ok := r.backends.Raster.(RasterSceneReuseBackend); ok {
+		state, _ := r.backendStates[rasterPreparationKey{}].(rasterPreparationState)
+		var previous RasterScene
+		if sameBackend(state.backend, r.backends.Raster) {
+			previous = state.scene
+		}
+		scene, err := backend.PrepareReuse(compiled, previous)
+		if err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		r.backendStates[rasterPreparationKey{}] = rasterPreparationState{backend: r.backends.Raster, scene: scene}
+		return scene, nil
+	}
+	if preparer, ok := r.backends.Raster.(rasterContextPreparer); ok {
+		scene, err := preparer.prepareContext(ctx, compiled)
+		if err != nil {
+			return nil, err
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		return scene, nil
+	}
+	scene, err := PrepareRasterScene(r.backends.Raster, compiled)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return scene, nil
+}
+
+// Render 绘制固定快照
+// 返回: image.Image 独立图像, error 绘制错误
+func (s *rasterScene) Render() (image.Image, error) {
+	return s.backend.Render(context.Background(), s.page)
+}
+
+// Render 绘制预编译矢量场景，返回独立图像
+// 返回: image.Image 独立图像, error 绘制错误
+func (s *gfxRasterScene) Render() (image.Image, error) {
+	return s.renderContext(context.Background())
+}
+
+// Update 按新页面重新编译矢量场景，失败时保留原场景不变
+// 入参: page 新的只读页面
+// 返回: error 编译错误
+func (s *gfxRasterScene) Update(page *RasterPage) error {
+	compiled, err := s.backend.compileGfxScene(context.Background(), page)
+	if err != nil {
+		return err
+	}
+	s.current.Store(compiled)
+	return nil
+}
+
+// renderContext 按取消Context将预编译矢量场景光栅化为独立RGBA图像
+// 入参: ctx 取消Context
+// 返回: image.Image 独立图像, error 绘制或取消错误
+func (s *gfxRasterScene) renderContext(ctx context.Context) (image.Image, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cur := s.current.Load()
+	img := image.NewRGBA(image.Rect(0, 0, cur.w, cur.h))
+	if err := gfxgo.RenderInto(ctx, cur.scene, img, gfxgo.RenderOptions{
+		ColorSpace: s.space,
+	}); err != nil {
+		return nil, err
+	}
+	return img, nil
+}
+
+// noopRenderRelease 提供复用调用方独占画布时的零分配空归还回调
+func noopRenderRelease() {}
+
+// renderPooledContext 按取消Context将预编译矢量场景光栅化至调用方持久化或池化RGBA画布，供编码后即时归还
+// 入参: ctx 取消Context, scratch 可选调用方独占持久画布指针
+// 返回: *image.RGBA 临时画布, func() 归还回调, error 绘制或取消错误
+func (s *gfxRasterScene) renderPooledContext(ctx context.Context, scratch **image.RGBA) (*image.RGBA, func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	cur := s.current.Load()
+	var img *image.RGBA
+	var release func()
+	if scratch != nil {
+		need := 4 * cur.w * cur.h
+		buf := *scratch
+		if buf == nil || cap(buf.Pix) < need {
+			buf = image.NewRGBA(image.Rect(0, 0, cur.w, cur.h))
+			if cap(buf.Pix) <= renderRGBAPoolLimit {
+				*scratch = buf
+			}
+		} else {
+			buf.Pix = buf.Pix[:need]
+			buf.Stride = 4 * cur.w
+			buf.Rect = image.Rect(0, 0, cur.w, cur.h)
+		}
+		img = buf
+		release = noopRenderRelease
+	} else {
+		img, release = acquireRenderRGBA(cur.w, cur.h)
+	}
+	if err := gfxgo.RenderInto(ctx, cur.scene, img, gfxgo.RenderOptions{
+		ColorSpace: s.space,
+		Background: &gfxgo.Transparent,
+	}); err != nil {
+		release()
+		return nil, nil, err
+	}
+	return img, release, nil
+}
+
+// gfxSpace 转换为gfxgo光栅色彩空间：默认与Linear对应编码值直接混合（gfxgo.SRGB），SRGB对应线性光混合（gfxgo.LinearSRGB）
+// 返回: gfxgo.ColorSpace 目标色彩空间
+func (s RasterColorSpace) gfxSpace() gfxgo.ColorSpace {
+	switch s.kind {
+	case rasterColorSpaceSRGB:
+		return gfxgo.LinearSRGB()
+	case rasterColorSpaceGamma:
+		if finite(s.gamma) && s.gamma > 0 {
+			return gfxgo.GammaColorSpace(s.gamma)
+		}
+	}
+	return gfxgo.SRGB()
+}
+
+// prepareContext 按取消Context预编译只读页面为不可变gfxRasterScene
+// 入参: ctx 取消Context, page 只读页面
+// 返回: RasterScene 预编译场景, error 编译或取消错误
+func (b DefaultBackend) prepareContext(ctx context.Context, page *RasterPage) (RasterScene, error) {
+	compiled, err := b.compileGfxScene(ctx, page)
+	if err != nil {
+		return nil, err
+	}
+	scene := &gfxRasterScene{backend: b, space: b.ColorSpace.gfxSpace()}
+	scene.current.Store(compiled)
+	return scene, nil
+}
+
+// compileGfxScene 将只读RasterPage录制成不可变gfxgo.Scene
+// 入参: ctx 取消Context, page 只读页面
+// 返回: *gfxCompiledScene 预编译场景与像素尺寸, error 校验、录制或取消错误
+func (b DefaultBackend) compileGfxScene(ctx context.Context, page *RasterPage) (*gfxCompiledScene, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	w, h, err := page.PixelSize()
+	if err != nil {
+		return nil, err
+	}
+	scale := page.DPI / 25.4
+	pxScale := gfxgo.Scale(scale, scale)
+	rec := gfxgo.NewRecorder()
+	var imgSurfaces map[image.Image]*gfxgo.Surface
+	if err := b.recordRasterCommands(ctx, rec, page, page.Commands, scale, pxScale, h, &imgSurfaces); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return &gfxCompiledScene{scene: rec.Finish(), w: w, h: h}, nil
+}
+
+// recordRasterCommands 将RasterCommand序列录制为gfxgo场景指令并支持嵌套透明组与裁剪
+// 入参: ctx 取消Context, rec 场景录制器, page 页面定义, commands 指令切片, scale 像素每毫米比例, pxScale 像素缩放矩阵, pageH 页面像素高, imgSurfaces 图像表面缓存指针
+// 返回: error 录制或取消错误
+func (b DefaultBackend) recordRasterCommands(ctx context.Context, rec *gfxgo.Recorder, page *RasterPage, commands []RasterCommand, scale float64, pxScale gfxgo.Matrix, pageH int, imgSurfaces *map[image.Image]*gfxgo.Surface) error {
+	for i := 0; i < len(commands); i++ {
+		if i&31 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		cmd := commands[i]
+		if cmd.Group == RasterGroupBegin {
+			end := findRasterGroupEnd(commands, i)
+			if cmd.GroupAlpha == 0 || end <= i+1 || (cmd.Clip != nil && len(cmd.Clip) == 0) {
+				i = end
+				continue
+			}
+			var clipPath gfxgo.Path
+			if len(cmd.Clip) > 0 {
+				var err error
+				clipPath, err = rasterSegmentsToGfxPath(cmd.Clip)
+				if err != nil {
+					return err
+				}
+			}
+			if cmd.GroupAlpha == 255 {
+				if !clipPath.Empty() {
+					rec.SetMatrix(pxScale)
+					rec.PushClip(clipPath, gfxgo.FillNonZero)
+					if err := b.recordRasterCommands(ctx, rec, page, commands[i+1:end], scale, pxScale, pageH, imgSurfaces); err != nil {
+						return err
+					}
+					rec.PopClip()
+				} else {
+					if err := b.recordRasterCommands(ctx, rec, page, commands[i+1:end], scale, pxScale, pageH, imgSurfaces); err != nil {
+						return err
+					}
+				}
+				i = end
+				continue
+			}
+			spec := gfxgo.LayerSpec{
+				Opacity:  new(float32(cmd.GroupAlpha) / 255.0),
+				Isolated: true,
+				Clip:     clipPath,
+				ClipRule: gfxgo.FillNonZero,
+			}
+			rec.SetMatrix(pxScale)
+			rec.PushLayer(spec)
+			if err := b.recordRasterCommands(ctx, rec, page, commands[i+1:end], scale, pxScale, pageH, imgSurfaces); err != nil {
+				return err
+			}
+			rec.PopLayer()
+			i = end
+			continue
+		}
+		if cmd.Group == RasterGroupEnd {
+			continue
+		}
+		if cmd.Clip != nil && len(cmd.Clip) == 0 {
+			continue
+		}
+		hasClip := len(cmd.Clip) > 0
+		if hasClip {
+			clipPath, err := rasterSegmentsToGfxPath(cmd.Clip)
+			if err != nil {
+				return err
+			}
+			rec.SetMatrix(pxScale)
+			rec.PushClip(clipPath, gfxgo.FillNonZero)
+		}
+		if cmd.Image != nil {
+			source, err := baseimage.PixelDataContext(ctx, cmd.Image)
+			if err != nil {
+				return fmt.Errorf("raster image %d: %w", i, err)
+			}
+			var surf *gfxgo.Surface
+			if isPointerImage(source) {
+				if *imgSurfaces == nil {
+					*imgSurfaces = make(map[image.Image]*gfxgo.Surface)
+				}
+				if cached, ok := (*imgSurfaces)[source]; ok {
+					surf = cached
+				} else {
+					surf, err = gfxgo.SurfaceFromImageContext(ctx, source, gfxgo.SRGB())
+					if err != nil {
+						return fmt.Errorf("raster image %d: %w", i, err)
+					}
+					(*imgSurfaces)[source] = surf
+				}
+			} else {
+				surf, err = gfxgo.SurfaceFromImageContext(ctx, source, gfxgo.SRGB())
+				if err != nil {
+					return fmt.Errorf("raster image %d: %w", i, err)
+				}
+			}
+			bounds := source.Bounds()
+			pm := page.PixelTransform(cmd.Transform, pageH)
+			filter := gfxgo.FilterAuto
+			if baseimage.UseNearestNeighbor(bounds, [6]float64(pm), cmd.Interpolate) {
+				filter = gfxgo.FilterNearest
+			}
+			m := pxScale.Mul(rasterMatrixToGfx(cmd.Transform))
+			if bounds.Min.X != 0 || bounds.Min.Y != 0 {
+				m = m.Mul(gfxgo.Translate(float64(bounds.Min.X), float64(bounds.Min.Y)))
+			}
+			rec.SetMatrix(m)
+			rec.DrawImage(surf, gfxgo.RectXYWH(0, 0, float64(bounds.Dx()), float64(bounds.Dy())), filter, 1)
+			if hasClip {
+				rec.PopClip()
+			}
+			continue
+		}
+		if len(cmd.Path) == 0 || (cmd.Paint.Gradient == nil && cmd.Paint.Color.A == 0) {
+			if hasClip {
+				rec.PopClip()
+			}
+			continue
+		}
+		if cmd.Stroke != nil {
+			options := *cmd.Stroke
+			if err := validateStrokeOptions(options); err != nil {
+				return err
+			}
+			localGfxMat := rasterMatrixToGfx(cmd.Transform)
+			paintMat := gfxgo.Identity()
+			if cmd.Paint.Gradient != nil {
+				paintMat = localGfxMat
+			}
+			paint, err := rasterPaintToGfx(cmd.Paint, paintMat)
+			if err != nil {
+				return fmt.Errorf("raster command %d: %w", i, err)
+			}
+			rawPath, err := rasterSegmentsToGfxPath(cmd.Path)
+			if err != nil {
+				return fmt.Errorf("raster command %d: %w", i, err)
+			}
+			pagePath := rawPath
+			if !localGfxMat.IsIdentity() {
+				pagePath = rawPath.Transform(localGfxMat)
+			}
+			style := gfxStrokeStyleFromOptions(options)
+			if style.Tolerance <= 0 {
+				style.Tolerance = max(0.002, 0.25/scale)
+			}
+			rec.SetMatrix(pxScale)
+			rec.Stroke(pagePath, style, paint)
+			if hasClip {
+				rec.PopClip()
+			}
+			continue
+		}
+		p, err := rasterSegmentsToGfxPath(cmd.Path)
+		if err != nil {
+			return fmt.Errorf("raster command %d: %w", i, err)
+		}
+		paint, err := rasterPaintToGfx(cmd.Paint, gfxgo.Identity())
+		if err != nil {
+			return fmt.Errorf("raster command %d: %w", i, err)
+		}
+		rule := gfxgo.FillNonZero
+		if cmd.EvenOdd {
+			rule = gfxgo.FillEvenOdd
+		}
+		rec.SetMatrix(pxScale.Mul(rasterMatrixToGfx(cmd.Transform)))
+		rec.Fill(p, rule, paint)
+		if hasClip {
+			rec.PopClip()
+		}
+	}
+	return nil
+}
+
+// colorAt 插值有序颜色节点
+// 入参: t 渐变位置
+// 返回: color.RGBA 预乘颜色
+func (g *RasterGradient) colorAt(t float64) color.RGBA {
+	if math.IsNaN(t) {
+		return color.RGBA{}
+	}
+	if g.Sample != nil {
+		return g.Sample(t)
+	}
+	if len(g.Stops) == 0 {
+		return color.RGBA{}
+	}
+	if t <= g.Stops[0].Offset {
+		return g.Stops[0].Color
+	}
+	for i := 1; i < len(g.Stops); i++ {
+		before, after := g.Stops[i-1], g.Stops[i]
+		if t < after.Offset {
+			u := uint32((t-before.Offset)/(after.Offset-before.Offset)*65535 + 0.5)
+			blend := func(a, b uint8) uint8 { return uint8(((65535-u)*uint32(a)*257 + u*uint32(b)*257) >> 24) }
+			return color.RGBA{blend(before.Color.R, after.Color.R), blend(before.Color.G, after.Color.G), blend(before.Color.B, after.Color.B), blend(before.Color.A, after.Color.A)}
+		}
+	}
+	return g.Stops[len(g.Stops)-1].Color
+}
+
+// internalRasterBackend 获取矢量导出内部局部采样可用的光栅后端
+// 返回: RasterBackend 光栅后端，未配置且非仅禁用图像输出时为nil
+func (r *Renderer) internalRasterBackend() RasterBackend {
+	if r.backends.Raster != nil {
+		return r.backends.Raster
+	}
+	if r.rasterDisabled {
+		return DefaultBackend{}
+	}
+	return nil
+}
+
+// defaultRenderBackends 创建默认后端组合，调用方可按职责替换任意后端
+// 返回: RenderBackends 默认后端组合
+func defaultRenderBackends() RenderBackends {
+	backend := DefaultBackend{}
+	return RenderBackends{FontResources: SFNTBackend{}, Fonts: SFNTBackend{}, Geometry: backend, Compiler: backend, Raster: backend, SVG: backend, PDF: backend, XPS: backend}
+}
+
+// rasterPositive 判断正有限数
+// 入参: v 待检查数值
+// 返回: bool 是否为正有限数
+func rasterPositive(v float64) bool { return v > 0 && !math.IsInf(v, 0) && !math.IsNaN(v) }
+
+// rasterRadialDomain 求延伸区间内半径非负的最后一个双圆参数
+// 入参: a 二次项系数, b 一次项系数, c 常数项, radius 起始半径, delta 半径变化, extend 延伸标志
+// 返回: float64 参数, bool 是否覆盖采样点
+func rasterRadialDomain(a, b, c, radius, delta float64, extend int) (float64, bool) {
+	x, y := math.NaN(), math.NaN()
+	if a == 0 {
+		if b != 0 {
+			x = -c / b
+		}
+	} else if d := b*b - 4*a*c; d >= 0 {
+		q := -.5 * (b + math.Copysign(math.Sqrt(d), b))
+		if q == 0 {
+			x = -b / (2 * a)
+		} else {
+			x, y = q/a, c/q
+		}
+	}
+	best := math.Inf(-1)
+	for _, t := range [2]float64{x, y} {
+		if !finite(t) || radius+delta*t < 0 || t < 0 && extend&1 == 0 || t > 1 && extend&2 == 0 {
+			continue
+		}
+		best = math.Max(best, t)
+	}
+	return best, !math.IsInf(best, -1)
+}
+
+// rasterRadialPosition 求双圆渐变中半径非负的有效参数
+// 入参: a 二次项系数, b 一次项系数, c 常数项, radius 起始半径, delta 半径增量
+// 返回: float64 渐变位置，范围为0至1
+func rasterRadialPosition(a, b, c, radius, delta float64) float64 {
+	x, y := math.NaN(), math.NaN()
+	if a == 0 {
+		if b != 0 {
+			x = -c / b
+		}
+	} else if d := b*b - 4*a*c; d >= 0 {
+		q := -0.5 * (b + math.Copysign(math.Sqrt(d), b))
+		if q == 0 {
+			x = -b / (2 * a)
+		} else {
+			x, y = q/a, c/q
+			if x > y {
+				x, y = y, x
+			}
+		}
+	}
+	for _, t := range [2]float64{y, x} {
+		if t >= 0 && t <= 1 && radius+delta*t >= 0 {
+			return t
+		}
+	}
+	for _, t := range [2]float64{x, y} {
+		if t > 0 && radius+delta*t >= 0 {
+			return 1
+		}
+	}
+	return 0
+}
+
+// rasterCommandGeometry 共用指令的页面变换、描边与裁剪，不修改路径或样式
+// 入参: geometry 几何后端, command 绘制指令
+// 返回: GeometryPath 页面轮廓, error 几何或指令错误
+func rasterCommandGeometry(geometry GeometryBackend, command RasterCommand) (GeometryPath, error) {
+	if command.Group != RasterGroupNone {
+		return nil, nil
+	}
+	if command.Clip != nil && len(command.Clip) == 0 {
+		return nil, nil
+	}
+	var path GeometryPath
+	if command.Image != nil {
+		bounds := command.Image.Bounds()
+		if bounds.Empty() {
+			return nil, nil
+		}
+		path = geometryRectangle(Box{X: float64(bounds.Min.X), Y: float64(bounds.Min.Y), W: float64(bounds.Dx()), H: float64(bounds.Dy())})
+	} else {
+		if len(command.Path) == 0 || command.Paint.Gradient == nil && command.Paint.Color.A == 0 {
+			return nil, nil
+		}
+		for _, segment := range command.Path {
+			if segment.Verb > RasterClose {
+				return nil, fmt.Errorf("unsupported raster path verb %d", segment.Verb)
+			}
+		}
+		path = geometryFromRaster(command.Path)
+	}
+	matrix := MatrixFromValues([6]float64(command.Transform))
+	path, err := geometry.Transform(path, matrix)
+	if err != nil {
+		return nil, err
+	}
+	if command.Image == nil && command.Stroke != nil {
+		if err := validateStrokeOptions(*command.Stroke); err != nil {
+			return nil, err
+		}
+		path, err = geometry.Stroke(path, *command.Stroke)
+		if err != nil {
+			return nil, err
+		}
+	} else if command.EvenOdd && command.Clip != nil {
+		path, err = geometry.Normalize(path, true)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if command.Clip != nil {
+		for _, segment := range command.Clip {
+			if segment.Verb > RasterClose {
+				return nil, fmt.Errorf("unsupported raster clip verb %d", segment.Verb)
+			}
+		}
+		clip := geometryFromRaster(command.Clip)
+		path, err = clipGeometry(geometry, path, &clip)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return path, nil
+}
+
+// cloneRasterPage 隔离可变指令，源图片按Interface约定只读借用
+// 入参: page 绘制页面
+// 返回: *RasterPage 指令快照
+func cloneRasterPage(page *RasterPage) *RasterPage {
+	result := *page
+	result.Commands = slices.Clone(page.Commands)
+	for i := range result.Commands {
+		cmd := &result.Commands[i]
+		cmd.Path, cmd.Clip = slices.Clone(cmd.Path), slices.Clone(cmd.Clip)
+		if cmd.Interpolate != nil {
+			v := *cmd.Interpolate
+			cmd.Interpolate = &v
+		}
+		if cmd.Stroke != nil {
+			stroke := *cmd.Stroke
+			stroke.Dashes = slices.Clone(stroke.Dashes)
+			cmd.Stroke = &stroke
+		}
+		if cmd.Paint.Gradient != nil {
+			gradient := *cmd.Paint.Gradient
+			gradient.Stops = slices.Clone(gradient.Stops)
+			if gradient.Mesh != nil {
+				mesh := *gradient.Mesh
+				mesh.Triangles = slices.Clone(mesh.Triangles)
+				gradient.Mesh = &mesh
+			}
+			if gradient.Spread != nil {
+				spread := *gradient.Spread
+				gradient.Spread = &spread
+			}
+			cmd.Paint.Gradient = &gradient
+		}
+	}
+	return &result
 }
 
 // mulRasterMatrix 组合两个光栅仿射变换，先应用m再应用t
@@ -1136,7 +1351,7 @@ func clipRasterCommandsToViewport(commands []RasterCommand, t RasterMatrix, fact
 		if cmd.Stroke != nil {
 			stroke := *cmd.Stroke
 			stroke.Width *= factor
-			stroke.DashOffset, stroke.Dashes = scaleCanvasDash(stroke.DashOffset, stroke.Dashes, factor)
+			stroke.DashOffset, stroke.Dashes = scaleDashPattern(stroke.DashOffset, stroke.Dashes, factor)
 			next.Stroke = &stroke
 		}
 		if cmd.Clip != nil {
@@ -1223,145 +1438,184 @@ func transformRasterPageTile(page *RasterPage, rect image.Rectangle, dpi float64
 	return &RasterPage{Width: tileW, Height: tileH, DPI: dpi, Commands: commands}, targetRect
 }
 
-// At 采样局部坐标下的渐变，使用预乘颜色插值
-// 入参: x 横坐标, y 纵坐标
-// 返回: color.RGBA 采样颜色
-func (g *RasterGradient) At(x, y float64) color.RGBA {
+// rasterSegmentsToGfxPath 将光栅路径段切片转换为gfxgo.Path
+// 入参: segments 光栅路径段
+// 返回: gfxgo.Path 不可变路径, error 未知指令错误
+func rasterSegmentsToGfxPath(segments []RasterSegment) (gfxgo.Path, error) {
+	if len(segments) == 0 {
+		return gfxgo.Path{}, nil
+	}
+	var b gfxgo.PathBuilder
+	for _, s := range segments {
+		switch s.Verb {
+		case RasterMove:
+			b.MoveTo(gfxgo.Pt(s.End.X, s.End.Y))
+		case RasterLine:
+			b.LineTo(gfxgo.Pt(s.End.X, s.End.Y))
+		case RasterQuad:
+			b.QuadTo(gfxgo.Pt(s.Control1.X, s.Control1.Y), gfxgo.Pt(s.End.X, s.End.Y))
+		case RasterCubic:
+			b.CubicTo(gfxgo.Pt(s.Control1.X, s.Control1.Y), gfxgo.Pt(s.Control2.X, s.Control2.Y), gfxgo.Pt(s.End.X, s.End.Y))
+		case RasterClose:
+			b.Close()
+		default:
+			return gfxgo.Path{}, fmt.Errorf("unsupported path verb %d", s.Verb)
+		}
+	}
+	return b.Build(), nil
+}
+
+// rasterMatrixToGfx 将光栅仿射矩阵转换为gfxgo.Matrix
+// 入参: m 光栅仿射矩阵
+// 返回: gfxgo.Matrix 引擎变换矩阵
+func rasterMatrixToGfx(m RasterMatrix) gfxgo.Matrix {
+	return gfxgo.Affine(m[0], m[1], m[2], m[3], m[4], m[5])
+}
+
+// nativeGfxMeshPaint 判断网格是否可直接无损转换至gfxgo原生BVH网格着色器
+// 入参: m 网格定义, localMat 局部变换矩阵
+// 返回: gfxgo.Paint 原生网格着色器, bool 是否命中原生通道
+func nativeGfxMeshPaint(m *MeshShading, localMat gfxgo.Matrix) (gfxgo.Paint, bool) {
+	if m == nil {
+		return gfxgo.Paint{}, false
+	}
+	tris := make([]gfxgo.MeshTriangle, len(m.Triangles))
+	toVertex := func(v MeshVertex) (gfxgo.MeshVertex, bool) {
+		if v.profile != nil || v.Alpha < 0 || v.Alpha > 1 {
+			return gfxgo.MeshVertex{}, false
+		}
+		var col gfxgo.Color
+		switch v.Space {
+		case "", "RGB":
+			if v.Values[0] < 0 || v.Values[0] > 1 || v.Values[1] < 0 || v.Values[1] > 1 || v.Values[2] < 0 || v.Values[2] > 1 {
+				return gfxgo.MeshVertex{}, false
+			}
+			col = gfxgo.Color{R: float32(v.Values[0]), G: float32(v.Values[1]), B: float32(v.Values[2]), A: float32(v.Alpha)}
+		case "GRAY", "Gray":
+			if v.Values[0] < 0 || v.Values[0] > 1 {
+				return gfxgo.MeshVertex{}, false
+			}
+			g := float32(v.Values[0])
+			col = gfxgo.Color{R: g, G: g, B: g, A: float32(v.Alpha)}
+		default:
+			return gfxgo.MeshVertex{}, false
+		}
+		return gfxgo.MeshVertex{Pos: gfxgo.Pt(v.Point.X, v.Point.Y), Color: col}, true
+	}
+	for i, tri := range m.Triangles {
+		a, okA := toVertex(tri[0])
+		b, okB := toVertex(tri[1])
+		c, okC := toVertex(tri[2])
+		if !okA || !okB || !okC {
+			return gfxgo.Paint{}, false
+		}
+		tris[i] = gfxgo.MeshTriangle{A: a, B: b, C: c}
+	}
+	var bg *gfxgo.Color
+	if m.Background.A > 0 {
+		c := gfxgo.FromPremulRGBA(m.Background)
+		bg = &c
+	}
+	paint := gfxgo.MeshGradient(tris, bg)
+	paint.Mesh.Matrix = localMat
+	return paint, true
+}
+
+// rasterPaintToGfx 将光栅画刷转换为gfxgo.Paint，支持纯色、原生渐变、函数采样渐变及网格着色器
+// 入参: p 光栅画刷, localMat 渐变局部附加变换矩阵
+// 返回: gfxgo.Paint 引擎着色器, error 不支持的渐变类型错误
+func rasterPaintToGfx(p RasterPaint, localMat gfxgo.Matrix) (gfxgo.Paint, error) {
+	g := p.Gradient
+	if g == nil {
+		return gfxgo.Solid(gfxgo.FromPremulRGBA(p.Color)), nil
+	}
 	if g.Kind == RasterMesh {
-		return g.Mesh.At(x, y)
+		if meshPaint, ok := nativeGfxMeshPaint(g.Mesh, localMat); ok {
+			return meshPaint, nil
+		}
+		sampler := g.Mesh.NewSampler()
+		return gfxgo.ShaderPaint(func(pt gfxgo.Point) gfxgo.Color {
+			return gfxgo.FromPremulRGBA(sampler.At(pt.X, pt.Y))
+		}, localMat), nil
 	}
-	dx, dy := g.End.X-g.Start.X, g.End.Y-g.Start.Y
-	px, py := x-g.Start.X, y-g.Start.Y
-	t := 0.0
-	if g.Kind == RasterRadial {
-		dr := g.R1 - g.R0
-		a, b, c := dx*dx+dy*dy-dr*dr, -2*(px*dx+py*dy+g.R0*dr), px*px+py*py-g.R0*g.R0
-		if g.Spread == nil {
-			t = rasterRadialPosition(a, b, c, g.R0, dr)
-		} else if math.Hypot(dx, dy) < math.Abs(dr) {
-			d := b*b - 4*a*c
-			if a == 0 || !(d >= 0) {
-				return color.RGBA{}
+	if g.Kind != RasterLinear && g.Kind != RasterRadial {
+		return gfxgo.Paint{}, fmt.Errorf("unsupported gradient %d", g.Kind)
+	}
+	if g.Sample != nil || len(g.Stops) > 0 {
+		spread := gfxgo.SpreadPad
+		extStart, extEnd := true, true
+		period := 0.0
+		native := true
+		if g.Spread != nil {
+			extStart = g.Spread.Extend&1 != 0
+			extEnd = g.Spread.Extend&2 != 0
+			period = g.Spread.Period
+			switch g.Spread.MapType {
+			case "", "Direct":
+				spread = gfxgo.SpreadPad
+			case "Repeat":
+				spread = gfxgo.SpreadRepeat
+			case "Reflect":
+				spread = gfxgo.SpreadReflect
+			default:
+				native = false
 			}
-			t = (-b - math.Copysign(math.Sqrt(d), dr)) / (2 * a)
-		} else {
-			var ok bool
-			t, ok = rasterRadialDomain(a, b, c, g.R0, dr, g.Spread.Extend)
-			if !ok {
-				return color.RGBA{}
+		}
+		if native {
+			var stops []gfxgo.ColorStop
+			if g.Sample == nil {
+				stops = make([]gfxgo.ColorStop, len(g.Stops))
+				for i, s := range g.Stops {
+					stops[i] = gfxgo.ColorStop{Offset: s.Offset, Color: gfxgo.FromPremulRGBA(s.Color)}
+				}
+			}
+			var paint gfxgo.Paint
+			if g.Kind == RasterLinear {
+				paint = gfxgo.LinearGradient(gfxgo.Pt(g.Start.X, g.Start.Y), gfxgo.Pt(g.End.X, g.End.Y), stops, spread)
+			} else {
+				paint = gfxgo.RadialGradient(gfxgo.Pt(g.Start.X, g.Start.Y), g.R0, gfxgo.Pt(g.End.X, g.End.Y), g.R1, stops, spread)
+			}
+			if g.Sample != nil {
+				sampleFn := g.Sample
+				paint.Gradient.Sample = func(t float64) gfxgo.Color {
+					return gfxgo.FromPremulRGBA(sampleFn(t))
+				}
+				if g.Kind == RasterRadial && g.Spread == nil {
+					bg := gfxgo.FromPremulRGBA(sampleFn(0))
+					paint.Gradient.Background = &bg
+				}
+			} else if g.Kind == RasterRadial && g.Spread == nil {
+				bg := stops[0].Color
+				paint.Gradient.Background = &bg
+			}
+			paint.Gradient.Period = period
+			paint.Gradient.ExtendStart = extStart
+			paint.Gradient.ExtendEnd = extEnd
+			paint.Gradient.Interp = gfxgo.GradientInterpPremul
+			paint.Gradient.Matrix = localMat
+			return paint, nil
+		}
+	}
+	return gfxgo.ShaderPaint(func(pt gfxgo.Point) gfxgo.Color {
+		return gfxgo.FromPremulRGBA(g.At(pt.X, pt.Y))
+	}, localMat), nil
+}
+
+// findRasterGroupEnd 查找与起始透明组指令配对的结束指令索引
+// 入参: commands 指令切片, begin 起始指令索引
+// 返回: int 配对结束指令索引，未配对时返回切片末位
+func findRasterGroupEnd(commands []RasterCommand, begin int) int {
+	depth := 0
+	for i := begin; i < len(commands); i++ {
+		switch commands[i].Group {
+		case RasterGroupBegin:
+			depth++
+		case RasterGroupEnd:
+			depth--
+			if depth == 0 {
+				return i
 			}
 		}
-	} else if length := dx*dx + dy*dy; length > 0 {
-		t = (px*dx + py*dy) / length
 	}
-	if spread := g.Spread; spread != nil {
-		if math.IsNaN(t) || math.IsInf(t, 0) {
-			return color.RGBA{}
-		}
-		if t < 0 && spread.Extend&1 == 0 || t > 1 && spread.Extend&2 == 0 {
-			return color.RGBA{}
-		}
-		period := spread.Period
-		if period <= 0 {
-			period = 1
-		}
-		switch spread.MapType {
-		case "Repeat":
-			t = math.Mod(t, period)
-			if t < 0 {
-				t += period
-			}
-			t /= period
-		case "Reflect":
-			t = reflectShdPosition(math.Mod(t, 2*period) / period)
-		}
-	}
-	return g.colorAt(t)
-}
-
-// PreparePage 编译并准备当前配置的独立页面快照，按后端能力复用未修改指令
-// 每次重新解释源页面，按内容使模板、签章、字体及样式派生数据失效
-// 入参: page 源页面
-// 返回: RasterScene 可重复绘制场景, error 编译或准备错误
-func (r *Renderer) PreparePage(page *PageContent) (RasterScene, error) {
-	return r.PreparePageContext(context.Background(), page)
-}
-
-// PreparePageContext 按取消上下文编译并准备当前配置的独立页面快照
-// 入参: ctx 取消上下文，nil使用后台上下文, page 源页面
-// 返回: RasterScene 可重复绘制场景, error 编译、准备或取消错误
-func (r *Renderer) PreparePageContext(ctx context.Context, page *PageContent) (RasterScene, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if r.backends.Raster == nil {
-		return nil, fmt.Errorf("raster scene: %w", ErrBackendUnavailable)
-	}
-	compiled, err := r.CompilePageContext(ctx, page)
-	if err != nil {
-		return nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if backend, ok := r.backends.Raster.(RasterSceneReuseBackend); ok {
-		state, _ := r.backendStates[rasterPreparationKey{}].(rasterPreparationState)
-		var previous RasterScene
-		if sameBackend(state.backend, r.backends.Raster) {
-			previous = state.scene
-		}
-		scene, err := backend.PrepareReuse(compiled, previous)
-		if err != nil {
-			return nil, err
-		}
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		r.backendStates[rasterPreparationKey{}] = rasterPreparationState{backend: r.backends.Raster, scene: scene}
-		return scene, nil
-	}
-	scene, err := PrepareRasterScene(r.backends.Raster, compiled)
-	if err != nil {
-		return nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return scene, nil
-}
-
-// Render 绘制固定快照
-// 返回: image.Image 独立图像, error 绘制错误
-func (s *rasterScene) Render() (image.Image, error) {
-	return s.backend.Render(context.Background(), s.page)
-}
-
-// colorAt 插值有序颜色节点
-// 入参: t 渐变位置
-// 返回: color.RGBA 预乘颜色
-func (g *RasterGradient) colorAt(t float64) color.RGBA {
-	if math.IsNaN(t) {
-		return color.RGBA{}
-	}
-	if g.Sample != nil {
-		return g.Sample(t)
-	}
-	if len(g.Stops) == 0 {
-		return color.RGBA{}
-	}
-	if t <= g.Stops[0].Offset {
-		return g.Stops[0].Color
-	}
-	for i := 1; i < len(g.Stops); i++ {
-		before, after := g.Stops[i-1], g.Stops[i]
-		if t < after.Offset {
-			u := uint32((t-before.Offset)/(after.Offset-before.Offset)*65535 + 0.5)
-			blend := func(a, b uint8) uint8 { return uint8(((65535-u)*uint32(a)*257 + u*uint32(b)*257) >> 24) }
-			return color.RGBA{blend(before.Color.R, after.Color.R), blend(before.Color.G, after.Color.G), blend(before.Color.B, after.Color.B), blend(before.Color.A, after.Color.A)}
-		}
-	}
-	return g.Stops[len(g.Stops)-1].Color
+	return len(commands)
 }

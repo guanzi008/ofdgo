@@ -18,9 +18,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
+	"os"
 	"slices"
 	"strings"
 )
@@ -115,16 +117,14 @@ func editorPageResourceLocation(reader *Reader, parts map[string][]byte, name, b
 	if _, ok := parts[candidate]; ok {
 		return candidate, nil
 	}
-	if _, ok := reader.files[candidate]; ok {
-		return candidate, nil
+	actual := reader.resolvePackagePath(candidate)
+	if _, ok := parts[actual]; ok {
+		return actual, nil
 	}
-	if file, ok := reader.packageFile(candidate); ok {
-		return cleanPackagePath(file.Name), nil
+	if reader.hasPackageFile(actual) {
+		return actual, nil
 	}
-	if reader.encryptedSource().has(candidate) {
-		return candidate, nil
-	}
-	return "", fmt.Errorf("page reference %q in %s not found", value, name)
+	return "", fmt.Errorf("page reference %q in %s not found: %w", value, name, os.ErrNotExist)
 }
 
 // pruneDocumentReferences 在输出快照中清理已删除页面和附件的引用，不修改历史快照或其他文档
@@ -251,12 +251,13 @@ func (e *Editor) pruneDocumentReferences(ctx context.Context, parts map[string][
 				return nil
 			}
 			var location, locBase string
+			optional := false
 			switch node.name.Local {
 			case "Page":
 				if node.parent != nil && node.parent.name.Local == "Pages" {
 					location = node.attr("BaseLoc")
 				} else if root.name.Local == "Annotations" {
-					location = strings.TrimSpace(node.attr("FileLoc"))
+					location, optional = strings.TrimSpace(node.attr("FileLoc")), true
 				}
 			case "TemplatePage", "Signature":
 				if node.parent != nil && (node.parent.name.Local == "CommonData" || node.parent.name.Local == "Signatures") {
@@ -266,13 +267,17 @@ func (e *Editor) pruneDocumentReferences(ctx context.Context, parts map[string][
 				if root.name.Local == "Res" && node.parent != nil && node.parent.name.Local == "CompositeGraphicUnits" {
 					location, locBase = strings.TrimSpace(node.attr("BaseLoc")), resBase
 				}
-			case "PublicRes", "DocumentRes", "PageRes", "Annotations", "Extensions":
+			case "PublicRes", "DocumentRes", "PageRes", "Extensions":
 				if len(node.children) == 0 {
 					location = strings.TrimSpace(editorImportText(data, node))
 				}
+			case "Annotations":
+				if len(node.children) == 0 {
+					location, optional = strings.TrimSpace(editorImportText(data, node)), true
+				}
 			case "FileLoc":
 				if root.name.Local == "Annotations" {
-					location = strings.TrimSpace(editorImportText(data, node))
+					location, optional = strings.TrimSpace(editorImportText(data, node)), true
 				}
 			case "CustomTags", "ExtendData", "Data":
 				return nil
@@ -280,9 +285,12 @@ func (e *Editor) pruneDocumentReferences(ctx context.Context, parts map[string][
 			if location != "" {
 				resolved, err := editorPageResourceLocation(reader, parts, name, locBase, location)
 				if err != nil {
-					return err
+					if !optional || !errors.Is(err, os.ErrNotExist) {
+						return err
+					}
+				} else {
+					queue = append(queue, resolved)
 				}
-				queue = append(queue, resolved)
 			}
 			start := len(patches)
 			for _, child := range node.children {
@@ -494,10 +502,7 @@ func (e *Editor) pruneVersionSignatureReferences(ctx context.Context, parts map[
 		remaps[listPath] = newListPath
 		return remaps, nil
 	}
-	ofdName := "OFD.xml"
-	if file, ok := reader.packageFile(ofdName); ok {
-		ofdName = cleanPackagePath(file.Name)
-	}
+	ofdName := reader.resolvePackagePath("OFD.xml")
 	_, protectedFiles, protected, err := e.outputProtection(ctx, reader)
 	if err != nil {
 		return nil, err

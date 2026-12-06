@@ -87,7 +87,8 @@ func (s *editorPageStager) encode(editor *Editor, page PageContent, references *
 		s.compressor.Reset(&data)
 	}
 	output := editorPageEncoding{writer: s.compressor}
-	x := &ofdXML{encoder: xml.NewEncoder(&output), references: references}
+	x := &ofdXML{w: &output, references: references}
+	x.buf.Grow(4096)
 	if editor.output != nil {
 		x.ctx = editor.output.ctx
 	}
@@ -226,9 +227,27 @@ func (e *Editor) sourcePartsWithRemaps(ctx context.Context, progress editorProgr
 	}
 	resourceFiles := slices.Sorted(maps.Keys(usedFiles))
 	var pendingFonts []editorResource
+	hasContentChanges := e.hasPageOrContentChanges()
+	isProtectedUpgrade := readerProtectedChecker(ctx, reader)
 	for _, resource := range fonts {
 		if resource.name == "" || !reader.fileNames[resource.name] {
 			pendingFonts = append(pendingFonts, resource)
+		} else if !resource.upgradedSource && len(resource.data) != 0 && resource.drawSource == editorSessionNewFontMark {
+			parts[resource.name] = resource.data
+		}
+	}
+	if hasContentChanges {
+		for _, resource := range e.resources {
+			if !resource.upgradedSource || resource.font == nil || resource.font.FontFile == "" || len(resource.data) == 0 || !reader.fileNames[resource.name] || parts[resource.name] != nil {
+				continue
+			}
+			isProtected, protErr := isProtectedUpgrade(resource.name)
+			if protErr != nil {
+				return nil, nil, nil, protErr
+			}
+			if !isProtected {
+				parts[resource.name] = resource.data
+			}
 		}
 	}
 	if len(pendingFonts)+len(images)+len(spaces) != 0 {
@@ -402,25 +421,19 @@ func (e *Editor) sourcePartsWithRemaps(ctx context.Context, progress editorProgr
 		if err := ctx.Err(); err != nil {
 			return nil, nil, nil, err
 		}
-		if file, ok := reader.packageFile(name); ok {
-			actual := cleanPackagePath(file.Name)
-			if actual != name {
-				delete(parts, name)
-				parts[actual] = data
-				if known, ok := generated[name]; ok {
-					delete(generated, name)
-					generated[actual] = known
-				}
+		if actual := reader.resolvePackagePath(name); actual != name && validPackagePath(actual) {
+			delete(parts, name)
+			parts[actual] = data
+			if known, ok := generated[name]; ok {
+				delete(generated, name)
+				generated[actual] = known
 			}
 		}
 	}
 	for name := range maps.Clone(retired) {
-		if file, ok := reader.packageFile(name); ok {
-			actual := cleanPackagePath(file.Name)
-			if actual != name {
-				delete(retired, name)
-				retired[actual] = true
-			}
+		if actual := reader.resolvePackagePath(name); actual != name && validPackagePath(actual) {
+			delete(retired, name)
+			retired[actual] = true
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -890,9 +903,7 @@ func protectedOutputPath(reader *Reader, name string, protectedFiles map[string]
 		return true
 	}
 	if reader != nil {
-		if file, ok := reader.packageFile(clean); ok {
-			return protectedFiles[cleanPackagePath(file.Name)]
-		}
+		return protectedFiles[reader.resolvePackagePath(clean)]
 	}
 	return false
 }
@@ -1234,10 +1245,7 @@ func (e *Editor) writeSource(writer io.Writer, fonts map[string][]byte, progress
 		return 0, err
 	}
 	if len(parts) != 0 || len(removed) != 0 || e.output != nil && e.output.options.Mode != CompressionUnchanged && !e.output.protected {
-		name := "OFD.xml"
-		if file, ok := reader.packageFile(name); ok {
-			name = cleanPackagePath(file.Name)
-		}
+		name := reader.resolvePackagePath("OFD.xml")
 		_, protectedFiles, protected, sigErr := e.outputProtection(ctx, reader)
 		if sigErr != nil {
 			return 0, sigErr
@@ -1460,10 +1468,7 @@ func (e *Editor) sourceReader(ctx context.Context, progress editorProgress, sync
 	if len(parts) != 0 {
 		for _, page := range e.source.pages {
 			if page.original != nil {
-				name := e.source.reader.ResPath(page.ref.BaseLoc)
-				if file, ok := e.source.reader.packageFile(name); ok {
-					name = cleanPackagePath(file.Name)
-				}
+				name := e.source.reader.resolvePackagePath(e.source.reader.ResPath(page.ref.BaseLoc))
 				delete(otherParts, name)
 			}
 		}
@@ -1497,11 +1502,7 @@ func (e *Editor) sourceReader(ctx context.Context, progress editorProgress, sync
 	var encSource *encryptedPackageSource
 	if src := e.source.reader.encryptedSource(); src != nil {
 		if syncText {
-			limit := int64(editorSnapshotArchiveLimit)
-			if e.runtimeResources != nil {
-				limit = e.runtimeResources.options.SnapshotBytes
-			}
-			zipArchive, err = src.materializeArchive(ctx, limit)
+			zipArchive, err = src.materializeArchive(ctx, e.runtime.snapshotSpillLimit())
 			if err != nil {
 				return nil, nil, err
 			}
@@ -1509,7 +1510,7 @@ func (e *Editor) sourceReader(ctx context.Context, progress editorProgress, sync
 			encSource = src
 		}
 	}
-	reader := &Reader{zip: zipArchive, encrypted: encSource, sourceFile: e.source.reader.sourceFile, files: files, encryption: e.encryption, documentIndex: e.source.reader.documentIndex, selectedVersion: e.source.reader.selectedVersion, pageContents: e.source.reader.pageContents, resources: e.runtimeResources}
+	reader := &Reader{zip: zipArchive, encrypted: encSource, sourceFile: e.source.reader.sourceFile, files: files, encryption: e.encryption, documentIndex: e.source.reader.documentIndex, selectedVersion: e.source.reader.selectedVersion, pageContents: e.source.reader.pageContents, runtime: e.runtime, compatibility: e.compatibility}
 	if err := reader.initRootContext(ctx); err != nil {
 		return nil, nil, err
 	}

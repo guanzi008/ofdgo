@@ -49,14 +49,15 @@ func outputResourceSize(reader *Reader, parts map[string][]byte, name string) (u
 		return uint64(len(data)), nil
 	}
 	if reader != nil {
-		if data, ok := reader.files[cleanPackagePath(name)]; ok {
+		actual := reader.resolvePackagePath(name)
+		if data, ok := reader.files[actual]; ok {
 			return uint64(len(data)), nil
 		}
-		if file, ok := reader.packageFile(name); ok {
+		if file, ok := reader.packageFile(actual); ok {
 			return file.UncompressedSize64, nil
 		}
 		if src := reader.encryptedSource(); src != nil {
-			if size, ok := src.size(name); ok {
+			if size, ok := src.size(actual); ok {
 				return size, nil
 			}
 		}
@@ -96,12 +97,18 @@ func outputResourceDigest(ctx context.Context, reader *Reader, parts map[string]
 	return [32]byte(hash.Sum(nil)), ctx.Err()
 }
 
-// resourceFontUsage 按已确认的文档作用域合并各字体文件的字符和字形引用
-// 入参: ctx 取消上下文, resources 资源索引, scoped 各索引的用字范围, read 输出文件读取方法
+// resourceFontUsageWithResolver 按已确认的文档作用域合并各字体文件的字符和字形引用，并按需映射至物理路径
+// 入参: ctx 取消上下文, resources 资源索引, scoped 各索引的用字范围, read 输出文件读取方法, resolve 路径归一化函数
 // 返回: map[string]*editorFontUsage 各字体文件的用字, error 读取或取消错误
-func resourceFontUsage(ctx context.Context, resources []string, scoped map[string]*editorResourceRefs, read func(string) ([]byte, error)) (map[string]*editorFontUsage, error) {
+func resourceFontUsageWithResolver(ctx context.Context, resources []string, scoped map[string]*editorResourceRefs, read func(string) ([]byte, error), resolve func(string) string) (map[string]*editorFontUsage, error) {
 	result := make(map[string]*editorFontUsage)
 	protected := make(map[string]bool)
+	mapPath := func(p string) string {
+		if resolve != nil {
+			return resolve(p)
+		}
+		return p
+	}
 	for _, name := range resources {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -130,11 +137,13 @@ func resourceFontUsage(ctx context.Context, resources []string, scoped map[strin
 			if err := xml.Unmarshal(data[file.start:file.end], &value); err != nil {
 				return nil, err
 			}
-			location := editorResourceLocation(name, root.attr("BaseLoc"), value)
-			alternate := cleanPackagePath(resolveResourcePath(name, root.attr("BaseLoc"), value))
+			rawLoc := editorResourceLocation(name, root.attr("BaseLoc"), value)
+			rawAlt := cleanPackagePath(resolveResourcePath(name, root.attr("BaseLoc"), value))
+			location := mapPath(rawLoc)
+			alternate := mapPath(rawAlt)
 			id, charset := editorResourceID(font.attr("ID")), font.attr("Charset")
 			usage := refs.fonts[id]
-			unsafe := refs.fontUnsafe || id == "" || charset != "" && !strings.EqualFold(charset, "unicode") || location != alternate || refs.ids[id] && usage == nil
+			unsafe := refs.fontUnsafe || id == "" || charset != "" && !strings.EqualFold(charset, "unicode") || rawLoc != rawAlt || refs.ids[id] && usage == nil
 			for i, path := range [2]string{location, alternate} {
 				if i == 1 && path == location {
 					continue
@@ -154,7 +163,7 @@ func resourceFontUsage(ctx context.Context, resources []string, scoped map[strin
 			if err := xml.Unmarshal(data[file.start:file.end], &value); err != nil {
 				return nil, err
 			}
-			for _, location := range []string{editorResourceLocation(name, root.attr("BaseLoc"), value), cleanPackagePath(resolveResourcePath(name, root.attr("BaseLoc"), value))} {
+			for _, location := range []string{mapPath(editorResourceLocation(name, root.attr("BaseLoc"), value)), mapPath(cleanPackagePath(resolveResourcePath(name, root.attr("BaseLoc"), value)))} {
 				protected[location] = true
 			}
 		}
@@ -354,6 +363,11 @@ func (e *Editor) compressResourceReferencesWithConverged(parts map[string][]byte
 			continue
 		}
 	}
+	var lower map[string]string
+	if reader != nil && reader.compatibility.IgnorePathCase {
+		lower = buildOutputLowerIndex(actual)
+	}
+	resolve := func(target string) string { return resolveOutputPath(actual, lower, target) }
 	collect := reader != nil && reader.DocumentCount() > 1 && e.backends.FontResources != nil
 	refs, resources, references, safe, err := e.scanOutputResources(e.output.ctx, reader, parts, generated, names, nil, collect)
 	if err != nil || !safe {
@@ -418,7 +432,9 @@ func (e *Editor) compressResourceReferencesWithConverged(parts map[string][]byte
 				if err := xml.Unmarshal(data[file.start:file.end], &value); err != nil {
 					return err
 				}
-				key := editorResourceLocation(name, root.attr("BaseLoc"), value)
+				rawLoc := editorResourceLocation(name, root.attr("BaseLoc"), value)
+				rawAlt := cleanPackagePath(resolveResourcePath(name, root.attr("BaseLoc"), value))
+				key := resolve(rawLoc)
 				if selected != nil && !selected[cleanPackagePath(name)] && selected[key] {
 					continue
 				}
@@ -426,7 +442,7 @@ func (e *Editor) compressResourceReferencesWithConverged(parts map[string][]byte
 					refs.files[key] = true
 					continue
 				}
-				if key != cleanPackagePath(resolveResourcePath(name, root.attr("BaseLoc"), value)) {
+				if rawLoc != rawAlt {
 					return nil
 				}
 				if actual[key] != "" && !refs.files[key] {
@@ -437,7 +453,7 @@ func (e *Editor) compressResourceReferencesWithConverged(parts map[string][]byte
 	}
 	var fontUsage map[string]*editorFontUsage
 	if references != nil {
-		fontUsage, err = reader.compressionFontUsage(e.output.ctx, refs.documents, resources, references, read)
+		fontUsage, err = reader.compressionFontUsageWithResolver(e.output.ctx, refs.documents, resources, references, read, resolve)
 		if err != nil {
 			return err
 		}
@@ -458,6 +474,13 @@ func (e *Editor) compressResourceReferencesWithConverged(parts map[string][]byte
 	}
 	for name := range parts {
 		reserved[cleanPackagePath(name)] = true
+	}
+	var reservedLower map[string]bool
+	if lower != nil {
+		reservedLower = make(map[string]bool, len(reserved))
+		for name := range reserved {
+			reservedLower[strings.ToLower(name)] = true
+		}
 	}
 	formats := make(map[string]string)
 	seen := make(map[resourceScope]map[[32]byte]string)
@@ -573,7 +596,7 @@ func (e *Editor) compressResourceReferencesWithConverged(parts map[string][]byte
 			}
 			if role == "MediaFile" && optimizable {
 				options, demand := e.outputImageOptions(key)
-				if !e.imageAlreadyOptimized(source.key.hash, options) {
+				if !e.imageAlreadyOptimized(source.key.hash, e.output.options) {
 					cacheKey := outputImageKey{hash: source.key.hash, options: options, size: demand}
 					candidate, cached := imageResults[cacheKey]
 					var err error
@@ -618,10 +641,14 @@ func (e *Editor) compressResourceReferencesWithConverged(parts map[string][]byte
 							}
 							stem := strings.TrimSuffix(actual[key], ext)
 							name := stem + suffix
-							for n := 1; reserved[cleanPackagePath(name)]; n++ {
+							for n := 1; reserved[cleanPackagePath(name)] || reservedLower != nil && reservedLower[strings.ToLower(cleanPackagePath(name))]; n++ {
 								name = fmt.Sprintf("%s-%d%s", stem, n, suffix)
 							}
-							reserved[cleanPackagePath(name)] = true
+							cleanName := cleanPackagePath(name)
+							reserved[cleanName] = true
+							if reservedLower != nil {
+								reservedLower[strings.ToLower(cleanName)] = true
+							}
 							locations[key] = name
 							parts[name] = data
 							delete(parts, actual[key])
@@ -674,7 +701,7 @@ func (e *Editor) compressResourceReferencesWithConverged(parts map[string][]byte
 					if err := xml.Unmarshal(data[file.start:file.end], &value); err != nil {
 						return err
 					}
-					key := editorResourceLocation(name, root.attr("BaseLoc"), value)
+					key := resolve(editorResourceLocation(name, root.attr("BaseLoc"), value))
 					if selected != nil && !selected[cleanPackagePath(name)] && selected[key] {
 						continue
 					}
@@ -791,10 +818,10 @@ func (e *Editor) prepareOutputFonts(keys []string, usages map[string]*editorFont
 	return errs, ctx.Err()
 }
 
-// compressionFontUsage 按文档合并共享字体用字，版本编辑仅统计选中入口
-// 入参: ctx 取消上下文, documents 文档入口, resources 资源索引, references 各文件引用, read 输出文件读取方法
+// compressionFontUsageWithResolver 按文档合并共享字体用字并支持将路径归一化为物理条目路径
+// 入参: ctx 取消上下文, documents 文档入口, resources 资源索引, references 各文件引用, read 输出文件读取方法, resolve 路径归一化函数
 // 返回: map[string]*editorFontUsage 各字体文件的用字，无法确定作用域时为空, error 读取或取消错误
-func (r *Reader) compressionFontUsage(ctx context.Context, documents map[string]bool, resources []string, references map[string]*editorResourceRefs, read func(string) ([]byte, error)) (map[string]*editorFontUsage, error) {
+func (r *Reader) compressionFontUsageWithResolver(ctx context.Context, documents map[string]bool, resources []string, references map[string]*editorResourceRefs, read func(string) ([]byte, error), resolve func(string) string) (map[string]*editorFontUsage, error) {
 	selected := ""
 	if r.currentVersioned() {
 		var err error
@@ -802,10 +829,13 @@ func (r *Reader) compressionFontUsage(ctx context.Context, documents map[string]
 		if err != nil {
 			return nil, err
 		}
+		if resolve != nil {
+			selected = resolve(selected)
+		}
 	}
 	scoped, err := resourceReferenceScopes(ctx, documents, resources, references, selected)
 	if err != nil || scoped == nil {
 		return nil, err
 	}
-	return resourceFontUsage(ctx, resources, scoped, read)
+	return resourceFontUsageWithResolver(ctx, resources, scoped, read, resolve)
 }

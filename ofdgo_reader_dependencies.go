@@ -164,10 +164,12 @@ func (r *Reader) documentDependenciesScoped(ctx context.Context, filterSharedSig
 	var queue []string
 	seen := make(map[string]bool)
 	queued := make(map[string]bool)
+	structures := make(map[string]bool)
 	if selectedCount == 0 {
-		return seen, queued, ctx.Err()
+		return seen, structures, ctx.Err()
 	}
 	add := func(name string, kind int) {
+		name = r.resolvePackagePath(name)
 		seen[name] = true
 		if kind == packageReferenceXML && !queued[name] {
 			queued[name] = true
@@ -197,7 +199,7 @@ func (r *Reader) documentDependenciesScoped(ctx context.Context, filterSharedSig
 				target := resolveResourcePath("OFD.xml", "", value)
 				add(target, kind)
 				if filterSharedSignatures && parent == "DocBody" && node.name.Local == "Signatures" {
-					if cleanTarget := cleanPackagePath(target); validPackagePath(cleanTarget) {
+					if cleanTarget := r.resolvePackagePath(target); validPackagePath(cleanTarget) {
 						sigListOwners[cleanTarget] = append(sigListOwners[cleanTarget], docIdx)
 					}
 				}
@@ -240,9 +242,10 @@ func (r *Reader) documentDependenciesScoped(ctx context.Context, filterSharedSig
 		}
 		actual := queue[0]
 		queue = queue[1:]
-		if !r.fileNames[actual] {
+		if !r.hasPackageFile(actual) {
 			continue
 		}
+		structures[actual] = true
 		cleanActual := cleanPackagePath(actual)
 		if owners := sigListOwners[cleanActual]; filterSharedSignatures && len(owners) != 0 && r.ofd != nil && len(r.ofd.DocBody) > 1 && selectedCount < len(r.ofd.DocBody) {
 			handled, scopeErr := r.addScopedSignatureListDependencies(ctx, cleanActual, owners, add)
@@ -257,7 +260,7 @@ func (r *Reader) documentDependenciesScoped(ctx context.Context, filterSharedSig
 			return nil, nil, err
 		}
 	}
-	return seen, queued, ctx.Err()
+	return seen, structures, ctx.Err()
 }
 
 // addScopedSignatureListDependencies 在多文档共享签名列表中仅将归属指定文档集合的签名描述加入依赖队列

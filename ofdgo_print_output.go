@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"html"
 	"image"
-	"image/color"
 	"image/draw"
 	"image/png"
 	"io"
@@ -32,6 +31,8 @@ import (
 	"strings"
 
 	codecpdf "github.com/xiaoqidun/ofdgo/internal/codec/pdf"
+	codecxps "github.com/xiaoqidun/ofdgo/internal/codec/xps"
+	"github.com/xiaoqidun/xpsgo"
 	xdraw "golang.org/x/image/draw"
 	"golang.org/x/image/font"
 	"golang.org/x/image/font/basicfont"
@@ -381,10 +382,10 @@ func isSVGAttrSpace(ch byte) bool {
 	return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'
 }
 
-// RenderSVG 输出一个完整纸面的独立SVG，字体和图片内嵌，不依赖界面资源
-// 入参: ctx 输出上下文, side 零基纸面索引, writer 输出流
+// WriteSVG 输出一个完整纸面的独立SVG，字体和图片内嵌，不依赖界面资源
+// 入参: ctx 输出Context, side 零基纸面索引, writer 输出流
 // 返回: error 读取、后端、写入或取消错误；失败时调用方丢弃部分输出
-func (p *PrintDocument) RenderSVG(ctx context.Context, side int, writer io.Writer) error {
+func (p *PrintDocument) WriteSVG(ctx context.Context, side int, writer io.Writer) error {
 	if p == nil {
 		return fmt.Errorf("nil print document")
 	}
@@ -394,7 +395,7 @@ func (p *PrintDocument) RenderSVG(ctx context.Context, side int, writer io.Write
 }
 
 // RenderImage 按指定DPI输出一个纸面的独立白底图像，dpi为0时采用任务配置
-// 入参: ctx 输出上下文, side 零基纸面索引, dpi 输出分辨率
+// 入参: ctx 输出Context, side 零基纸面索引, dpi 输出分辨率
 // 返回: image.Image 纸面图像, error 配置、读取、后端或取消错误
 func (p *PrintDocument) RenderImage(ctx context.Context, side int, dpi float64) (image.Image, error) {
 	if p == nil {
@@ -406,7 +407,7 @@ func (p *PrintDocument) RenderImage(ctx context.Context, side int, dpi float64) 
 }
 
 // WriteHTML 输出不含应用脚本的独立打印文档，每个纸面按毫米尺寸分页
-// 入参: ctx 输出上下文, writer 输出流, title 文档标题
+// 入参: ctx 输出Context, writer 输出流, title 文档标题
 // 返回: error 输出或取消错误；调用方在字体和图片加载后触发打印
 func (p *PrintDocument) WriteHTML(ctx context.Context, writer io.Writer, title string) error {
 	if p == nil {
@@ -414,7 +415,7 @@ func (p *PrintDocument) WriteHTML(ctx context.Context, writer io.Writer, title s
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	_, restore, err := p.printSide(ctx, 0)
+	ctx, _, restore, err := p.printSide(ctx, 0)
 	if err != nil {
 		return err
 	}
@@ -455,7 +456,7 @@ func (p *PrintDocument) WriteHTML(ctx context.Context, writer io.Writer, title s
 }
 
 // WritePDF 将相同打印布局写成矢量PDF；显式图像或灰度模式按任务DPI输出
-// 入参: ctx 输出上下文, writer 输出流
+// 入参: ctx 输出Context, writer 输出流
 // 返回: error 后端、读取、写入或取消错误；失败时调用方丢弃部分输出
 func (p *PrintDocument) WritePDF(ctx context.Context, writer io.Writer) error {
 	if p == nil {
@@ -463,13 +464,16 @@ func (p *PrintDocument) WritePDF(ctx context.Context, writer io.Writer) error {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	_, restore, err := p.printSide(ctx, 0)
+	ctx, _, restore, err := p.printSide(ctx, 0)
 	if err != nil {
 		return err
 	}
 	defer restore()
 	if writer == nil {
 		return fmt.Errorf("missing print writer")
+	}
+	if p.renderer.backends.PDF == nil {
+		return fmt.Errorf("pdf: %w", ErrBackendUnavailable)
 	}
 	sheets := make([]codecpdf.PrintSheet, len(p.layout.Sides))
 	raster := p.options.Raster || p.options.Grayscale
@@ -481,7 +485,7 @@ func (p *PrintDocument) WritePDF(ctx context.Context, writer io.Writer) error {
 		sheets[i].Lines = p.printLines(side)
 		sheets[i].Label, sheets[i].LabelX, sheets[i].LabelY = side.Label, side.LabelX, side.LabelY
 		for _, placement := range side.Placements {
-			sheets[i].Placements = append(sheets[i].Placements, codecpdf.PrintPlacement{Page: placement.Page, Matrix: placement.Transform, Clip: [4]float64{placement.Clip.X, placement.Clip.Y, placement.Clip.W, placement.Clip.H}})
+			sheets[i].Placements = append(sheets[i].Placements, codecpdf.PrintPlacement{Page: placement.PageIndex, Matrix: placement.Transform, Clip: [4]float64{placement.Clip.X, placement.Clip.Y, placement.Clip.W, placement.Clip.H}})
 		}
 	}
 	if raster {
@@ -490,7 +494,7 @@ func (p *PrintDocument) WritePDF(ctx context.Context, writer io.Writer) error {
 	var indices []int
 	for _, side := range p.layout.Sides {
 		for _, placement := range side.Placements {
-			indices = append(indices, placement.Page)
+			indices = append(indices, placement.PageIndex)
 		}
 	}
 	slices.Sort(indices)
@@ -498,7 +502,7 @@ func (p *PrintDocument) WritePDF(ctx context.Context, writer io.Writer) error {
 	if len(indices) == 0 {
 		return codecpdf.WritePrintPDF(ctx, writer, nil, 0, sheets)
 	}
-	source := editorSnapshotBuffer{encryptSpill: p.renderer != nil && p.renderer.reader != nil && p.renderer.reader.encryption != nil}
+	source := editorSnapshotBuffer{encryptSpill: p.renderer.reader != nil && p.renderer.reader.encryption != nil}
 	defer func() { _ = source.Close() }()
 	if err := p.renderer.RenderToMultiPagePDFContext(ctx, &source, indices...); err != nil {
 		return err
@@ -511,36 +515,30 @@ func (p *PrintDocument) WritePDF(ctx context.Context, writer io.Writer) error {
 	return codecpdf.WritePrintPDF(ctx, writer, &source, source.size, sheets)
 }
 
-// printSide 校验任务及纸面索引，并设置当前输出上下文与恢复回调
-// 入参: ctx 输出上下文, index 零基纸面索引
-// 返回: PrintSide 当前纸面, func() 上下文恢复回调, error 状态、索引或取消错误
-func (p *PrintDocument) printSide(ctx context.Context, index int) (PrintSide, func(), error) {
-	if ctx == nil {
-		return PrintSide{}, nil, fmt.Errorf("nil print context")
-	}
-	if err := ctx.Err(); err != nil {
-		return PrintSide{}, nil, err
-	}
-	if p.closed || p.renderer == nil {
-		return PrintSide{}, nil, fmt.Errorf("print document is closed")
-	}
-	if index < 0 || index >= len(p.layout.Sides) {
-		return PrintSide{}, nil, fmt.Errorf("print side outside layout")
-	}
-	prev := p.renderer.pageContext
-	p.renderer.pageContext = ctx
-	return p.layout.Sides[index], func() {
-		if p.renderer != nil {
-			p.renderer.pageContext = prev
-		}
-	}, nil
+// WriteXPS 将相同打印布局输出为带作业级PrintTicket的XPS 1.0矢量或光栅流
+// 入参: ctx 输出Context, writer 输出流
+// 返回: error 后端、读取、写入或取消错误
+func (p *PrintDocument) WriteXPS(ctx context.Context, writer io.Writer) error {
+	return p.writeXPSFormat(ctx, FormatXPS, writer)
 }
 
-// renderPrintSVG 按统一布局输出矢量或显式光栅纸面
-// 入参: ctx 输出上下文, index 零基纸面索引, writer 输出流
-// 返回: error 渲染、写入或取消错误
-func (p *PrintDocument) renderPrintSVG(ctx context.Context, index int, writer io.Writer) error {
-	side, restore, err := p.printSide(ctx, index)
+// WriteOpenXPS 将相同打印布局输出为带作业级PrintTicket的OpenXPS矢量或光栅流
+// 入参: ctx 输出Context, writer 输出流
+// 返回: error 后端、读取、写入或取消错误
+func (p *PrintDocument) WriteOpenXPS(ctx context.Context, writer io.Writer) error {
+	return p.writeXPSFormat(ctx, FormatOXPS, writer)
+}
+
+// writeXPSFormat 将打印布局按指定XPS方言流式写出并嵌入PrintTicket打印设置
+// 入参: ctx 输出Context, format 格式标识xps或oxps, writer 输出流
+// 返回: error 写出错误
+func (p *PrintDocument) writeXPSFormat(ctx context.Context, format string, writer io.Writer) error {
+	if p == nil {
+		return fmt.Errorf("nil print document")
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	ctx, _, restore, err := p.printSide(ctx, 0)
 	if err != nil {
 		return err
 	}
@@ -548,14 +546,164 @@ func (p *PrintDocument) renderPrintSVG(ctx context.Context, index int, writer io
 	if writer == nil {
 		return fmt.Errorf("missing print writer")
 	}
+	if p.renderer.backends.XPS == nil {
+		return fmt.Errorf("xps: %w", ErrBackendUnavailable)
+	}
+	xpsFormat, err := codecxps.OutputFormat(format)
+	if err != nil {
+		return err
+	}
+	swOpts := xpsStreamWriteOptions(p.renderer.compression, true)
+	swOpts.EarlyExcludePrintTicket = false
+	ticket, err := p.buildPrintTicket()
+	if err != nil {
+		return err
+	}
+	sheets := make([]codecxps.PrintSheet, len(p.layout.Sides))
+	raster := p.options.Raster || p.options.Grayscale
+	for i, side := range p.layout.Sides {
+		sheets[i] = codecxps.PrintSheet{Width: side.Width, Height: side.Height}
+		if raster {
+			continue
+		}
+		sheets[i].Lines = p.printLines(side)
+		sheets[i].Label, sheets[i].LabelX, sheets[i].LabelY = side.Label, side.LabelX, side.LabelY
+		for _, placement := range side.Placements {
+			if placement.Clip.W <= 0 || placement.Clip.H <= 0 {
+				continue
+			}
+			sheets[i].Placements = append(sheets[i].Placements, codecxps.PrintPlacement{Page: placement.PageIndex, Matrix: placement.Transform, Clip: [4]float64{placement.Clip.X, placement.Clip.Y, placement.Clip.W, placement.Clip.H}})
+		}
+	}
+	if raster {
+		return codecxps.WritePrintImages(ctx, writer, xpsFormat, swOpts, ticket, p.renderer.compression.ImageQuality(), p.renderer.compression.Mode == CompressionLossy, sheets, func(i int) (image.Image, error) {
+			return p.renderPrintImage(ctx, i, p.options.DPI)
+		})
+	}
+	var indices []int
+	for _, sheet := range sheets {
+		for _, placement := range sheet.Placements {
+			indices = append(indices, placement.Page)
+		}
+	}
+	slices.Sort(indices)
+	indices = slices.Compact(indices)
+	if len(indices) == 0 {
+		return codecxps.WritePrintXPS(ctx, writer, xpsFormat, swOpts, ticket, nil, 0, sheets)
+	}
+	source := editorSnapshotBuffer{encryptSpill: p.renderer.reader != nil && p.renderer.reader.encryption != nil}
+	defer func() { _ = source.Close() }()
+	prevDPI := p.renderer.dpi
+	if p.options.DPI > 0 {
+		p.renderer.dpi = p.options.DPI
+	}
+	defer func() { p.renderer.dpi = prevDPI }()
+	if format == "oxps" {
+		err = p.renderer.RenderToMultiPageOpenXPSContext(ctx, &source, indices...)
+	} else {
+		err = p.renderer.RenderToMultiPageXPSContext(ctx, &source, indices...)
+	}
+	if err != nil {
+		return err
+	}
+	for i := range sheets {
+		for j := range sheets[i].Placements {
+			sheets[i].Placements[j].Page, _ = slices.BinarySearch(indices, sheets[i].Placements[j].Page)
+		}
+	}
+	return codecxps.WritePrintXPS(ctx, writer, xpsFormat, swOpts, ticket, &source, source.size, sheets)
+}
+
+// buildPrintTicket 根据PrintDocument打印配置构建标准PrintTicket设置
+// 返回: *xpsgo.PrintSettings 作业级打印设置, error 构建错误
+func (p *PrintDocument) buildPrintTicket() (*xpsgo.PrintSettings, error) {
+	spec := xpsgo.PrintTicketSpec{}
+	if len(p.layout.Sides) > 0 && p.layout.Sides[0].Width > 0 && p.layout.Sides[0].Height > 0 {
+		spec.CustomWidthMicrons = int64(math.Round(p.layout.Sides[0].Width * 1000))
+		spec.CustomHeightMicrons = int64(math.Round(p.layout.Sides[0].Height * 1000))
+	}
+	if p.options.Grayscale {
+		spec.OutputColor = &xpsgo.PrintColor{Mode: xpsgo.PrintColorGrayscale}
+	}
+	if p.options.DPI > 0 {
+		spec.Resolution = &xpsgo.PrintResolution{X: p.options.DPI, Y: p.options.DPI}
+	}
+	if p.layout.Copies > 1 {
+		spec.Copies = p.layout.Copies
+		if p.layout.Collate {
+			spec.Collate = "Collated"
+		} else {
+			spec.Collate = "Uncollated"
+		}
+	}
+	if p.options.Sides == PrintSidesAll {
+		var duplex xpsgo.PrintDuplex
+		switch p.layout.Duplex {
+		case PrintDuplexLongEdge:
+			duplex = xpsgo.PrintDuplexLongEdge
+		case PrintDuplexShortEdge:
+			duplex = xpsgo.PrintDuplexShortEdge
+		default:
+			duplex = xpsgo.PrintSimplex
+		}
+		spec.Duplex = &duplex
+		spec.JobLevelDuplex = true
+	}
+	return xpsgo.BuildPrintTicket(spec)
+}
+
+// printSide 校验任务及纸面索引，返回归一化Context、当前纸面与恢复回调
+// 入参: ctx 输出Context, index 零基纸面索引
+// 返回: context.Context 归一化输出Context, PrintSide 当前纸面, func() Context恢复回调, error 状态、索引或取消错误
+func (p *PrintDocument) printSide(ctx context.Context, index int) (context.Context, PrintSide, func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return ctx, PrintSide{}, nil, err
+	}
+	if p.closed || p.renderer == nil {
+		return ctx, PrintSide{}, nil, fmt.Errorf("print document is closed")
+	}
+	if index < 0 || index >= len(p.layout.Sides) {
+		return ctx, PrintSide{}, nil, fmt.Errorf("print side outside layout")
+	}
+	prev := p.renderer.pageContext
+	p.renderer.pageContext = ctx
+	return ctx, p.layout.Sides[index], func() {
+		if p.renderer != nil {
+			p.renderer.pageContext = prev
+		}
+	}, nil
+}
+
+// renderPrintSVG 按统一布局输出矢量或显式光栅纸面
+// 入参: ctx 输出Context, index 零基纸面索引, writer 输出流
+// 返回: error 渲染、写入或取消错误
+func (p *PrintDocument) renderPrintSVG(ctx context.Context, index int, writer io.Writer) error {
+	ctx, side, restore, err := p.printSide(ctx, index)
+	if err != nil {
+		return err
+	}
+	defer restore()
+	if writer == nil {
+		return fmt.Errorf("missing print writer")
+	}
+	if p.renderer.backends.SVG == nil {
+		return fmt.Errorf("svg: %w", ErrBackendUnavailable)
+	}
 	out := bufio.NewWriter(convertWriter{ctx: ctx, writer: writer, count: new(int64)})
-	fmt.Fprintf(out, `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="%gmm" height="%gmm" viewBox="0 0 %g %g"><rect width="100%%" height="100%%" fill="white"/>`, side.Width, side.Height, side.Width, side.Height)
+	if _, err := fmt.Fprintf(out, `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="%gmm" height="%gmm" viewBox="0 0 %g %g"><rect width="100%%" height="100%%" fill="white"/>`, side.Width, side.Height, side.Width, side.Height); err != nil {
+		return err
+	}
 	if p.options.Raster || p.options.Grayscale {
 		img, err := p.renderPrintImage(ctx, index, p.options.DPI)
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(out, `<image width="%g" height="%g" xlink:href="data:image/png;base64,`, side.Width, side.Height)
+		if _, err := fmt.Fprintf(out, `<image width="%g" height="%g" xlink:href="data:image/png;base64,`, side.Width, side.Height); err != nil {
+			return err
+		}
 		encoder := base64.NewEncoder(base64.StdEncoding, out)
 		if err := png.Encode(encoder, img); err != nil {
 			return err
@@ -563,14 +711,16 @@ func (p *PrintDocument) renderPrintSVG(ctx context.Context, index int, writer io
 		if err := encoder.Close(); err != nil {
 			return err
 		}
-		out.WriteString(`"/>`)
+		if _, err := out.WriteString(`"/>`); err != nil {
+			return err
+		}
 	} else {
 		for i, placement := range side.Placements {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			data, err := p.pages.load(ctx, placement.Page, func() ([]byte, int, error) {
-				page, err := p.renderer.reader.PageContentByIndexContext(ctx, placement.Page)
+			data, err := p.pages.load(ctx, placement.PageIndex, func() ([]byte, int, error) {
+				page, err := p.renderer.reader.PageContentByIndexContext(ctx, placement.PageIndex)
 				if err != nil {
 					return nil, 0, err
 				}
@@ -584,7 +734,9 @@ func (p *PrintDocument) renderPrintSVG(ctx context.Context, index int, writer io
 				return err
 			}
 			c, m := placement.Clip, placement.Transform
-			fmt.Fprintf(out, `<defs><clipPath id="print%d"><rect x="%g" y="%g" width="%g" height="%g"/></clipPath></defs><g clip-path="url(#print%d)"><image width="%g" height="%g" transform="matrix(%g %g %g %g %g %g)" xlink:href="data:image/svg+xml;base64,`, i, c.X, c.Y, c.W, c.H, i, placement.Width, placement.Height, m[0], m[1], m[2], m[3], m[4], m[5])
+			if _, err := fmt.Fprintf(out, `<defs><clipPath id="print%d"><rect x="%g" y="%g" width="%g" height="%g"/></clipPath></defs><g clip-path="url(#print%d)"><image width="%g" height="%g" transform="matrix(%g %g %g %g %g %g)" xlink:href="data:image/svg+xml;base64,`, i, c.X, c.Y, c.W, c.H, i, placement.Width, placement.Height, m[0], m[1], m[2], m[3], m[4], m[5]); err != nil {
+				return err
+			}
 			encoder := base64.NewEncoder(base64.StdEncoding, out)
 			if _, err := encoder.Write(data); err != nil {
 				return err
@@ -592,24 +744,32 @@ func (p *PrintDocument) renderPrintSVG(ctx context.Context, index int, writer io
 			if err := encoder.Close(); err != nil {
 				return err
 			}
-			out.WriteString(`"/></g>`)
+			if _, err := out.WriteString(`"/></g>`); err != nil {
+				return err
+			}
 		}
 		for _, line := range p.printLines(side) {
-			fmt.Fprintf(out, `<path d="M %g %g L %g %g" fill="none" stroke="black" stroke-width="0.15"/>`, line[0], line[1], line[2], line[3])
+			if _, err := fmt.Fprintf(out, `<path d="M %g %g L %g %g" fill="none" stroke="black" stroke-width="0.15"/>`, line[0], line[1], line[2], line[3]); err != nil {
+				return err
+			}
 		}
 		if side.Label != "" {
-			fmt.Fprintf(out, `<text x="%g" y="%g" font-family="sans-serif" font-size="2.8" fill="black">%s</text>`, side.LabelX, side.LabelY, html.EscapeString(side.Label))
+			if _, err := fmt.Fprintf(out, `<text x="%g" y="%g" font-family="sans-serif" font-size="2.8" fill="black">%s</text>`, side.LabelX, side.LabelY, html.EscapeString(side.Label)); err != nil {
+				return err
+			}
 		}
 	}
-	out.WriteString(`</svg>`)
+	if _, err := out.WriteString(`</svg>`); err != nil {
+		return err
+	}
 	return out.Flush()
 }
 
 // renderPrintImage 仅保留当前纸面及单个源页图像，不积累整份文档像素
-// 入参: ctx 输出上下文, index 零基纸面索引, dpi 输出分辨率
+// 入参: ctx 输出Context, index 零基纸面索引, dpi 输出分辨率
 // 返回: image.Image 白底纸面图像, error 渲染或取消错误
 func (p *PrintDocument) renderPrintImage(ctx context.Context, index int, dpi float64) (image.Image, error) {
-	side, restore, err := p.printSide(ctx, index)
+	ctx, side, restore, err := p.printSide(ctx, index)
 	if err != nil {
 		return nil, err
 	}
@@ -658,10 +818,10 @@ func (p *PrintDocument) renderPrintImage(ctx context.Context, index int, dpi flo
 			continue
 		}
 		compileDPI := printCompileDPI(placement.Width, placement.Height, dpi*factor)
-		key := compiledKey{page: placement.Page, dpi: compileDPI}
+		key := compiledKey{page: placement.PageIndex, dpi: compileDPI}
 		compiled, ok := compiledCache[key]
 		if !ok {
-			page, err := p.renderer.reader.PageContentByIndexContext(ctx, placement.Page)
+			page, err := p.renderer.reader.PageContentByIndexContext(ctx, placement.PageIndex)
 			if err != nil {
 				return nil, err
 			}
@@ -689,12 +849,29 @@ func (p *PrintDocument) renderPrintImage(ctx context.Context, index int, dpi flo
 			draw.Draw(dst, targetRect, tileImg, tileImg.Bounds().Min, draw.Over)
 		}
 	}
+	lineThick := max(1, int(math.Round(0.15*scale)))
+	halfLow := (lineThick - 1) / 2
+	halfHigh := lineThick - 1 - halfLow
 	for _, line := range p.printLines(side) {
 		x0, y0, x1, y1 := line[0]*scale, line[1]*scale, line[2]*scale, line[3]*scale
 		steps := max(1, int(math.Ceil(math.Max(math.Abs(x1-x0), math.Abs(y1-y0)))))
 		for i := 0; i <= steps; i++ {
 			t := float64(i) / float64(steps)
-			dst.Set(int(x0+(x1-x0)*t), int(y0+(y1-y0)*t), color.Black)
+			px := min(max(0, int(math.Round(x0+(x1-x0)*t))), w-1)
+			py := min(max(0, int(math.Round(y0+(y1-y0)*t))), h-1)
+			for dy := -halfLow; dy <= halfHigh; dy++ {
+				yy := py + dy
+				if yy < 0 || yy >= h {
+					continue
+				}
+				for dx := -halfLow; dx <= halfHigh; dx++ {
+					xx := px + dx
+					if xx >= 0 && xx < w {
+						off := dst.PixOffset(xx, yy)
+						dst.Pix[off], dst.Pix[off+1], dst.Pix[off+2], dst.Pix[off+3] = 0, 0, 0, 255
+					}
+				}
+			}
 		}
 	}
 	if side.Label != "" {
@@ -783,7 +960,7 @@ func (p *PrintDocument) printLines(side PrintSide) [][4]float64 {
 }
 
 // writeVectorPrintHTML 以跨页共享单份字体和内联SVG输出矢量打印文档，避免多层Base64膨胀
-// 入参: ctx 输出上下文, out 输出流
+// 入参: ctx 输出Context, out 输出流
 // 返回: error 渲染或写入错误
 func (p *PrintDocument) writeVectorPrintHTML(ctx context.Context, out io.Writer) error {
 	emitted := make(map[string]bool)
@@ -792,17 +969,17 @@ func (p *PrintDocument) writeVectorPrintHTML(ctx context.Context, out io.Writer)
 	imageURLs := make(map[string]string)
 	for _, side := range p.layout.Sides {
 		for _, placement := range side.Placements {
-			if _, exists := pageFragments[placement.Page]; exists {
+			if _, exists := pageFragments[placement.PageIndex]; exists {
 				continue
 			}
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			page, err := p.renderer.reader.PageContentByIndexContext(ctx, placement.Page)
+			page, err := p.renderer.reader.PageContentByIndexContext(ctx, placement.PageIndex)
 			if err != nil {
 				return err
 			}
-			box, err := p.renderer.GetPageBoxContext(ctx, page)
+			box, err := p.renderer.PageBoxContext(ctx, page)
 			if err != nil {
 				return err
 			}
@@ -825,8 +1002,8 @@ func (p *PrintDocument) writeVectorPrintHTML(ctx context.Context, out io.Writer)
 					imageURLs[img.Name] = "data:" + img.MIME + ";base64," + base64.StdEncoding.EncodeToString(img.Data)
 				}
 			}
-			pageBoxes[placement.Page] = box
-			pageFragments[placement.Page] = stripSVGOuterTag(buf.String())
+			pageBoxes[placement.PageIndex] = box
+			pageFragments[placement.PageIndex] = stripSVGOuterTag(buf.String())
 		}
 	}
 	pageImageKeys := make(map[int][]printSharedImageKey, len(pageFragments))
@@ -836,7 +1013,7 @@ func (p *PrintDocument) writeVectorPrintHTML(ctx context.Context, out io.Writer)
 	imageUseCounts := make(map[printSharedImageKey]int)
 	for _, side := range p.layout.Sides {
 		for _, placement := range side.Placements {
-			for _, key := range pageImageKeys[placement.Page] {
+			for _, key := range pageImageKeys[placement.PageIndex] {
 				imageUseCounts[key]++
 			}
 		}
@@ -891,9 +1068,9 @@ func (p *PrintDocument) writeVectorPrintHTML(ctx context.Context, out io.Writer)
 		}
 		for pIdx, placement := range side.Placements {
 			c, m := placement.Clip, placement.Transform
-			box := pageBoxes[placement.Page]
+			box := pageBoxes[placement.PageIndex]
 			prefix := fmt.Sprintf("s%dp%d_", sIdx, pIdx)
-			fragment := namespaceSVGFragment(pageFragments[placement.Page], prefix, imageURLs, sharedImages)
+			fragment := namespaceSVGFragment(pageFragments[placement.PageIndex], prefix, imageURLs, sharedImages)
 			clipID := fmt.Sprintf("pclip_%d_%d", sIdx, pIdx)
 			if _, err := fmt.Fprintf(out, `<defs><clipPath id="%s"><rect x="%g" y="%g" width="%g" height="%g"/></clipPath></defs><g clip-path="url(#%s)"><g transform="matrix(%g %g %g %g %g %g)"><svg width="%g" height="%g" viewBox="0 0 %g %g" overflow="hidden">%s</svg></g></g>`, clipID, c.X, c.Y, c.W, c.H, clipID, m[0], m[1], m[2], m[3], m[4], m[5], placement.Width, placement.Height, box.W, box.H, fragment); err != nil {
 				return err

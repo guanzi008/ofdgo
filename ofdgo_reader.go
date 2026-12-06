@@ -34,6 +34,9 @@ import (
 	"sync/atomic"
 )
 
+// ambiguousLowerPath 标记归档中存在多个仅大小写不同的同名路径
+const ambiguousLowerPath = "\x00"
+
 // ErrIncompleteDocument 表示渐进阅读快照尚未包含请求的页面或完整文档
 var ErrIncompleteDocument = errors.New("document content is incomplete")
 
@@ -54,7 +57,7 @@ type Reader struct {
 	resMap                    map[string]string
 	sourceFile                os.FileInfo
 	archiveID                 uint64
-	resources                 *Resources
+	runtime                   *Runtime
 	pdfDestinations           *pdfDestinations
 	resFileCache              map[string]*parsedRes
 	resourcesRead             map[string]bool
@@ -113,6 +116,8 @@ type Reader struct {
 	stampCanon                map[string]string
 	stampCanonLen             int
 	uncompactedFonts          bool
+	compatibility             CompatibilityOptions
+	archiveLower              map[string]string
 }
 
 // pageContentKey 按页面原文或只读归档路径及解析模式区分缓存，不包含文档资源和区域继承
@@ -343,9 +348,12 @@ func resolveResourcePath(resPath, baseLoc, filePath string) string {
 }
 
 // decodePageContent 解析未应用页面资源和区域继承的原始内容
-// 入参: ctx 取消上下文, data 页面XML, textOnly 是否仅读取文字
+// 入参: ctx 取消Context, data 页面XML, textOnly 是否仅读取文字, fillTyped 是否填充Layer按类型对象切片
 // 返回: PageContent 页面内容, error 解析错误
-func decodePageContent(ctx context.Context, data []byte, textOnly bool) (PageContent, error) {
+func decodePageContent(ctx context.Context, data []byte, textOnly, fillTyped bool) (PageContent, error) {
+	if fast, ok, err := decodePageContentFast(ctx, data, textOnly, fillTyped); ok || err != nil {
+		return fast, err
+	}
 	var content PageContent
 	decoder := xml.NewDecoder(imageInput{ReadCloser: io.NopCloser(bytes.NewReader(data)), ctx: ctx})
 	var err error
@@ -873,13 +881,13 @@ func (r *Reader) Fork(ctx context.Context) (*Reader, error) {
 		return nil, err
 	}
 	if r.pageContents == nil {
-		r.pageContents = resourceCache[pageContentKey, PageContent](r.resources, 16<<20)
+		r.pageContents = newRenderCache[pageContentKey, PageContent](r.runtime, 16<<20)
 	}
 	if r.pageHeaders == nil {
 		r.pageHeaders = &pageHeaderStore{items: make(map[string]pageHeaderEntry)}
 	}
 	if r.stampSealCache == nil {
-		r.stampSealCache = newStampSealCache(r.resources)
+		r.stampSealCache = newStampSealCache(r.runtime)
 	}
 	if r.maxIDCache == nil {
 		r.maxIDCache = &archiveMaxIDCache{}
@@ -1169,7 +1177,7 @@ func (r *Reader) PageAreasContext(ctx context.Context, pages []Page) ([]PageArea
 	}
 	names := make([]string, len(pages))
 	for i, page := range pages {
-		names[i] = resPathFast(r, rootDir, page.BaseLoc)
+		names[i] = r.resolvePackagePath(resPathFast(r, rootDir, page.BaseLoc))
 	}
 	if err := r.preloadPageHeaderNamesContext(ctx, names); err != nil {
 		return nil, err
@@ -1636,8 +1644,9 @@ func (s *pageHeaderScanner) parse(ctx context.Context, r *Reader, name string) (
 	if err := ctx.Err(); err != nil {
 		return PageContent{}, err
 	}
-	if _, inFiles := r.files[name]; !inFiles {
-		if zf, ok := r.packageFile(name); ok && (zf.Method == zip.Deflate || zf.Method == zip.Store) {
+	actual := r.resolvePackagePath(name)
+	if _, inFiles := r.files[actual]; !inFiles {
+		if zf, ok := r.packageFile(actual); ok && (zf.Method == zip.Deflate || zf.Method == zip.Store) {
 			if len(s.buf) == 0 {
 				s.buf = make([]byte, 4096)
 			}
@@ -1756,8 +1765,10 @@ func (r *Reader) deriveView(files map[string][]byte, docIndex int, selectedVersi
 		pageHeaders:      r.pageHeaders,
 		stampSealCache:   stampCache,
 		maxIDCache:       r.maxIDCache,
-		resources:        r.resources,
+		runtime:          r.runtime,
 		uncompactedFonts: r.uncompactedFonts,
+		compatibility:    r.compatibility,
+		archiveLower:     r.archiveLower,
 	}
 }
 
@@ -2117,8 +2128,8 @@ func (r *Reader) initRoot() error {
 // 入参: ctx 取消上下文
 // 返回: error 索引、读取、解析或取消错误
 func (r *Reader) initRootContext(ctx context.Context) error {
-	if r.resources == nil {
-		r.resources, _ = NewResources(ResourceOptions{})
+	if r.runtime == nil {
+		r.runtime, _ = NewRuntime(RuntimeOptions{})
 	}
 	view := *r
 	if err := view.indexPackageContext(ctx); err != nil {
@@ -2136,12 +2147,12 @@ func (r *Reader) initRootContext(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	r.fileIndex, r.fileNames = view.fileIndex, view.fileNames
+	r.fileIndex, r.fileNames, r.archiveLower = view.fileIndex, view.fileNames, view.archiveLower
 	if r.zip != nil && r.archiveID == 0 {
 		r.archiveID = nextReaderArchiveID.Add(1)
 	}
 	if r.pageContents == nil {
-		r.pageContents = resourceCache[pageContentKey, PageContent](r.resources, 16<<20)
+		r.pageContents = newRenderCache[pageContentKey, PageContent](r.runtime, 16<<20)
 	}
 	r.ofd = &ofd
 	r.doc, r.versionInfo = nil, nil
@@ -2171,7 +2182,7 @@ func (r *Reader) initRootContext(ctx context.Context) error {
 	r.docComposites = &resourceIndex[*CompositeGraphicUnit]{}
 	r.pageHeaderCache = make(map[string]PageContent)
 	r.pageHeaders = &pageHeaderStore{items: make(map[string]pageHeaderEntry)}
-	r.stampSealCache = newStampSealCache(r.resources)
+	r.stampSealCache = newStampSealCache(r.runtime)
 	if r.maxIDCache == nil {
 		r.maxIDCache = &archiveMaxIDCache{}
 	}
@@ -2200,6 +2211,10 @@ func (r *Reader) indexPackageContext(ctx context.Context) error {
 	}
 	index := make(map[string]*zip.File, count)
 	names := make(map[string]bool, count+len(r.files))
+	var lower map[string]string
+	if r.compatibility.IgnorePathCase {
+		lower = make(map[string]string, count)
+	}
 	if r.zip != nil {
 		for _, f := range r.zip.File {
 			if err := ctx.Err(); err != nil {
@@ -2217,6 +2232,9 @@ func (r *Reader) indexPackageContext(ctx context.Context) error {
 			}
 			index[name] = f
 			names[name] = true
+			if lower != nil {
+				recordLowerPath(lower, name)
+			}
 		}
 	}
 	for name := range r.files {
@@ -2234,13 +2252,135 @@ func (r *Reader) indexPackageContext(ctx context.Context) error {
 				return err
 			}
 			names[name] = true
+			if lower != nil {
+				recordLowerPath(lower, name)
+			}
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	r.fileIndex, r.fileNames = index, names
+	r.fileIndex, r.fileNames, r.archiveLower = index, names, lower
 	return nil
+}
+
+// recordLowerPath 登记归档条目的小写路径映射，同小写键出现不同路径时标记歧义
+// 入参: lower 小写路径映射表, name 规范化条目路径
+func recordLowerPath(lower map[string]string, name string) {
+	key := strings.ToLower(name)
+	if existing, ok := lower[key]; !ok {
+		lower[key] = name
+	} else if existing != name {
+		lower[key] = ambiguousLowerPath
+	}
+}
+
+// ensureArchiveLower 为已加载的只读归档与加密源按需构建小写路径索引
+func (r *Reader) ensureArchiveLower() {
+	if r.archiveLower != nil {
+		return
+	}
+	src := r.encryptedSource()
+	if len(r.fileIndex) == 0 && src == nil {
+		return
+	}
+	lower := make(map[string]string, len(r.fileIndex))
+	for name := range r.fileIndex {
+		recordLowerPath(lower, name)
+	}
+	if src != nil {
+		for _, name := range src.names() {
+			recordLowerPath(lower, name)
+		}
+	}
+	r.archiveLower = lower
+}
+
+// resolvePackagePath 解析逻辑包内路径对应的实际条目路径，精确匹配优先，忽略大小写仅在匹配唯一时回退
+// 入参: name 包内路径
+// 返回: string 规范化实际路径
+func (r *Reader) resolvePackagePath(name string) string {
+	clean := cleanPackagePath(name)
+	if !validPackagePath(clean) {
+		return clean
+	}
+	if _, ok := r.files[clean]; ok {
+		return clean
+	}
+	if r.memPages[clean] != nil {
+		return clean
+	}
+	if _, ok := r.fileIndex[clean]; ok {
+		return clean
+	}
+	src := r.encryptedSource()
+	if src != nil && src.has(clean) {
+		return clean
+	}
+	if r.fileNames[clean] {
+		return clean
+	}
+	if !r.compatibility.IgnorePathCase {
+		return clean
+	}
+	lower := strings.ToLower(clean)
+	match := ""
+	count := 0
+	record := func(candidate string) {
+		if candidate == "" {
+			return
+		}
+		if candidate == ambiguousLowerPath {
+			count = 2
+			return
+		}
+		if count == 0 {
+			match = candidate
+			count = 1
+		} else if match != candidate {
+			count = 2
+		}
+	}
+	if r.archiveLower != nil {
+		record(r.archiveLower[lower])
+	} else {
+		for candidate := range r.fileIndex {
+			if strings.ToLower(candidate) == lower {
+				record(candidate)
+				if count > 1 {
+					return clean
+				}
+			}
+		}
+		if src != nil {
+			if actual, ok := src.resolve(clean, true); ok {
+				record(actual)
+			}
+		}
+	}
+	if count > 1 {
+		return clean
+	}
+	for candidate := range r.files {
+		if strings.ToLower(candidate) == lower {
+			record(candidate)
+			if count > 1 {
+				return clean
+			}
+		}
+	}
+	for candidate, page := range r.memPages {
+		if page != nil && strings.ToLower(candidate) == lower {
+			record(candidate)
+			if count > 1 {
+				return clean
+			}
+		}
+	}
+	if count == 1 {
+		return match
+	}
+	return clean
 }
 
 // readFile 读取文档内的文件
@@ -2269,14 +2409,14 @@ func (r *Reader) readFileViewContext(ctx context.Context, name string) ([]byte, 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	clean := cleanPackagePath(name)
+	clean := r.resolvePackagePath(name)
 	if data, ok := r.files[clean]; ok {
 		return data, nil
 	}
 	if page := r.memPages[clean]; page != nil {
 		return encodeOFDXMLContext(ctx, func(x *ofdXML) { x.page(*page) })
 	}
-	input, err := r.openFile(name)
+	input, err := r.openFile(clean)
 	if err != nil {
 		return nil, err
 	}
@@ -2294,8 +2434,8 @@ func (r *Reader) readFileViewContext(ctx context.Context, name string) ([]byte, 
 // entryLimit 返回单条目最大解压字节数，0或负值表示不限制
 // 返回: int64 字节上限
 func (r *Reader) entryLimit() int64 {
-	if r.resources != nil {
-		return r.resources.options.MaxEntryBytes
+	if r.runtime != nil {
+		return r.runtime.options.MaxEntryBytes
 	}
 	return defaultMaxEntryBytes
 }
@@ -2304,7 +2444,7 @@ func (r *Reader) entryLimit() int64 {
 // 入参: name 文件名
 // 返回: []byte 文件内容, bool 是否借用缓存, error 错误信息
 func (r *Reader) readFileData(name string) ([]byte, bool, error) {
-	name = cleanPackagePath(name)
+	name = r.resolvePackagePath(name)
 	if data, ok := r.files[name]; ok {
 		return data, true, nil
 	}
@@ -2337,7 +2477,7 @@ func (r *Reader) readFileData(name string) ([]byte, bool, error) {
 // 入参: name 文件名
 // 返回: io.ReadCloser 文件流, error 错误信息
 func (r *Reader) openFile(name string) (io.ReadCloser, error) {
-	name = cleanPackagePath(name)
+	name = r.resolvePackagePath(name)
 	if data, ok := r.files[name]; ok {
 		return io.NopCloser(bytes.NewReader(data)), nil
 	}
@@ -2375,7 +2515,7 @@ func (r *Reader) openFile(name string) (io.ReadCloser, error) {
 // 入参: name 文件路径
 // 返回: *zip.File 压缩包文件, bool 是否存在
 func (r *Reader) packageFile(name string) (*zip.File, bool) {
-	f, ok := r.fileIndex[cleanPackagePath(name)]
+	f, ok := r.fileIndex[r.resolvePackagePath(name)]
 	return f, ok
 }
 
@@ -2383,7 +2523,7 @@ func (r *Reader) packageFile(name string) (*zip.File, bool) {
 // 入参: name 包内路径
 // 返回: bool 是否存在
 func (r *Reader) hasPackageFile(name string) bool {
-	clean := cleanPackagePath(name)
+	clean := r.resolvePackagePath(name)
 	if clean == "" || clean == "." {
 		return false
 	}
@@ -2716,6 +2856,9 @@ func (r *Reader) resourceLocation(name, base, file string) string {
 	if location == "" {
 		return ""
 	}
+	if r.compatibility.IgnorePathCase {
+		location = r.resolvePackagePath(location)
+	}
 	root := cleanPackagePath(r.rootDir)
 	if root != "." && strings.HasPrefix(location, root+"/") {
 		return strings.TrimPrefix(location, root+"/")
@@ -2761,7 +2904,7 @@ func (r *Reader) readPageContentInternal(ctx context.Context, page Page, textOnl
 		}
 	}
 	fullPath := r.ResPath(page.BaseLoc)
-	cleanPath := cleanPackagePath(fullPath)
+	cleanPath := r.resolvePackagePath(fullPath)
 	var content PageContent
 	var err error
 	if !template && r.memPages != nil && r.files[cleanPath] == nil && r.memPages[cleanPath] != nil {
@@ -2776,7 +2919,7 @@ func (r *Reader) readPageContentInternal(ctx context.Context, page Page, textOnl
 		}
 	} else {
 		if r.pageContents == nil {
-			r.pageContents = resourceCache[pageContentKey, PageContent](r.resources, 16<<20)
+			r.pageContents = newRenderCache[pageContentKey, PageContent](r.runtime, 16<<20)
 		}
 		maxCacheData := (r.pageContents.limit/4 - 4096) / 16
 		if r.zip != nil && r.archiveID != 0 && r.files[cleanPath] == nil {
@@ -2789,7 +2932,7 @@ func (r *Reader) readPageContentInternal(ctx context.Context, page Page, textOnl
 				if readErr != nil {
 					return nil, readErr
 				}
-				content, err = decodePageContent(ctx, data, textOnly)
+				content, err = decodePageContent(ctx, data, textOnly, clone)
 			} else {
 				var parsed PageContent
 				parsed, err = r.pageContents.load(ctx, pageContentKey{archiveID: r.archiveID, path: cleanPath, textOnly: textOnly}, func() (PageContent, int, error) {
@@ -2797,7 +2940,7 @@ func (r *Reader) readPageContentInternal(ctx context.Context, page Page, textOnl
 					if readErr != nil {
 						return PageContent{}, 0, readErr
 					}
-					decoded, decErr := decodePageContent(ctx, data, textOnly)
+					decoded, decErr := decodePageContent(ctx, data, textOnly, false)
 					return decoded, len(data)*16 + 4096, decErr
 				})
 				if err == nil {
@@ -2819,11 +2962,11 @@ func (r *Reader) readPageContentInternal(ctx context.Context, page Page, textOnl
 				return nil, readErr
 			}
 			if len(data) > maxCacheData {
-				content, err = decodePageContent(ctx, data, textOnly)
+				content, err = decodePageContent(ctx, data, textOnly, clone)
 			} else {
 				var parsed PageContent
 				parsed, err = r.pageContents.load(ctx, pageContentKey{digest: sha256.Sum256(data), textOnly: textOnly}, func() (PageContent, int, error) {
-					decoded, decErr := decodePageContent(ctx, data, textOnly)
+					decoded, decErr := decodePageContent(ctx, data, textOnly, false)
 					return decoded, len(data)*16 + 4096, decErr
 				})
 				if err == nil {
@@ -2882,7 +3025,7 @@ func (r *Reader) readPageHeaderContext(ctx context.Context, page Page) (PageCont
 	if err := ctx.Err(); err != nil {
 		return PageContent{}, err
 	}
-	name := r.ResPath(page.BaseLoc)
+	name := r.resolvePackagePath(r.ResPath(page.BaseLoc))
 	if content, ok := r.pageHeaderCache[name]; ok {
 		return content, nil
 	}
@@ -2915,7 +3058,7 @@ func (r *Reader) preloadPageHeadersContext(ctx context.Context, pages []Page) er
 	rootDir := strings.TrimPrefix(strings.ReplaceAll(r.rootDir, "\\", "/"), "/")
 	names := make([]string, len(pages))
 	for i, page := range pages {
-		names[i] = resPathFast(r, rootDir, page.BaseLoc)
+		names[i] = r.resolvePackagePath(resPathFast(r, rootDir, page.BaseLoc))
 	}
 	return r.preloadPageHeaderNamesContext(ctx, names)
 }
@@ -2931,8 +3074,8 @@ func (r *Reader) preloadPageHeaderNamesContext(ctx context.Context, pageNames []
 		return nil
 	}
 	workers := runtime.GOMAXPROCS(0)
-	if r.resources != nil && r.resources.options.Parallelism > 0 && r.resources.options.Parallelism < workers {
-		workers = r.resources.options.Parallelism
+	if r.runtime != nil && r.runtime.options.Parallelism > 0 && r.runtime.options.Parallelism < workers {
+		workers = r.runtime.options.Parallelism
 	}
 	seen := make(map[string]bool, len(pageNames))
 	names := make([]string, 0, len(pageNames))
@@ -2941,6 +3084,7 @@ func (r *Reader) preloadPageHeaderNamesContext(ctx context.Context, pageNames []
 		store.mu.RLock()
 	}
 	for _, name := range pageNames {
+		name = r.resolvePackagePath(name)
 		if name == "" || seen[name] {
 			continue
 		}

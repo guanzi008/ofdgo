@@ -24,11 +24,14 @@ import (
 	"sync"
 )
 
-// SVG输出模式，控制资源内嵌和对象结构
 const (
+	// SVGEmbedded 表示资源全部内嵌到SVG中
 	SVGEmbedded SVGMode = iota
+	// SVGExternalFonts 表示字体通过外部资源返回，其余内容内嵌
 	SVGExternalFonts
+	// SVGExternalResources 表示字体与图像通过外部资源返回
 	SVGExternalResources
+	// SVGObjects 表示保留稳定的对象分组结构并分离外部资源
 	SVGObjects
 )
 
@@ -115,10 +118,12 @@ type PDFBackend interface {
 	RenderPDF(ctx context.Context, renderer *Renderer, pages []RenderDocumentPage, writer io.Writer, progress func(int, int) error) error
 }
 
-// EPSBackend 输出单页EPS，不得修改源页面
-type EPSBackend interface {
+// XPSBackend 输出完整XPS 1.0或OpenXPS文档，保留文字、链接、目录和文档信息
+// format为xps或oxps，pages交由后端逐页消费，可清空Content释放引用，不得改变页面顺序
+// progress返回错误时应停止输出，调用方在失败后丢弃输出
+type XPSBackend interface {
 	Backend
-	RenderEPS(ctx context.Context, renderer *Renderer, page *PageContent, writer io.Writer) error
+	RenderXPS(ctx context.Context, renderer *Renderer, format string, pages []RenderDocumentPage, writer io.Writer, progress func(int, int) error) error
 }
 
 // RenderBackends 按职责组合后端，nil表示明确禁用，不隐式回退
@@ -131,7 +136,7 @@ type RenderBackends struct {
 	Raster        RasterBackend
 	SVG           SVGBackend
 	PDF           PDFBackend
-	EPS           EPSBackend
+	XPS           XPSBackend
 }
 
 // BackendInfo 描述各项能力实际使用的后端，空标识表示未配置
@@ -143,7 +148,7 @@ type BackendInfo struct {
 	Raster        string `json:"raster"`
 	SVG           string `json:"svg"`
 	PDF           string `json:"pdf"`
-	EPS           string `json:"eps"`
+	XPS           string `json:"xps"`
 }
 
 // NewRenderBackends 创建已注册后端组合，各项能力通过Info报告实际提供者
@@ -164,15 +169,16 @@ func NewRenderBackends(name string) (RenderBackends, error) {
 // 返回: RendererOption 渲染选项
 func WithRenderBackends(backends RenderBackends) RendererOption {
 	return func(r *Renderer) {
-		fontsChanged := !sameBackend(r.backends.Fonts, backends.Fonts)
+		fontsChanged := !sameBackend(r.backends.Fonts, backends.Fonts) || !sameBackend(r.backends.FontResources, backends.FontResources)
 		for _, pair := range [][2]Backend{
 			{r.backends.FontResources, backends.FontResources}, {r.backends.Fonts, backends.Fonts},
 			{r.backends.Geometry, backends.Geometry}, {r.backends.Compiler, backends.Compiler},
 			{r.backends.Raster, backends.Raster}, {r.backends.SVG, backends.SVG},
-			{r.backends.PDF, backends.PDF}, {r.backends.EPS, backends.EPS},
+			{r.backends.PDF, backends.PDF}, {r.backends.XPS, backends.XPS},
 		} {
 			if !sameBackend(pair[0], pair[1]) {
 				r.backendStates = make(map[any]any)
+				r.sharedBackendStates = make(map[any]any)
 				break
 			}
 		}
@@ -276,7 +282,7 @@ func immutableBackendValue(value reflect.Value) bool {
 }
 
 // ReadContent 返回已有页面或按文档引用读取，不在描述对象中保留新解析的内容
-// 入参: ctx 取消上下文，nil使用后台上下文, reader 页面所属阅读器
+// 入参: ctx 取消Context，nil使用后台Context, reader 页面所属阅读器
 // 返回: *PageContent 只读页面内容, error 读取或取消错误
 func (p RenderDocumentPage) ReadContent(ctx context.Context, reader *Reader) (*PageContent, error) {
 	if ctx == nil {
@@ -297,12 +303,15 @@ func (p RenderDocumentPage) ReadContent(ctx context.Context, reader *Reader) (*P
 // Info 返回配置中各能力的提供者，不依赖WebUI推断
 // 返回: BackendInfo 后端能力
 func (b RenderBackends) Info() BackendInfo {
-	return BackendInfo{FontResources: backendName(b.FontResources), Fonts: backendName(b.Fonts), Geometry: backendName(b.Geometry), Compiler: backendName(b.Compiler), Raster: backendName(b.Raster), SVG: backendName(b.SVG), PDF: backendName(b.PDF), EPS: backendName(b.EPS)}
+	return BackendInfo{FontResources: backendName(b.FontResources), Fonts: backendName(b.Fonts), Geometry: backendName(b.Geometry), Compiler: backendName(b.Compiler), Raster: backendName(b.Raster), SVG: backendName(b.SVG), PDF: backendName(b.PDF), XPS: backendName(b.XPS)}
 }
 
 // Backends 返回当前后端配置副本，可修改后通过WithRenderBackends应用
 // 返回: RenderBackends 后端组合
 func (r *Renderer) Backends() RenderBackends {
+	if r == nil {
+		return RenderBackends{}
+	}
 	return r.backends
 }
 
@@ -315,14 +324,23 @@ func (r *Renderer) CompilePage(page *PageContent) (*RasterPage, error) {
 }
 
 // CompilePageContext 编译页面并在对象遍历间响应取消，不返回未完成场景
-// 单次后端操作完成后检查取消，nil使用后台上下文
-// 入参: ctx 取消上下文, page 页面内容
+// 单次后端操作完成后检查取消，nil使用后台Context
+// 入参: ctx 取消Context, page 页面内容
 // 返回: *RasterPage 只读绘制页面, error 编译或取消错误
 func (r *Renderer) CompilePageContext(ctx context.Context, page *PageContent) (*RasterPage, error) {
+	if r == nil {
+		return nil, fmt.Errorf("renderer is nil")
+	}
+	if page == nil {
+		return nil, fmt.Errorf("page is nil")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := r.compatibility.Validate(); err != nil {
 		return nil, err
 	}
 	if r.backends.Compiler == nil {

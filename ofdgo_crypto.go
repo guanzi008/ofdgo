@@ -61,7 +61,7 @@ type CryptoProvider interface {
 	EncryptKey(certificate, key []byte) ([]byte, error)
 }
 
-// ReaderOption 阅读器的凭据、密码提供者与资源选项
+// ReaderOption 阅读器的凭据、密码提供者与运行时选项
 type ReaderOption func(*readerOptions)
 
 // EncryptionRecipient 证书加密接收者，Certificate为SM2公钥证书的DER编码
@@ -74,14 +74,16 @@ type EncryptionRecipient struct {
 // EncryptionOptions 设置GM/T0099加密，口令与证书方案二选一
 // UserName标记口令接收者，不参与口令派生，留空不写入用户名
 // 口令方案应使用足够长的随机口令；标准密钥派生不提供慢速口令哈希
-// Resources可选指定读取与单条目大小上限策略
+// Runtime可选指定读取与单条目大小上限策略
+// Compatibility配置读取明文OFD包的非标准兼容选项，零值严格遵循标准
 type EncryptionOptions struct {
-	Password   []byte
-	UserName   string
-	UserType   string
-	Recipients []EncryptionRecipient
-	Provider   CryptoProvider
-	Resources  *Resources
+	Password      []byte
+	UserName      string
+	UserType      string
+	Recipients    []EncryptionRecipient
+	Provider      CryptoProvider
+	Runtime       *Runtime
+	Compatibility CompatibilityOptions
 }
 
 // EncryptionInfo 不含敏感凭据的文档加密信息
@@ -101,13 +103,14 @@ type GMCryptoProvider struct{}
 
 // readerOptions 保存打开文档时的会话参数
 type readerOptions struct {
-	resources        *Resources
+	runtime          *Runtime
 	credentials      []Credentials
 	provider         CryptoProvider
 	closer           io.Closer
 	documentIndex    int
 	hasDocumentIndex bool
 	versionID        *string
+	compatibility    CompatibilityOptions
 }
 
 // encryptionLease 管理加密策略口令缓冲的原子引用计数并在末次释放时清零
@@ -529,14 +532,11 @@ func (e *Editor) writeEncrypted(writer io.Writer) (int64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	res := e.encryption.options.Resources
-	if res == nil {
-		res = e.runtimeResources
+	runtime := e.encryption.options.Runtime
+	if runtime == nil {
+		runtime = e.runtime
 	}
-	limit := int64(editorSnapshotArchiveLimit)
-	if res != nil && res.options.SnapshotBytes > 0 {
-		limit = res.options.SnapshotBytes
-	}
+	limit := runtime.snapshotSpillLimit()
 	plain := editorSnapshotBuffer{spillLimit: limit, encryptSpill: true}
 	defer func() { _ = plain.Close() }()
 	if _, err := e.writePlaintext(&plain); err != nil {
@@ -546,8 +546,11 @@ func (e *Editor) writeEncrypted(writer io.Writer) (int64, error) {
 		return 0, err
 	}
 	var readerOpts []ReaderOption
-	if res != nil {
-		readerOpts = append(readerOpts, WithResources(res))
+	if runtime != nil {
+		readerOpts = append(readerOpts, WithRuntime(runtime))
+	}
+	if e.compatibility != (CompatibilityOptions{}) {
+		readerOpts = append(readerOpts, WithCompatibility(e.compatibility))
 	}
 	r, err := NewReaderContext(ctx, &Input{reader: &plain, size: plain.size}, readerOpts...)
 	if err != nil {

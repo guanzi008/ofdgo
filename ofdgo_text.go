@@ -17,7 +17,6 @@ package ofdgo
 import (
 	"context"
 	"encoding/xml"
-	"math"
 	"strconv"
 	"strings"
 	"unicode/utf16"
@@ -92,28 +91,6 @@ func indexGlyphSpans(count int) [][2]int {
 		spans[i] = [2]int{0, 1}
 	}
 	return spans
-}
-
-// hasTextMatrix 判断文本是否需要应用字形变换
-// 入参: ctm 变换矩阵
-// 返回: bool 是否需要变换
-func hasTextMatrix(ctm Matrix) bool {
-	const eps = 1e-9
-	return math.Abs(ctm.a-1) > eps || math.Abs(ctm.b) > eps || math.Abs(ctm.c) > eps || math.Abs(ctm.d-1) > eps
-}
-
-// textCodePositioned 判断文本编码是否带显式定位
-// 入参: textCode 文本编码, xs 横坐标读取器, ys 纵坐标读取器
-// 返回: bool 是否带显式定位
-func textCodePositioned(textCode TextCode, xs, ys textPositionValues) bool {
-	if strings.TrimSpace(textCode.DeltaX) != "" || strings.TrimSpace(textCode.DeltaY) != "" {
-		return true
-	}
-	xs.next()
-	ys.next()
-	_, multipleX := xs.next()
-	_, multipleY := ys.next()
-	return multipleX || multipleY
 }
 
 // textCodeXMLValue 将空格转义还原为字符，供XML写出层统一编码
@@ -213,14 +190,118 @@ func (obj TextObject) Text() string {
 // 入参: decoder XML解码器, start 起始节点
 // 返回: error 解码错误
 func (obj *TextObject) UnmarshalXML(decoder *xml.Decoder, start xml.StartElement) error {
-	type plain TextObject
 	type pendingTransform struct {
 		item       CGTransform
 		afterCodes int
 	}
-	var value plain
-	if err := decodeGraphicAttributes(start, &value); err != nil {
-		return err
+	var value TextObject
+	for _, attr := range start.Attr {
+		if attr.Name.Space != "" {
+			continue
+		}
+		switch attr.Name.Local {
+		case "ID":
+			value.ID = attr.Value
+		case "Name":
+			value.Name = attr.Value
+		case "Boundary":
+			value.Boundary = attr.Value
+		case "DrawParam":
+			value.DrawParam = attr.Value
+		case "LineWidth":
+			v, err := parseXMLFloat(attr.Value)
+			if err != nil {
+				return err
+			}
+			value.LineWidth = v
+			value.LineWidthSet = v == 0
+		case "Cap":
+			value.Cap = attr.Value
+		case "DashPattern":
+			value.DashPattern = attr.Value
+			value.DashPatternSet = attr.Value == ""
+		case "DashOffset":
+			v, err := parseXMLFloat(attr.Value)
+			if err != nil {
+				return err
+			}
+			value.DashOffset = &v
+		case "Join":
+			value.Join = attr.Value
+		case "MiterLimit":
+			v, err := parseXMLFloat(attr.Value)
+			if err != nil {
+				return err
+			}
+			value.MiterLimit = v
+			value.MiterLimitSet = v == 0
+		case "Font":
+			value.Font = attr.Value
+		case "Size":
+			v, err := parseXMLFloat(attr.Value)
+			if err != nil {
+				return err
+			}
+			value.Size = v
+		case "Weight":
+			v, err := parseXMLInt(attr.Value)
+			if err != nil {
+				return err
+			}
+			value.Weight = v
+			value.WeightSet = true
+		case "Italic":
+			v, err := parseXMLBool(attr.Value)
+			if err != nil {
+				return err
+			}
+			value.Italic = v
+			value.ItalicSet = true
+		case "HScale":
+			v, err := parseXMLFloat(attr.Value)
+			if err != nil {
+				return err
+			}
+			value.HScale = v
+		case "ReadDirection":
+			v, err := parseXMLInt(attr.Value)
+			if err != nil {
+				return err
+			}
+			value.ReadDirection = v
+		case "CharDirection":
+			v, err := parseXMLInt(attr.Value)
+			if err != nil {
+				return err
+			}
+			value.CharDirection = v
+		case "CTM":
+			value.CTM = attr.Value
+		case "Alpha":
+			v, err := parseXMLInt(attr.Value)
+			if err != nil {
+				return err
+			}
+			value.Alpha = &v
+		case "Visible":
+			v, err := parseXMLBool(attr.Value)
+			if err != nil {
+				return err
+			}
+			value.Visible = &v
+		case "Fill":
+			v, err := parseXMLBool(attr.Value)
+			if err != nil {
+				return err
+			}
+			value.Fill = &v
+		case "Stroke":
+			v, err := parseXMLBool(attr.Value)
+			if err != nil {
+				return err
+			}
+			value.Stroke = &v
+		}
 	}
 	var pending []pendingTransform
 	if err := decodeOFDChildren(decoder, start, func(d *xml.Decoder, node xml.StartElement) error {
@@ -242,7 +323,7 @@ func (obj *TextObject) UnmarshalXML(decoder *xml.Decoder, start xml.StartElement
 			return nil
 		case "TextCode":
 			var code TextCode
-			if err := d.DecodeElement(&code, &node); err != nil {
+			if err := code.UnmarshalXML(d, node); err != nil {
 				return err
 			}
 			value.TextCode = append(value.TextCode, code)
@@ -303,25 +384,7 @@ func (obj *TextObject) UnmarshalXML(decoder *xml.Decoder, start xml.StartElement
 		}
 		value.CGTransform = valid
 	}
-	*obj = TextObject(value)
-	for _, attr := range ofdXMLStart(start).Attr {
-		switch attr.Name.Local {
-		case "LineWidth":
-			obj.LineWidthSet = obj.LineWidth == 0
-		case "MiterLimit":
-			obj.MiterLimitSet = obj.MiterLimit == 0
-		case "DashPattern":
-			obj.DashPatternSet = obj.DashPattern == ""
-		case "Weight":
-			if strings.TrimSpace(attr.Value) != "" {
-				obj.WeightSet = true
-			}
-		case "Italic":
-			if strings.TrimSpace(attr.Value) != "" {
-				obj.ItalicSet = true
-			}
-		}
-	}
+	*obj = value
 	return nil
 }
 
@@ -341,13 +404,29 @@ func (tc *TextCode) GetDeltaY() []float64 {
 // 入参: decoder XML解码器, start 文字节点
 // 返回: error 解码错误
 func (code *TextCode) UnmarshalXML(decoder *xml.Decoder, start xml.StartElement) error {
-	type plain TextCode
-	var value plain
-	start = ofdXMLStart(start)
-	if err := decoder.DecodeElement(&value, &start); err != nil {
+	*code = TextCode{}
+	for _, attr := range start.Attr {
+		if attr.Name.Space != "" {
+			continue
+		}
+		switch attr.Name.Local {
+		case "X":
+			code.X = attr.Value
+		case "Y":
+			code.Y = attr.Value
+		case "DeltaX":
+			code.DeltaX = attr.Value
+		case "DeltaY":
+			code.DeltaY = attr.Value
+		case "Index":
+			code.Index = attr.Value
+		}
+	}
+	text, err := decodeXMLCharData(decoder, start)
+	if err != nil {
 		return err
 	}
-	*code = TextCode(value)
+	code.Value = text
 	return nil
 }
 

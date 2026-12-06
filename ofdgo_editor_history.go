@@ -49,6 +49,18 @@ type editorOriginChange struct {
 	value   *editorObjectOrigin
 }
 
+// editorTailResources 保存源快照切换期间尾部追加的会话资源及关联缓存
+type editorTailResources struct {
+	resources        []editorResource
+	fonts            map[string]*FontResource
+	images           map[string]image.Point
+	resourceID       map[editorResourceKey]string
+	promotedIDs      map[string]bool
+	fontRegistration editorFontRegistration
+	fontBackend      FontResourceBackend
+	maxID            uint64
+}
+
 // copyEditorPage 复制页面容器，共享经校验且按替换方式更新的对象数据
 // 入参: page 页面
 // 返回: PageContent 独立页面容器
@@ -300,9 +312,9 @@ func (e *Editor) Transaction(edit func(*Editor) error) error {
 		e.clearFontResourceCache()
 	}
 	sameFSConfig := len(e.fontFS) == len(before.fontFS) && (len(e.fontFS) == 0 || &e.fontFS[0] == &before.fontFS[0]) || sameFontFS(e.fontFS, before.fontFS)
-	fontConfigChanged := !sameRenderBackends(e.backends, before.backends) || !slices.Equal(e.fontDirs, before.fontDirs) || !sameFSConfig || e.runtimeResources != before.runtimeResources
+	fontConfigChanged := !sameRenderBackends(e.backends, before.backends) || !slices.Equal(e.fontDirs, before.fontDirs) || !sameFSConfig || e.runtime != before.runtime
 	e.backends, e.fontDirs, e.fontFS = before.backends, before.fontDirs, before.fontFS
-	e.SetResources(before.runtimeResources)
+	e.SetRuntime(before.runtime)
 	e.fontSourcesCache = before.fontSourcesCache
 	if !e.sameFontCacheView(&before) || fontConfigChanged {
 		e.fontRenderer, e.fontMetrics = nil, make(map[string]FontMetrics)
@@ -488,7 +500,7 @@ func (e *Editor) restoreTransactionState(state Editor) {
 		state.clearFontResourceCache()
 	}
 	state.backends, state.fontDirs, state.fontFS = e.backends, e.fontDirs, e.fontFS
-	state.SetResources(e.runtimeResources)
+	state.SetRuntime(e.runtime)
 	state.fontSourcesCache = e.fontSourcesCache
 	state.validatedPaths = e.validatedPaths
 	state.encryption, state.encHold, state.output, state.OnWriteProgress = e.encryption, e.encHold, e.output, e.OnWriteProgress
@@ -639,7 +651,7 @@ func (e *Editor) hasRetainedResourceFile(loc string, existingFiles map[string]bo
 func (e *Editor) canRetainResourceAcrossSnapshots(resource editorResource, existing, existingFiles map[string]bool) bool {
 	switch {
 	case resource.font != nil:
-		return resource.font.FontFile == "" || len(resource.data) != 0
+		return !resource.upgradedSource && (resource.font.FontFile == "" || len(resource.data) != 0)
 	case resource.image != nil:
 		if len(resource.data) != 0 {
 			return true
@@ -668,18 +680,6 @@ func (e *Editor) canRetainResourceAcrossSnapshots(resource editorResource, exist
 	default:
 		return false
 	}
-}
-
-// editorTailResources 保存源快照切换期间尾部追加的会话资源及关联缓存
-type editorTailResources struct {
-	resources        []editorResource
-	fonts            map[string]*FontResource
-	images           map[string]image.Point
-	resourceID       map[editorResourceKey]string
-	promotedIDs      map[string]bool
-	fontRegistration editorFontRegistration
-	fontBackend      FontResourceBackend
-	maxID            uint64
 }
 
 // captureTailResources 捕获基础前缀之后的尾部会话资源及关联缓存，合并历史提升标识
@@ -993,17 +993,20 @@ func (e *Editor) retainDocumentResources(source *Editor) {
 			e.images[id] = size
 		}
 	}
+	regConflicted := false
 	for key, id := range source.resourceID {
 		if added[id] {
 			if e.resourceID == nil {
 				e.resourceID = make(map[editorResourceKey]string)
 			}
-			if _, exists := e.resourceID[key]; !exists {
+			if existingID, exists := e.resourceID[key]; !exists {
 				e.resourceID[key] = id
+			} else if existingID != id && id == source.fontRegistration.id {
+				regConflicted = true
 			}
 		}
 	}
-	if added[source.fontRegistration.id] && sameBackend(e.backends.FontResources, source.backends.FontResources) {
+	if !regConflicted && added[source.fontRegistration.id] && sameBackend(e.backends.FontResources, source.backends.FontResources) {
 		e.fontRegistration = source.fontRegistration
 	}
 	e.maxID = max(e.maxID, source.maxID)

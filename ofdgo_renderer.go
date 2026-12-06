@@ -22,6 +22,8 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+
+	"github.com/xiaoqidun/gfxgo"
 )
 
 // Renderer 渲染器实现
@@ -76,6 +78,12 @@ type Renderer struct {
 	patternPage           *Matrix
 	transparentEdges      map[image.Image]transparentEdgeResult
 	transparentBackground bool
+	compatibility         CompatibilityOptions
+	renderingStamp        bool
+	stampBox              Box
+	stampBgPending        bool
+	renderRGBA            *image.RGBA
+	pngEncoder            *gfxgo.PNGEncoder
 }
 
 // RendererOption 渲染器配置选项
@@ -84,6 +92,21 @@ type RendererOption func(*Renderer)
 // sharedStateForker 为多后端提供并发Fork时的线程安全共享缓存继承钩子
 type sharedStateForker interface {
 	forkSharedState(src, dst *Renderer)
+}
+
+// backendCompatibilityResetter 清理单个后端在兼容选项变化后失效的局部状态
+type backendCompatibilityResetter interface {
+	resetCompatibility()
+}
+
+// sharedPathCacheKey 标识在包路径大小写兼容模式切换时需清理的共享缓存键
+type sharedPathCacheKey interface {
+	clearOnPathCaseChange()
+}
+
+// backendSyncChildInheriter 允许后端将父渲染器的只读缓存继承给同Goroutine子渲染器
+type backendSyncChildInheriter interface {
+	inheritSyncChild(child *Renderer)
 }
 
 // mergeScopedResources 按常数时间索引将页面局部资源合并至基准表，保留外部显式覆盖
@@ -193,7 +216,7 @@ func (r *Renderer) DPI() float64 {
 // 返回: error 无效DPI或空渲染器错误
 func (r *Renderer) SetDPI(dpi float64) error {
 	if r == nil {
-		return fmt.Errorf("nil renderer")
+		return fmt.Errorf("renderer is nil")
 	}
 	if !finite(dpi) || dpi <= 0 {
 		return fmt.Errorf("invalid DPI: %v", dpi)
@@ -273,9 +296,12 @@ func (r *Renderer) SetSVGPathMerge(options SVGPathMergeOptions) {
 // Fork 创建独立渲染实例，复用只读资源及线程安全的派生数据缓存
 // 创建过程需与原实例串行，输入生命周期遵循Reader.Fork，外部后端及字体文件系统需支持并行读取
 // 页面文字及导出进度回调不继承
-// 入参: ctx 取消上下文
+// 入参: ctx 取消Context
 // 返回: *Renderer 独立渲染器, error 准备或取消错误
 func (r *Renderer) Fork(ctx context.Context) (*Renderer, error) {
+	if r == nil || r.reader == nil {
+		return nil, fmt.Errorf("renderer is nil")
+	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -291,7 +317,7 @@ func (r *Renderer) Fork(ctx context.Context) (*Renderer, error) {
 	}
 	maps.Copy(reader.drawParamCache, drawParams)
 	maps.Copy(reader.compositeGraphicUnitCache, composites)
-	next := NewRenderer(reader, WithDPI(r.dpi), WithAnnotations(r.renderAnnotations), WithCompression(r.compression), WithTransparentBackground(r.transparentBackground), WithSVGPathMerge(r.svgPathMerge), WithRenderBackends(r.backends), WithFontDirs(r.fontDirs...), WithFontFS(r.fontFS...))
+	next := NewRenderer(reader, WithDPI(r.dpi), WithAnnotations(r.renderAnnotations), WithCompression(r.compression), WithRenderCompatibility(r.compatibility), WithTransparentBackground(r.transparentBackground), WithSVGPathMerge(r.svgPathMerge), WithRenderBackends(r.backends), WithFontDirs(r.fontDirs...), WithFontFS(r.fontFS...))
 	next.ownsReader = true
 	next.rasterDisabled = r.rasterDisabled
 	next.decodeImages = r.decodeImages
@@ -311,7 +337,7 @@ func (r *Renderer) Fork(ctx context.Context) (*Renderer, error) {
 	}
 	maps.Copy(next.sharedBackendStates, r.sharedBackendStates)
 	var seenForkers []any
-	for _, candidate := range []any{r.backends.Compiler, r.backends.Raster, r.backends.Fonts, r.backends.Geometry, r.backends.SVG, r.backends.PDF, r.backends.EPS} {
+	for _, candidate := range []any{r.backends.FontResources, r.backends.Compiler, r.backends.Raster, r.backends.Fonts, r.backends.Geometry, r.backends.SVG, r.backends.PDF, r.backends.XPS} {
 		if candidate == nil {
 			continue
 		}
@@ -336,7 +362,12 @@ func (r *Renderer) Fork(ctx context.Context) (*Renderer, error) {
 // Close 仅关闭Fork派生渲染器自有的Reader以释放加密凭据租约，不清理共享缓存，幂等且nil安全
 // 返回: error 关闭错误
 func (r *Renderer) Close() error {
-	if r == nil || !r.ownsReader {
+	if r == nil {
+		return nil
+	}
+	r.renderRGBA = nil
+	r.pngEncoder = nil
+	if !r.ownsReader {
 		return nil
 	}
 	r.ownsReader = false
@@ -369,20 +400,39 @@ func (r *Renderer) ClearCache() {
 		}
 	}
 	r.sharedBackendStates = make(map[any]any)
-	var resources *Resources
-	if r.reader != nil {
-		resources = r.reader.resources
-	}
-	r.imageCache = resourceCache[string, image.Image](resources, imageCacheLimit)
+	r.imageCache = newRenderCache[string, image.Image](r.runtime(), imageCacheLimit)
 	r.templatePageCache = make(map[string]*PageContent)
 	r.templatePages = nil
 	r.transparentEdges = nil
+	r.renderRGBA = nil
+	r.pngEncoder = nil
+	if r.fontSourcesCache != nil {
+		r.fontSourcesCache.data.clear()
+		r.fontSourcesCache.collections.clear()
+		r.fontSourcesCache.resolved.clear()
+	}
+	r.fontPreparations.clear()
+	r.fontMetrics.clear()
+	r.glyphOutlines.clear()
+	r.resetFontCache()
+}
+
+// SetFontDirs 替换外部字体目录并重置字体缓存
+// 入参: dirs 字体目录
+func (r *Renderer) SetFontDirs(dirs ...string) {
+	if r == nil {
+		return
+	}
+	r.fontDirs = append([]string(nil), dirs...)
 	r.resetFontCache()
 }
 
 // SetFontFS 替换外部字体文件系统并重置字体缓存
 // 入参: fsys 字体文件系统
 func (r *Renderer) SetFontFS(fsys ...fs.FS) {
+	if r == nil {
+		return
+	}
 	r.fontFS = append([]fs.FS(nil), fsys...)
 	r.resetFontCache()
 }
@@ -391,6 +441,9 @@ func (r *Renderer) SetFontFS(fsys ...fs.FS) {
 // 内嵌字体通过Reader.FontData读取，系统字体由各实现自行匹配
 // 返回: []string 字体目录, []fs.FS 字体文件系统
 func (r *Renderer) FontSources() ([]string, []fs.FS) {
+	if r == nil {
+		return nil, nil
+	}
 	return append([]string(nil), r.fontDirs...), append([]fs.FS(nil), r.fontFS...)
 }
 
@@ -404,8 +457,8 @@ func (r *Renderer) RebindReader(reader *Reader) {
 		_ = r.reader.Close()
 		r.ownsReader = false
 	}
-	if reader.resources == nil {
-		reader.resources, _ = NewResources(ResourceOptions{})
+	if reader.runtime == nil {
+		reader.runtime, _ = NewRuntime(RuntimeOptions{})
 	}
 	r.reader = reader
 	r.drawParams = reader.drawParamCache
@@ -414,11 +467,13 @@ func (r *Renderer) RebindReader(reader *Reader) {
 	r.scopedDrawParams = nil
 	r.scopedComposites = nil
 	r.pageResources = nil
-	r.imageCache = resourceCache[string, image.Image](reader.resources, imageCacheLimit)
+	r.imageCache = newRenderCache[string, image.Image](reader.runtime, imageCacheLimit)
 	r.templatePageCache = make(map[string]*PageContent)
 	r.templatePages = nil
 	r.backendStates = make(map[any]any)
 	r.transparentEdges = nil
+	r.renderRGBA = nil
+	r.pngEncoder = nil
 	r.resetFontCache()
 }
 
@@ -426,6 +481,9 @@ func (r *Renderer) RebindReader(reader *Reader) {
 // 入参: page 页面内容
 // 返回: func() 恢复之前的作用域状态
 func (r *Renderer) BindPageResources(page *PageContent) func() {
+	if r == nil {
+		return func() {}
+	}
 	return r.bindPageResources(page)
 }
 
@@ -607,6 +665,7 @@ func (r *Renderer) childRenderer(reader *Reader) *Renderer {
 	opts := []RendererOption{
 		WithDPI(r.dpi),
 		WithAnnotations(r.renderAnnotations),
+		WithRenderCompatibility(r.compatibility),
 		WithSVGPathMerge(r.svgPathMerge),
 		WithRenderBackends(r.backends),
 	}
@@ -633,26 +692,35 @@ func (r *Renderer) childRenderer(reader *Reader) *Renderer {
 	return renderer
 }
 
-// syncChildRenderer 派生同协程同步子渲染器，复用父渲染器字体族缓存
+// syncChildRenderer 派生同Goroutine同步子渲染器，复用父渲染器已有字体族缓存
 // 入参: reader 子阅读器
 // 返回: *Renderer 子渲染器
 func (r *Renderer) syncChildRenderer(reader *Reader) *Renderer {
 	renderer := r.childRenderer(reader)
-	if r.reader != nil {
-		renderer.canvasState().fontFamilyCache = r.canvasFontFamilies()
+	if r.reader != nil && r.backendStates != nil {
+		for _, state := range r.backendStates {
+			if inheriter, ok := state.(backendSyncChildInheriter); ok && inheriter != nil {
+				inheriter.inheritSyncChild(renderer)
+			}
+		}
 	}
 	return renderer
+}
+
+// runtime 返回当前渲染器关联阅读器的共享运行时策略，未绑定阅读器时返回nil
+// 返回: *Runtime 共享运行时策略
+func (r *Renderer) runtime() *Runtime {
+	if r == nil || r.reader == nil {
+		return nil
+	}
+	return r.reader.runtime
 }
 
 // sharedTemplateCache 获取跨派生渲染器共享的模板页解析缓存
 // 返回: *renderCache[string, *PageContent] 模板页缓存
 func (r *Renderer) sharedTemplateCache() *renderCache[string, *PageContent] {
 	if r.templatePages == nil {
-		var resources *Resources
-		if r.reader != nil {
-			resources = r.reader.resources
-		}
-		r.templatePages = resourceCache[string, *PageContent](resources, 16<<20)
+		r.templatePages = newRenderCache[string, *PageContent](r.runtime(), 16<<20)
 	}
 	return r.templatePages
 }
@@ -714,16 +782,4 @@ func (r *Renderer) templateOrder(ref Template) int {
 		kind = "Background"
 	}
 	return layerOrder(kind)
-}
-
-// internalRasterBackend 获取矢量导出内部局部采样可用的光栅后端
-// 返回: RasterBackend 光栅后端，未配置且非仅禁用图像输出时为nil
-func (r *Renderer) internalRasterBackend() RasterBackend {
-	if r.backends.Raster != nil {
-		return r.backends.Raster
-	}
-	if r.rasterDisabled {
-		return DefaultBackend{}
-	}
-	return nil
 }

@@ -89,6 +89,64 @@ type CompressionOptions struct {
 	MaxDPI  int              `json:"maxDPI,omitempty"`
 }
 
+// WriteOptions 配置OFD输出副本，不修改编辑资源和撤销记录
+type WriteOptions struct{ Compression CompressionOptions }
+
+// outputOptimization 保存单次写出的配置、图片路径及压缩进度，复用压缩器
+type outputOptimization struct {
+	ctx             context.Context
+	options         CompressionOptions
+	images          map[string]bool
+	sizes           map[string]image.Point
+	protectionReady bool
+	protected       bool
+	protectedDocs   map[int]bool
+	protectedFiles  map[string]bool
+	completed       int
+	deflater        *flate.Writer
+	resources       *editorResourceSelection
+	references      *renderCache[editorScanKey, editorScanValue]
+}
+
+// outputCompressionBuffer 限制候选ZIP编码，不能缩小时终止本次压缩
+type outputCompressionBuffer struct {
+	buffer   *bytes.Buffer
+	limit    int
+	exceeded bool
+}
+
+// zipPreparedKind 标识并行预压缩条目的最终写出方式
+type zipPreparedKind uint8
+
+// zipPreparedEntry 保存单个ZIP条目的预压缩输入、结果与同步信号
+type zipPreparedEntry struct {
+	kind     zipPreparedKind
+	header   zip.FileHeader
+	data     []byte
+	payload  []byte
+	file     *zip.File
+	staged   *editorStagedPage
+	estBytes int64
+	err      error
+	done     chan struct{}
+}
+
+// zipParallelWriter 在有界滑动窗口与内存预算内并行预压缩ZIP条目，主线程按确定顺序写出
+type zipParallelWriter struct {
+	editor   *Editor
+	archive  *zip.Writer
+	ctx      context.Context
+	cancel   context.CancelFunc
+	jobs     chan *zipPreparedEntry
+	pending  []*zipPreparedEntry
+	window   int
+	maxBytes int64
+	inFlight int64
+	copyBuf  []byte
+	group    sync.WaitGroup
+	closed   bool
+}
+
 // Validate 检查压缩档位、画质及精度范围
 // 返回: error 参数错误
 func (o CompressionOptions) Validate() error {
@@ -148,64 +206,6 @@ func (o CompressionOptions) pdfOptions() pdfgo.CompressionOptions {
 		Quality: o.Quality,
 		MaxDPI:  o.MaxDPI,
 	}
-}
-
-// WriteOptions 配置OFD输出副本，不修改编辑资源和撤销记录
-type WriteOptions struct{ Compression CompressionOptions }
-
-// outputOptimization 保存单次写出的配置、图片路径及压缩进度，复用压缩器
-type outputOptimization struct {
-	ctx             context.Context
-	options         CompressionOptions
-	images          map[string]bool
-	sizes           map[string]image.Point
-	protectionReady bool
-	protected       bool
-	protectedDocs   map[int]bool
-	protectedFiles  map[string]bool
-	completed       int
-	deflater        *flate.Writer
-	resources       *editorResourceSelection
-	references      *renderCache[editorScanKey, editorScanValue]
-}
-
-// outputCompressionBuffer 限制候选ZIP编码，不能缩小时终止本次压缩
-type outputCompressionBuffer struct {
-	buffer   *bytes.Buffer
-	limit    int
-	exceeded bool
-}
-
-// zipPreparedKind 标识并行预压缩条目的最终写出方式
-type zipPreparedKind uint8
-
-// zipPreparedEntry 保存单个ZIP条目的预压缩输入、结果与同步信号
-type zipPreparedEntry struct {
-	kind     zipPreparedKind
-	header   zip.FileHeader
-	data     []byte
-	payload  []byte
-	file     *zip.File
-	staged   *editorStagedPage
-	estBytes int64
-	err      error
-	done     chan struct{}
-}
-
-// zipParallelWriter 在有界滑动窗口与内存预算内并行预压缩ZIP条目，主线程按确定顺序写出
-type zipParallelWriter struct {
-	editor   *Editor
-	archive  *zip.Writer
-	ctx      context.Context
-	cancel   context.CancelFunc
-	jobs     chan *zipPreparedEntry
-	pending  []*zipPreparedEntry
-	window   int
-	maxBytes int64
-	inFlight int64
-	copyBuf  []byte
-	group    sync.WaitGroup
-	closed   bool
 }
 
 // newZipParallelWriter 在压缩写包且具备多核预算时创建有界并行预压缩流水线
@@ -424,7 +424,7 @@ func (e *Editor) WritePagesTo(ctx context.Context, writer io.Writer, indexes []i
 	if err := sameOutputFile(e.sourceFile, writer); err != nil {
 		return 0, err
 	}
-	ctx = e.runtimeResources.context(ctx)
+	ctx = e.runtime.context(ctx)
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -800,7 +800,7 @@ func (w *zipParallelWriter) close() {
 // 入参: ctx 取消上下文, options 输出配置
 // 返回: *Editor 输出快照, error 配置或资源错误
 func (e *Editor) outputSnapshot(ctx context.Context, options WriteOptions) (*Editor, error) {
-	ctx = e.runtimeResources.context(ctx)
+	ctx = e.runtime.context(ctx)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -862,7 +862,7 @@ func (r *Reader) compressionImageSafety(ctx context.Context, images []ImageInfo)
 			safe = false
 		}
 		for name := range dependencies {
-			if !r.fileNames[name] {
+			if !r.hasPackageFile(name) {
 				safe = false
 				break
 			}
@@ -1045,16 +1045,22 @@ func (r *Reader) signatureReferenceFiles(ctx context.Context, excludeDoc int) (m
 		parsedSigs[sigPath] = entry
 		return entry, nil
 	}
+	markProtected := func(name string) {
+		protected[name] = true
+		if resolved := r.resolvePackagePath(name); validPackagePath(resolved) {
+			protected[resolved] = true
+		}
+	}
 	addSig := func(sig *parsedSig) {
 		if addedSigs[sig.path] {
 			return
 		}
 		addedSigs[sig.path] = true
 		for _, name := range sig.owned {
-			protected[name] = true
+			markProtected(name)
 		}
 		for _, name := range sig.refs {
-			protected[name] = true
+			markProtected(name)
 		}
 	}
 	loadList := func(rawPath string, strict bool) (string, []Signature, bool, error) {
@@ -1221,6 +1227,7 @@ func (r *Reader) documentVersionsForIndex(ctx context.Context, docIndex int) ([]
 	}
 	view := r.deriveView(nil, docIndex, nil)
 	view.fileIndex, view.fileNames, view.ofd = r.fileIndex, r.fileNames, r.ofd
+	view.archiveLower = r.archiveLower
 	return view.DocumentVersionsContext(ctx)
 }
 
@@ -1349,9 +1356,31 @@ func (r *Reader) outputSignatureProtection(ctx context.Context) (map[int]bool, m
 	}
 	protectedFiles := make(map[string]bool)
 	signedRefs := make(map[string]bool)
+	markProtected := func(p string, signed bool) {
+		clean := cleanPackagePath(p)
+		if !validPackagePath(clean) {
+			return
+		}
+		protectedFiles[clean] = true
+		if signed {
+			signedRefs[clean] = true
+		}
+		if actual := r.resolvePackagePath(clean); validPackagePath(actual) {
+			protectedFiles[actual] = true
+			if signed {
+				signedRefs[actual] = true
+			}
+		}
+		if strings.EqualFold(clean, "OFD.xml") {
+			protectedFiles["OFD.xml"] = true
+			if signed {
+				signedRefs["OFD.xml"] = true
+			}
+		}
+	}
 	seenLists := make(map[string]uint8)
 	scanList := func(rawPath string, strict bool) (bool, error) {
-		sigListPath := cleanPackagePath(rawPath)
+		sigListPath := r.resolvePackagePath(rawPath)
 		if !validPackagePath(sigListPath) {
 			return strict, nil
 		}
@@ -1385,8 +1414,7 @@ func (r *Reader) outputSignatureProtection(ctx context.Context) (map[int]bool, m
 			sigs = probe.Signatures
 		}
 		seenLists[sigListPath] |= 2
-		protectedFiles[sigListPath] = true
-		signedRefs[sigListPath] = true
+		markProtected(sigListPath, true)
 		for _, item := range sigs.List {
 			if err := ctx.Err(); err != nil {
 				return false, err
@@ -1406,23 +1434,20 @@ func (r *Reader) outputSignatureProtection(ctx context.Context) (map[int]bool, m
 			if err != nil {
 				return true, nil
 			}
-			protectedFiles[sigPath] = true
-			signedRefs[sigPath] = true
+			markProtected(sigPath, true)
 			if strings.TrimSpace(sigFile.SignedValue) != "" {
 				target := cleanPackagePath(resolveResourcePath(sigPath, "", sigFile.SignedValue))
 				if !validPackagePath(target) {
 					return true, nil
 				}
-				protectedFiles[target] = true
-				signedRefs[target] = true
+				markProtected(target, true)
 			}
 			if strings.TrimSpace(sigFile.SignedInfo.Seal.BaseLoc) != "" {
 				target := cleanPackagePath(resolveResourcePath(sigPath, "", sigFile.SignedInfo.Seal.BaseLoc))
 				if !validPackagePath(target) {
 					return true, nil
 				}
-				protectedFiles[target] = true
-				signedRefs[target] = true
+				markProtected(target, true)
 			}
 			for _, ref := range sigFile.SignedInfo.References.Reference {
 				if strings.TrimSpace(ref.FileRef) == "" {
@@ -1432,8 +1457,7 @@ func (r *Reader) outputSignatureProtection(ctx context.Context) (map[int]bool, m
 				if !validPackagePath(target) {
 					return true, nil
 				}
-				protectedFiles[target] = true
-				signedRefs[target] = true
+				markProtected(target, true)
 			}
 		}
 		return false, nil
@@ -1484,7 +1508,7 @@ func (r *Reader) outputSignatureProtection(ctx context.Context) (map[int]bool, m
 					return nil, nil, false, err
 				}
 				if verLoc := cleanPackagePath(ver.Location); validPackagePath(verLoc) {
-					protectedFiles[verLoc] = true
+					markProtected(verLoc, false)
 				}
 				if verRoot := cleanPackagePath(ver.DocRoot); validPackagePath(verRoot) {
 					entries[verRoot] = true
@@ -1494,7 +1518,7 @@ func (r *Reader) outputSignatureProtection(ctx context.Context) (map[int]bool, m
 						return nil, nil, false, err
 					}
 					loc := cleanPackagePath(file.Location)
-					if !validPackagePath(loc) || loc == "OFD.xml" || !strings.EqualFold(path.Ext(loc), ".xml") {
+					if !validPackagePath(loc) || strings.EqualFold(loc, "OFD.xml") || !strings.EqualFold(path.Ext(loc), ".xml") {
 						continue
 					}
 					fallback, err := scanList(loc, false)
@@ -1519,10 +1543,10 @@ func (r *Reader) outputSignatureProtection(ctx context.Context) (map[int]bool, m
 				return protectedDocs, nil, true, nil
 			}
 			for dep := range deps {
-				protectedFiles[cleanPackagePath(dep)] = true
+				markProtected(dep, false)
 			}
 			for structure := range structures {
-				allDocStructures[cleanPackagePath(structure)] = true
+				allDocStructures[r.resolvePackagePath(structure)] = true
 			}
 		}
 	}
@@ -1563,7 +1587,7 @@ func (r *Reader) outputSignatureProtection(ctx context.Context) (map[int]bool, m
 						return protectedDocs, nil, true, nil
 					}
 					target := editorResourceLocation(clean, baseLoc, value)
-					if target != "" && !signedRefs[target] {
+					if target != "" && !signedRefs[target] && !signedRefs[r.resolvePackagePath(target)] {
 						return protectedDocs, nil, true, nil
 					}
 				}

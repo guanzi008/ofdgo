@@ -19,6 +19,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/xiaoqidun/ofdgo"
 )
@@ -67,7 +68,7 @@ func (e *businessEngine) preparePrint(args []platformValue) (any, error) {
 	}
 	source := e.currentSession.Renderer
 	dirs, fonts := source.FontSources()
-	document, err := editor.PreparePrint(ctx, options, ofdgo.WithRenderBackends(source.Backends()), ofdgo.WithFontDirs(dirs...), ofdgo.WithFontFS(fonts...))
+	document, err := editor.PreparePrint(ctx, options, ofdgo.WithRenderBackends(source.Backends()), ofdgo.WithRenderCompatibility(source.Compatibility()), ofdgo.WithFontDirs(dirs...), ofdgo.WithFontFS(fonts...))
 	if err != nil {
 		return nil, err
 	}
@@ -126,18 +127,25 @@ func (e *businessEngine) printSide(args []platformValue) (any, error) {
 		ctx = operation
 	}
 	var output bytes.Buffer
-	if err := e.printDocument.RenderSVG(ctx, args[0].Int(), &output); err != nil {
+	if err := e.printDocument.WriteSVG(ctx, args[0].Int(), &output); err != nil {
 		return nil, err
 	}
 	return successResult(map[string]any{"svg": output.String()}), nil
 }
 
-// printPDF 流式输出和预览相同的打印布局，便于另存或交给第三方打印系统
-// 入参: args 数据写出回调及可选取消检查回调
-// 返回: any PDF结果及媒体类型, error 状态或输出错误
+// printPDF 流式输出和预览相同的打印布局，支持PDF、XPS与OpenXPS格式另存或交给第三方打印系统
+// 入参: args 可选格式标识、数据写出回调及可选取消检查回调
+// 返回: any 结果及媒体类型, error 状态、格式或输出错误
 func (e *businessEngine) printPDF(args []platformValue) (any, error) {
 	if e.printDocument == nil {
 		return nil, fmt.Errorf("print document is not prepared")
+	}
+	format := "pdf"
+	if len(args) > 0 && args[0].Type() == platformTypeString {
+		if value := strings.ToLower(strings.TrimSpace(args[0].String())); value != "" {
+			format = value
+		}
+		args = args[1:]
 	}
 	if len(args) == 0 || args[0].Type() != platformTypeFunction {
 		return nil, fmt.Errorf("missing output callback")
@@ -149,16 +157,32 @@ func (e *businessEngine) printPDF(args []platformValue) (any, error) {
 		ctx = operation
 	}
 	writer := bufio.NewWriterSize(exportWriter{write: args[0]}, 1<<20)
-	if err := e.printDocument.WritePDF(ctx, writer); err != nil {
+	var err error
+	var mime string
+	switch format {
+	case "pdf":
+		mime = "application/pdf"
+		err = e.printDocument.WritePDF(ctx, writer)
+	case "xps":
+		mime = "application/vnd.ms-xpsdocument"
+		err = e.printDocument.WriteXPS(ctx, writer)
+	case "oxps", "openxps":
+		mime = "application/oxps"
+		err = e.printDocument.WriteOpenXPS(ctx, writer)
+	default:
+		return nil, fmt.Errorf("unsupported print export format %q", format)
+	}
+	if err != nil {
 		return nil, err
 	}
 	if err := writer.Flush(); err != nil {
 		return nil, err
 	}
-	return successResult(map[string]any{"mime": "application/pdf", "label": "PDF"}), nil
+	return successResult(map[string]any{"mime": mime}), nil
 }
 
 // discardPrint 释放当前打印快照，可重复调用
+// 入参: _ 忽略参数
 // 返回: any 空结果, error 资源释放错误
 func (e *businessEngine) discardPrint(_ []platformValue) (any, error) {
 	if e.printDocument != nil {

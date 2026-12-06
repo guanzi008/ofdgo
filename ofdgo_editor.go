@@ -55,7 +55,7 @@ type Editor struct {
 	Info               DocInfo
 	pages              []PageContent
 	resources          []editorResource
-	runtimeResources   *Resources
+	runtime            *Runtime
 	pdfDestinations    *pdfDestinations
 	fonts              map[string]*FontResource
 	fontRegistration   editorFontRegistration
@@ -65,6 +65,7 @@ type Editor struct {
 	fontSourcesCache   *fontSourceCache
 	fontMetrics        map[string]FontMetrics
 	backends           RenderBackends
+	backendsSet        bool
 	images             map[string]image.Point
 	optimizedImages    map[[32]byte]CompressionOptions
 	resourceID         map[editorResourceKey]string
@@ -98,27 +99,29 @@ type Editor struct {
 	ownedOwner         *Editor
 	ownedTx            *EditorChanges
 	identityCounter    *uint64
+	compatibility      CompatibilityOptions
 	docTokens          map[string]uint64
 	verTokens          map[string]uint64
 }
 
 // editorResource 文档内嵌资源
 type editorResource struct {
-	name         string
-	data         []byte
-	font         *Font
-	image        *MultiMedia
-	space        *ColorSpace
-	composite    string
-	vectorKey    [32]byte
-	vectorStates map[string]editorCompositeState
-	objectIDs    map[string]string
-	references   []string
-	usage        *editorVectorUsage
-	subset       *editorFontSubset
-	states       map[string]editorCompositeState
-	draw         *DrawParam
-	drawSource   string
+	name           string
+	data           []byte
+	font           *Font
+	image          *MultiMedia
+	space          *ColorSpace
+	composite      string
+	vectorKey      [32]byte
+	vectorStates   map[string]editorCompositeState
+	objectIDs      map[string]string
+	references     []string
+	usage          *editorVectorUsage
+	subset         *editorFontSubset
+	states         map[string]editorCompositeState
+	draw           *DrawParam
+	drawSource     string
+	upgradedSource bool
 }
 
 // editorResourceKey 资源内容和字体集合索引
@@ -131,13 +134,13 @@ type editorResourceKey struct {
 // NewEditor 创建空白文档，保存前至少添加一页
 // 返回: *Editor 文档编辑器
 func NewEditor() *Editor {
-	resources, _ := NewResources(ResourceOptions{})
+	runtime, _ := NewRuntime(RuntimeOptions{})
 	var id [16]byte
 	rand.Read(id[:])
 	id[6] = id[6]&0x0f | 0x40
 	id[8] = id[8]&0x3f | 0x80
 	return &Editor{
-		runtimeResources: resources,
+		runtime: runtime,
 		Info: DocInfo{
 			DocID:        hex.EncodeToString(id[:]),
 			CreationDate: time.Now().Format("2006-01-02"),
@@ -149,6 +152,7 @@ func NewEditor() *Editor {
 		promoted:        make(map[string]string),
 		fontMetrics:     make(map[string]FontMetrics),
 		backends:        defaultRenderBackends(),
+		backendsSet:     true,
 		identityCounter: new(uint64),
 	}
 }
@@ -449,7 +453,7 @@ func sameRenderBackends(left, right RenderBackends) bool {
 		sameBackend(left.Raster, right.Raster) &&
 		sameBackend(left.SVG, right.SVG) &&
 		sameBackend(left.PDF, right.PDF) &&
-		sameBackend(left.EPS, right.EPS)
+		sameBackend(left.XPS, right.XPS)
 }
 
 // Close 释放编辑器持有的临时快照缓存并清理敏感凭据状态，重复调用安全
@@ -496,7 +500,7 @@ func (e *Editor) Close() error {
 // SetFontDirs 设置编辑与几何度量使用的外部字体目录，不嵌入或替换文档字体
 // 入参: dirs 字体目录，空参数清除目录配置
 func (e *Editor) SetFontDirs(dirs ...string) {
-	if slices.Equal(e.fontDirs, dirs) {
+	if e == nil || slices.Equal(e.fontDirs, dirs) {
 		return
 	}
 	e.fontDirs = slices.Clone(dirs)
@@ -508,7 +512,7 @@ func (e *Editor) SetFontDirs(dirs ...string) {
 // SetFontFS 设置编辑与几何度量使用的外部字体来源，不嵌入或替换文档字体
 // 入参: fsys 字体文件系统，空参数清除文件系统配置
 func (e *Editor) SetFontFS(fsys ...fs.FS) {
-	if sameFontFS(e.fontFS, fsys) {
+	if e == nil || sameFontFS(e.fontFS, fsys) {
 		return
 	}
 	e.fontFS = slices.Clone(fsys)
@@ -521,6 +525,10 @@ func (e *Editor) SetFontFS(fsys ...fs.FS) {
 // 与Renderer使用相同实例可统一显示、搜索和选区，nil禁用度量，不隐式回退
 // 入参: compiler 页面编译器
 func (e *Editor) SetPageCompiler(compiler PageCompiler) {
+	if e == nil {
+		return
+	}
+	e.backendsSet = true
 	if sameBackend(e.backends.Compiler, compiler) {
 		return
 	}
@@ -531,6 +539,10 @@ func (e *Editor) SetPageCompiler(compiler PageCompiler) {
 // SetRenderBackends 设置完整后端组合，字体能力变化时更新度量，不改变文档或撤销历史
 // 入参: backends 后端组合，未配置的能力不会沿用默认实现
 func (e *Editor) SetRenderBackends(backends RenderBackends) {
+	if e == nil {
+		return
+	}
+	e.backendsSet = true
 	if sameRenderBackends(e.backends, backends) {
 		return
 	}
@@ -548,20 +560,26 @@ func (e *Editor) SetRenderBackends(backends RenderBackends) {
 // Backends 返回编辑器后端配置副本
 // 返回: RenderBackends 后端组合
 func (e *Editor) Backends() RenderBackends {
+	if e == nil {
+		return RenderBackends{}
+	}
 	return e.backends
 }
 
-// SetResources 替换后续操作的资源策略，需与编辑操作串行调用
+// SetRuntime 替换后续操作的运行时调度与缓存策略，需与编辑操作串行调用
 // 已创建的阅读器和快照继续使用原策略，不修改文档或撤销记录
-// 入参: resources 共享策略，nil使用默认策略
-func (e *Editor) SetResources(resources *Resources) {
-	if resources == nil {
-		resources, _ = NewResources(ResourceOptions{})
-	}
-	if resources == e.runtimeResources {
+// 入参: runtime 共享运行时策略，nil使用默认策略
+func (e *Editor) SetRuntime(runtime *Runtime) {
+	if e == nil {
 		return
 	}
-	e.runtimeResources = resources
+	if runtime == nil {
+		runtime, _ = NewRuntime(RuntimeOptions{})
+	}
+	if runtime == e.runtime {
+		return
+	}
+	e.runtime = runtime
 	if e.snapshotArchive != nil {
 		if e.snapshotArchive.retained != nil {
 			e.snapshotArchive.retained.clear()
@@ -571,15 +589,15 @@ func (e *Editor) SetResources(resources *Resources) {
 		e.snapshotArchive = nil
 	}
 	e.fontRenderer = nil
-	e.fontSourcesCache = newFontSourceCache(resources)
+	e.fontSourcesCache = newFontSourceCache(runtime)
 	e.validatedPaths = nil
 	if e.source != nil {
 		source := *e.source
 		e.source = &source
 		e.source.reader = cloneEditorReader(e.source.reader)
-		e.source.reader.resources = resources
-		e.source.reader.pageContents = resourceCache[pageContentKey, PageContent](resources, 16<<20)
-		e.source.reader.stampSealCache = newStampSealCache(resources)
+		e.source.reader.runtime = runtime
+		e.source.reader.pageContents = newRenderCache[pageContentKey, PageContent](runtime, 16<<20)
+		e.source.reader.stampSealCache = newStampSealCache(runtime)
 	}
 }
 
@@ -611,7 +629,7 @@ func (e *Editor) Page(index int) (*PageContent, error) {
 }
 
 // PageContext 获取独立页面副本，读取、解析及整理对象时响应取消
-// 入参: ctx 取消上下文, index 页面索引
+// 入参: ctx 取消Context, index 页面索引
 // 返回: *PageContent 页面内容, error 读取或取消错误
 func (e *Editor) PageContext(ctx context.Context, index int) (*PageContent, error) {
 	page, err := e.pageContext(ctx, index)
@@ -693,7 +711,7 @@ func (e *Editor) CopyPages(indexes []int) ([]int, error) {
 }
 
 // CopyPagesContext 复制页面并响应取消，准备期间不提交页面或撤销记录
-// 入参: ctx 取消上下文, indexes 不重复的原页面索引
+// 入参: ctx 取消Context, indexes 不重复的原页面索引
 // 返回: []int 副本页面索引, error 校验、复制或取消错误
 func (e *Editor) CopyPagesContext(ctx context.Context, indexes []int) ([]int, error) {
 	if err := ctx.Err(); err != nil {
@@ -918,8 +936,8 @@ func (e *Editor) ResizePages(indexes []int, width, height float64) error {
 	return nil
 }
 
-// AddImage 注册PNG、JPEG、BMP、单页TIFF或JBIG2图片，重复资源复用标识，引用后写入文档
-// 不透明纯黑白PNG仅在不含附加信息且无损JBIG2编码更小时转换，其他图片保留原始编码
+// AddImage 注册PNG、JPEG、BMP、单页TIFF、JBIG2或JPEG XR图片，重复资源复用标识，引用后写入文档
+// 不透明纯黑白PNG仅在不含附加信息且无损JBIG2编码更小时转换，JPEG XR自动转为无损PNG或JBIG2，其他图片保留原始编码
 // 入参: data 图片数据
 // 返回: string 图片资源标识, error 错误信息
 func (e *Editor) AddImage(data []byte) (string, error) {
@@ -928,7 +946,7 @@ func (e *Editor) AddImage(data []byte) (string, error) {
 
 // AddImageContext 注册图片资源，解析、标识扫描及黑白压缩期间响应取消
 // 图片格式及编码保留规则与AddImage相同，取消时不注册新资源
-// 入参: ctx 取消上下文, data 图片数据
+// 入参: ctx 取消Context, data 图片数据
 // 返回: string 图片资源标识, error 注册或取消错误
 func (e *Editor) AddImageContext(ctx context.Context, data []byte) (string, error) {
 	return e.addDecodedImageContext(ctx, data, nil)
@@ -1098,10 +1116,24 @@ func (e *Editor) ReplaceImage(page int, id string, data []byte, fit string) erro
 		restore()
 		return fmt.Errorf("object %q is not an image", id)
 	}
-	decoded, _, err := baseimage.DecodePixelsContext(context.Background(), data)
-	if err != nil {
-		restore()
-		return err
+	var decoded image.Image
+	var jxrEncoded []byte
+	var jxrFormat string
+	var jxrBounds image.Point
+	var jxrChecksum [32]byte
+	if baseimage.IsJXR(data) {
+		jxrChecksum = sha256.Sum256(data)
+		jxrEncoded, jxrFormat, decoded, jxrBounds, err = encodeJXRForOFD(context.Background(), data, nil)
+		if err != nil {
+			restore()
+			return err
+		}
+	} else {
+		decoded, _, err = baseimage.DecodePixelsContext(context.Background(), data)
+		if err != nil {
+			restore()
+			return err
+		}
 	}
 	if object.ImageObject.ImageMask != "" {
 		if err := e.validateImageMask(object.ImageObject.ImageMask, decoded.Bounds().Size()); err != nil {
@@ -1112,7 +1144,12 @@ func (e *Editor) ReplaceImage(page int, id string, data []byte, fit string) erro
 	restore()
 	return e.Transaction(func(e *Editor) error {
 		defer e.bindPageIndex(page)()
-		resource, err := e.addDecodedImage(data, decoded)
+		var resource string
+		if len(jxrEncoded) > 0 {
+			resource, err = e.addImage(context.Background(), jxrEncoded, jxrBounds, jxrFormat, decoded, jxrChecksum, false)
+		} else {
+			resource, err = e.addDecodedImage(data, decoded)
+		}
 		if err != nil {
 			return err
 		}
@@ -1180,7 +1217,7 @@ func (e *Editor) addDecodedImage(data []byte, decoded image.Image) (string, erro
 }
 
 // addDecodedImageContext 注册图片并复用原编码摘要及像素，重复资源不再解析
-// 入参: ctx 取消上下文, data 图片数据, decoded 已解码像素，为nil时按需解码
+// 入参: ctx 取消Context, data 图片数据, decoded 已解码像素，为nil时按需解码
 // 返回: string 资源标识, error 注册或取消错误
 func (e *Editor) addDecodedImageContext(ctx context.Context, data []byte, decoded image.Image) (string, error) {
 	if err := ctx.Err(); err != nil {
@@ -1193,31 +1230,49 @@ func (e *Editor) addDecodedImageContext(ctx context.Context, data []byte, decode
 	if id := e.resourceID[editorResourceKey{checksum: checksum, index: -1}]; id != "" {
 		return id, nil
 	}
+	if baseimage.IsJXR(data) {
+		converted, convertedFormat, img, bounds, err := encodeJXRForOFD(ctx, data, decoded)
+		if err != nil {
+			return "", err
+		}
+		return e.addImage(ctx, converted, bounds, convertedFormat, img, checksum, false)
+	}
 	config, format, err := baseimage.DecodeConfigDataContext(ctx, data)
 	if err != nil {
 		return "", err
 	}
-	return e.addImage(ctx, data, image.Pt(config.Width, config.Height), format, decoded, checksum)
+	return e.addImage(ctx, data, image.Pt(config.Width, config.Height), format, decoded, checksum, false)
 }
 
-// addImage 注册图片资源，复用调用方已完成解码的像素数据
-// 入参: ctx 取消上下文, data 图片编码数据, size 像素尺寸, format 图片格式, decoded 已解码图像，可为nil, checksum 原编码摘要
+// addImage 注册图片资源，复用调用方已完成解码的像素数据，prepared为true时跳过已完成的容器校验与二值化扫描
+// 入参: ctx 取消Context, data 图片编码数据, size 像素尺寸, format 图片格式, decoded 已解码图像，可为nil, checksum 原编码摘要, prepared 是否已完成预处理
 // 返回: string 资源标识, error 格式或资源错误
-func (e *Editor) addImage(ctx context.Context, data []byte, size image.Point, format string, decoded image.Image, checksum [32]byte) (string, error) {
+func (e *Editor) addImage(ctx context.Context, data []byte, size image.Point, format string, decoded image.Image, checksum [32]byte, prepared bool) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if (format != "png" && format != "jpeg" && format != "bmp" && format != "tiff" && format != "jbig2") || size.X <= 0 || size.Y <= 0 {
-		return "", fmt.Errorf("only PNG, JPEG, BMP, single-page TIFF and JBIG2 images are supported")
+	if (format != "png" && format != "jpeg" && format != "bmp" && format != "tiff" && format != "jbig2" && format != "jxr") || size.X <= 0 || size.Y <= 0 {
+		return "", fmt.Errorf("only PNG, JPEG, BMP, single-page TIFF, JBIG2 and JPEG XR images are supported")
 	}
 	key := editorResourceKey{checksum: checksum, index: -1}
 	if id, ok := e.resourceID[key]; ok {
 		return id, nil
 	}
+	if !prepared && (format == "png" || format == "jpeg" || format == "jbig2") {
+		if err := validateImageStructure(ctx, data, format); err != nil {
+			return "", err
+		}
+	}
 	if err := e.prepareSourceIDsContext(ctx); err != nil {
 		return "", err
 	}
-	if format == "png" && uint64(size.X)*uint64(size.Y) <= 64<<20 {
+	if format == "jxr" {
+		converted, convertedFormat, img, bounds, err := encodeJXRForOFD(ctx, data, decoded)
+		if err != nil {
+			return "", err
+		}
+		data, format, decoded, size = converted, convertedFormat, img, bounds
+	} else if !prepared && format == "png" && uint64(size.X)*uint64(size.Y) <= 64<<20 {
 		compact, err := editorBinaryImage(ctx, data, decoded)
 		if err != nil {
 			return "", err
@@ -1283,9 +1338,9 @@ func (e *Editor) imageAlreadyOptimized(hash [32]byte, options CompressionOptions
 // 返回: *Renderer 度量器
 func (e *Editor) newRenderer(reader *Reader) *Renderer {
 	if e.fontSourcesCache == nil {
-		e.fontSourcesCache = newFontSourceCache(e.runtimeResources)
+		e.fontSourcesCache = newFontSourceCache(e.runtime)
 	}
-	renderer := NewRenderer(reader, WithFontDirs(e.fontDirs...), WithFontFS(e.fontFS...), WithRenderBackends(e.backends))
+	renderer := NewRenderer(reader, WithFontDirs(e.fontDirs...), WithFontFS(e.fontFS...), WithRenderBackends(e.backends), WithRenderCompatibility(e.compatibility))
 	renderer.fontSourcesCache = e.fontSourcesCache.child()
 	return renderer
 }
@@ -1298,7 +1353,7 @@ func (e *Editor) page(index int) (*PageContent, error) {
 }
 
 // pageContext 按索引加载内部页面并响应取消
-// 入参: ctx 取消上下文, index 页面索引
+// 入参: ctx 取消Context, index 页面索引
 // 返回: *PageContent 页面内容, error 读取或取消错误
 func (e *Editor) pageContext(ctx context.Context, index int) (*PageContent, error) {
 	if err := ctx.Err(); err != nil {
@@ -1702,7 +1757,7 @@ func (v *editorValidation) creationPath(value string) error {
 // 返回: *renderCache[string, bool] 校验缓存
 func (e *Editor) pathValidationCache() *renderCache[string, bool] {
 	if e.validatedPaths == nil {
-		e.validatedPaths = resourceCache[string, bool](e.runtimeResources, 8<<20)
+		e.validatedPaths = newRenderCache[string, bool](e.runtime, 8<<20)
 	}
 	return e.validatedPaths
 }

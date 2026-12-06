@@ -54,12 +54,10 @@ func canCommitIncrementalParts(base *editorSource, parts map[string][]byte) bool
 		return false
 	}
 	reader := base.reader
+	ofdPath := reader.resolvePackagePath("OFD.xml")
 	for name := range parts {
-		clean := cleanPackagePath(name)
-		if file, ok := reader.packageFile(name); ok {
-			clean = cleanPackagePath(file.Name)
-		}
-		if clean == "OFD.xml" || !validPackagePath(clean) {
+		clean := reader.resolvePackagePath(name)
+		if clean == ofdPath || strings.EqualFold(clean, "OFD.xml") || !validPackagePath(clean) {
 			return false
 		}
 	}
@@ -401,9 +399,7 @@ func (e *Editor) appendPageAnnotations(ctx context.Context, indexes []int, annot
 		name = e.packageName("Annotations.xml")
 		data, err = editorXMLContainer("Annotations", nil, nil)
 	} else {
-		if file, ok := reader.packageFile(name); ok {
-			name = cleanPackagePath(file.Name)
-		}
+		name = reader.resolvePackagePath(name)
 		data, err = reader.readFileViewContext(ctx, name)
 	}
 	if err != nil {
@@ -625,33 +621,33 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 		return e.commitAnnotationPartsFullContext(ctx, base, parts)
 	}
 	updates := make(map[string][]byte, len(parts))
-	docPath := cleanPackagePath(base.reader.documentRoot)
+	docPath := base.reader.resolvePackagePath(base.reader.documentRoot)
 	versionPath := ""
 	if base.reader.versionInfo != nil {
-		versionPath = cleanPackagePath(base.reader.versionInfo.Location)
+		versionPath = base.reader.resolvePackagePath(base.reader.versionInfo.Location)
 	}
 	annPath := ""
 	if base.document.Annotations != "" {
-		annPath = cleanPackagePath(base.reader.ResPath(base.document.Annotations))
+		annPath = base.reader.resolvePackagePath(base.reader.ResPath(base.document.Annotations))
 	}
 	attPath := ""
 	if strings.TrimSpace(base.document.Attachments.Path) != "" {
-		attPath = cleanPackagePath(base.reader.ResPath(base.document.Attachments.Path))
+		attPath = base.reader.resolvePackagePath(base.reader.ResPath(base.document.Attachments.Path))
 	}
 	tagPath := ""
 	if strings.TrimSpace(base.document.CustomTags.Path) != "" {
-		tagPath = cleanPackagePath(base.reader.ResPath(base.document.CustomTags.Path))
+		tagPath = base.reader.resolvePackagePath(base.reader.ResPath(base.document.CustomTags.Path))
 	}
 	extPath := ""
 	if strings.TrimSpace(base.document.Extensions.Path) != "" {
-		extPath = cleanPackagePath(base.reader.ResPath(base.document.Extensions.Path))
+		extPath = base.reader.resolvePackagePath(base.reader.ResPath(base.document.Extensions.Path))
 	}
 	docResSet := make(map[string]bool, len(base.document.CommonData.PublicRes)+len(base.document.CommonData.DocumentRes))
 	for _, res := range base.document.CommonData.PublicRes {
-		docResSet[cleanPackagePath(base.reader.ResPath(res))] = true
+		docResSet[base.reader.resolvePackagePath(base.reader.ResPath(res))] = true
 	}
 	for _, res := range base.document.CommonData.DocumentRes {
-		docResSet[cleanPackagePath(base.reader.ResPath(res))] = true
+		docResSet[base.reader.resolvePackagePath(base.reader.ResPath(res))] = true
 	}
 	docChanged, annChanged, attChanged, tagChanged, extChanged := false, false, false, false, false
 	versionChanged, docResDirty := false, false
@@ -661,11 +657,7 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if file, ok := base.reader.packageFile(name); ok {
-			name = cleanPackagePath(file.Name)
-		} else {
-			name = cleanPackagePath(name)
-		}
+		name = base.reader.resolvePackagePath(name)
 		if !validPackagePath(name) {
 			return fmt.Errorf("invalid package path: %q", name)
 		}
@@ -723,7 +715,7 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 		copied.encHold = nil
 		copied.files = files
 		copied.fileNames = fileNames
-		copied.resources = e.runtimeResources
+		copied.runtime = e.runtime
 		copied.pageHeaderCache = maps.Clone(base.reader.pageHeaderCache)
 		for _, name := range dirtyPageHeaders {
 			delete(copied.pageHeaderCache, name)
@@ -1012,7 +1004,7 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 					e.resources = restoreBaseResources(e.resources, beforeResources)
 				}
 				e.source = before
-				e.alignSourceResources()
+				e.alignSourceRuntime()
 			}
 			change.redo = func(e *Editor) {
 				for name, data := range updates {
@@ -1048,7 +1040,7 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 					e.resources = restoreBaseResources(e.resources, resources)
 				}
 				e.source = &after
-				e.alignSourceResources()
+				e.alignSourceRuntime()
 			}
 		} else {
 			change.undo = func(e *Editor) {
@@ -1057,7 +1049,7 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 				}
 				e.source = before
 				e.resetFontCache()
-				e.alignSourceResources()
+				e.alignSourceRuntime()
 			}
 			change.redo = func(e *Editor) {
 				if before == nil {
@@ -1065,7 +1057,7 @@ func (e *Editor) commitAnnotationPartsModeContext(ctx context.Context, base *edi
 				}
 				e.source = &after
 				e.resetFontCache()
-				e.alignSourceResources()
+				e.alignSourceRuntime()
 			}
 		}
 	}
@@ -1085,22 +1077,22 @@ func restoreBaseResources(current, target []editorResource) []editorResource {
 	return merged
 }
 
-// alignSourceResources 在撤销或重做恢复源快照后对齐运行时共享资源策略
-func (e *Editor) alignSourceResources() {
-	if e.source == nil || e.source.reader == nil || e.source.reader.resources == e.runtimeResources {
+// alignSourceRuntime 在撤销或重做恢复源快照后对齐共享运行时策略
+func (e *Editor) alignSourceRuntime() {
+	if e.source == nil || e.source.reader == nil || e.source.reader.runtime == e.runtime {
 		return
 	}
 	if e.source.reader == e.ownedReader {
-		e.source.reader.resources = e.runtimeResources
-		e.source.reader.pageContents = resourceCache[pageContentKey, PageContent](e.runtimeResources, 16<<20)
-		e.source.reader.stampSealCache = newStampSealCache(e.runtimeResources)
+		e.source.reader.runtime = e.runtime
+		e.source.reader.pageContents = newRenderCache[pageContentKey, PageContent](e.runtime, 16<<20)
+		e.source.reader.stampSealCache = newStampSealCache(e.runtime)
 		return
 	}
 	source := *e.source
 	source.reader = cloneEditorReader(source.reader)
-	source.reader.resources = e.runtimeResources
-	source.reader.pageContents = resourceCache[pageContentKey, PageContent](e.runtimeResources, 16<<20)
-	source.reader.stampSealCache = newStampSealCache(e.runtimeResources)
+	source.reader.runtime = e.runtime
+	source.reader.pageContents = newRenderCache[pageContentKey, PageContent](e.runtime, 16<<20)
+	source.reader.stampSealCache = newStampSealCache(e.runtime)
 	e.source = &source
 }
 
@@ -1116,12 +1108,13 @@ func (e *Editor) commitAnnotationPartsFullContext(ctx context.Context, base *edi
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if file, ok := base.reader.packageFile(name); ok {
-			name = cleanPackagePath(file.Name)
+		name = base.reader.resolvePackagePath(name)
+		if !validPackagePath(name) {
+			return fmt.Errorf("invalid package path: %q", name)
 		}
 		files[name] = data
 	}
-	reader := &Reader{zip: base.reader.zip, encrypted: base.reader.encryptedSource(), sourceFile: base.reader.sourceFile, files: files, encryption: base.reader.encryption, documentIndex: base.reader.documentIndex, selectedVersion: base.reader.selectedVersion, pageContents: base.reader.pageContents, resources: e.runtimeResources}
+	reader := &Reader{zip: base.reader.zip, encrypted: base.reader.encryptedSource(), sourceFile: base.reader.sourceFile, files: files, encryption: base.reader.encryption, documentIndex: base.reader.documentIndex, selectedVersion: base.reader.selectedVersion, pageContents: base.reader.pageContents, runtime: e.runtime, compatibility: base.reader.compatibility}
 	if err := reader.initRootContext(ctx); err != nil {
 		return err
 	}
@@ -1185,7 +1178,7 @@ func (e *Editor) commitAnnotationPartsFullContext(ctx context.Context, base *edi
 			}
 			e.source = before
 			e.resetFontCache()
-			e.alignSourceResources()
+			e.alignSourceRuntime()
 		}
 		change.redo = func(e *Editor) {
 			if before == nil {
@@ -1193,7 +1186,7 @@ func (e *Editor) commitAnnotationPartsFullContext(ctx context.Context, base *edi
 			}
 			e.source = &after
 			e.resetFontCache()
-			e.alignSourceResources()
+			e.alignSourceRuntime()
 		}
 	}
 	return nil
@@ -1395,11 +1388,11 @@ func (e *Editor) writeAnnotationScope(page int, id string, data []byte, states m
 		if change := e.recordChange(page); change != nil {
 			change.undo = func(e *Editor) {
 				e.source = before
-				e.alignSourceResources()
+				e.alignSourceRuntime()
 			}
 			change.redo = func(e *Editor) {
 				e.source = &after
-				e.alignSourceResources()
+				e.alignSourceRuntime()
 			}
 		}
 		return nil

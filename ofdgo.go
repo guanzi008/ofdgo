@@ -275,17 +275,18 @@ func NewRenderer(reader *Reader, opts ...RendererOption) *Renderer {
 	if reader == nil {
 		reader = &Reader{}
 	}
-	if reader.resources == nil {
-		reader.resources, _ = NewResources(ResourceOptions{})
+	if reader.runtime == nil {
+		reader.runtime, _ = NewRuntime(RuntimeOptions{})
 	}
 	r := &Renderer{
 		reader:                reader,
 		dpi:                   300.0,
 		renderAnnotations:     true,
+		compatibility:         reader.Compatibility(),
 		drawParams:            reader.drawParamCache,
 		compositeGraphicUnits: reader.compositeGraphicUnitCache,
 		templatePageCache:     make(map[string]*PageContent),
-		imageCache:            resourceCache[string, image.Image](reader.resources, imageCacheLimit),
+		imageCache:            newRenderCache[string, image.Image](reader.runtime, imageCacheLimit),
 		svgPathMerge:          SVGPathMergeOptions{}.normalize(),
 		backends:              defaultRenderBackends(),
 		backendStates:         make(map[any]any),

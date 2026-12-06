@@ -8,7 +8,7 @@ const READ_ONLY_OPERATIONS = new Set([
 	"ofdgoExportInvoice", "ofdgoExportMedia", "ofdgoExportPage", "ofdgoExportResource", "ofdgoExportVersion",
 	"ofdgoFontFace", "ofdgoFontFaces", "ofdgoFontMenu", "ofdgoFontPreferenceOrder", "ofdgoFontPreview",
 	"ofdgoGetRichText", "ofdgoImagePreview", "ofdgoImages", "ofdgoInvoice", "ofdgoInvoices",
-	"ofdgoLoadPDF", "ofdgoMatchFontFiles", "ofdgoOpenLinks", "ofdgoOutlineLinks", "ofdgoOutputFormats",
+	"ofdgoLoadSource", "ofdgoMatchFontFiles", "ofdgoOpenLinks", "ofdgoOutlineLinks", "ofdgoOutputFormats",
 	"ofdgoPackageDocuments", "ofdgoPageSettings", "ofdgoPagesText", "ofdgoParsePageRange", "ofdgoPreviewImage",
 	"ofdgoPreviewRichText", "ofdgoPreviewSignatureSeal", "ofdgoPreviewText", "ofdgoPreviewTextSelection", "ofdgoPrintPDF",
 	"ofdgoPrintSide", "ofdgoReadAnnotation", "ofdgoRenderBackends", "ofdgoRenderPage", "ofdgoResourceLocations",
@@ -16,15 +16,15 @@ const READ_ONLY_OPERATIONS = new Set([
 	"ofdgoSearchPage", "ofdgoSearchPages", "ofdgoSignaturePlacement", "ofdgoStructureObjects", "ofdgoStructureTargets",
 	"ofdgoStructureXML", "ofdgoStyleResource", "ofdgoTextSelection", "ofdgoValidateInvoice",
 ]);
-const PDF_REPLACE_OPERATIONS = new Set([
-	"ofdgoOpen", "ofdgoOpenPDF", "ofdgoCreateDocument",
+const SOURCE_REPLACE_OPERATIONS = new Set([
+	"ofdgoOpen", "ofdgoOpenSource", "ofdgoCreateDocument",
 ]);
 let engineModule = null;
 let engineScheduler = null;
 let engineSequence = 0;
 
-function replacesPDFSession(name, args) {
-	return PDF_REPLACE_OPERATIONS.has(name) || name === "ofdgoImportImages" && Number(args?.[2]) < 0;
+function replacesSourceSession(name, args) {
+	return SOURCE_REPLACE_OPERATIONS.has(name) || name === "ofdgoImportImages" && Number(args?.[2]) < 0;
 }
 
 class BrowserScheduler {
@@ -143,14 +143,14 @@ class BrowserScheduler {
 		for (const task of paused) worker.receive({data:{engineID, id:task.data.id, ok:false, canceled:true, error:"预加载已暂停"}});
 	}
 
-	cancelPDF(worker, engineID) {
-		const queued = this.queue.filter(task => task.worker === worker && task.data.engineID === engineID && task.data.name === "ofdgoLoadPDF");
+	cancelSource(worker, engineID) {
+		const queued = this.queue.filter(task => task.worker === worker && task.data.engineID === engineID && task.data.name === "ofdgoLoadSource");
 		if (queued.length) {
 			this.queue = this.queue.filter(task => !queued.includes(task));
 			for (const task of queued) worker.receive({data:{engineID, id:task.data.id, ok:false, canceled:true, error:"操作已取消"}});
 		}
 		for (const data of worker.operations.values()) {
-			if (data.engineID === engineID && data.name === "ofdgoLoadPDF") worker.worker.postMessage({type:"cancel", engineID, id:data.id});
+			if (data.engineID === engineID && data.name === "ofdgoLoadSource") worker.worker.postMessage({type:"cancel", engineID, id:data.id});
 		}
 	}
 
@@ -349,11 +349,12 @@ class BrowserEngine {
 		const current = this.pageSource;
 		const fonts = (source?.fonts || []).map(font => font?.data !== undefined ? {name:font.name, data:font.data} : font);
 		const sameNames = JSON.stringify(source?.fontNames || []) === JSON.stringify(current?.fontNames || []);
+		const sameCompatibility = JSON.stringify(source?.compatibility || null) === JSON.stringify(current?.compatibility || null);
 		const sameFonts = current && fonts.length === current.fonts.length && fonts.every((font, index) => font === current.fonts[index] || font?.data !== undefined && font.name === current.fonts[index]?.name && font.data === current.fonts[index]?.data);
-		if (source && current && source.file === current.file && !!source.pdf === !!current.pdf && (source.document || 0) === current.document && (source.version || "") === current.version && source.annotations === current.annotations && source.revision === current.revision && sameFonts && sameNames) return;
+		if (source && current && source.file === current.file && !!source.external === !!current.external && (source.document || 0) === current.document && (source.version || "") === current.version && source.annotations === current.annotations && source.revision === current.revision && sameFonts && sameNames && sameCompatibility) return;
 		this.invalidatePages();
 		if (!source || this.closed) return;
-		this.pageSource = {...source, fonts, document:source.document || 0, version:source.version || ""};
+		this.pageSource = {...source, fonts, document:source.document || 0, version:source.version || "", compatibility:source.compatibility ? {...source.compatibility} : null};
 		this.source = {...source, file: source.file instanceof Blob ? source.file : new Blob([source.file])};
 		this.parallelism = engineScheduler.limit;
 	}
@@ -431,9 +432,18 @@ class BrowserEngine {
 		});
 		this.slots.add(slot);
 		slot.ready = ready.then(async () => {
-			let opened = source.pdf
-				? await this.callSlot(slot, "ofdgoOpenPDF", [source.file, source.fonts, null, source.annotations, source.fontNames])
+			if (source.compatibility) await this.callSlot(slot, "ofdgoSetCompatibility", [source.compatibility]);
+			let opened = source.external
+				? await this.callSlot(slot, "ofdgoOpenSource", [source.file, source.fonts, null, source.annotations, source.fontNames])
 				: await this.callSlot(slot, "ofdgoOpen", [source.file, source.fonts, source.annotations]);
+			if (source.external && (source.document || 0) !== (opened.data.documentIndex || 0)) {
+				let loaded;
+				do {
+					if (!this.slots.has(slot)) return;
+					loaded = await this.callSlot(slot, "ofdgoLoadSource", []);
+				} while (!loaded.data?.done);
+				opened = { ...loaded, data: loaded.data.doc || {} };
+			}
 			if ((source.document || 0) !== (opened.data.documentIndex || 0)) opened = await this.callSlot(slot, "ofdgoSelectDocument", [source.document]);
 			if ((source.version || "") !== (opened.data.documentVersion || "")) await this.callSlot(slot, "ofdgoSelectVersion", [source.version || ""]);
 			if (this.slots.has(slot)) this.startupTime = performance.now() - started;
@@ -513,7 +523,7 @@ class BrowserEngine {
 			return;
 		}
 		if (!data.type && !READ_ONLY_OPERATIONS.has(data.name)) {
-			if (replacesPDFSession(data.name, data.args)) engineScheduler.cancelPDF(this.primary.runtime, this.engineID);
+			if (replacesSourceSession(data.name, data.args)) engineScheduler.cancelSource(this.primary.runtime, this.engineID);
 			this.invalidatePages();
 		}
 		const slot = data.name === "ofdgoRenderPage" && this.source ? this.pageSlot(data) : null;
@@ -534,7 +544,7 @@ class BrowserEngine {
 		slot.ready.then(() => this.callSlot(slot, data.name, data.args, !!data.preload)).then(result => {
 			if (revision !== this.revision) throw new DOMException("页面加载已取消", "AbortError");
 			const annotations = typeof result.data.annotations === "string" ? (JSON.parse(result.data.annotations || "null") || []) : (result.data.annotations || []);
-			if (this.source.pdf && (annotations.length || result.data.links?.length)) {
+			if (this.source.external && (annotations.length || result.data.links?.length)) {
 				this.primaryPages.add(data.args[0]);
 				this.requests.set(data.id, this.primary);
 				fallback = true;
@@ -759,7 +769,6 @@ class NativeHost {
 		let pending = Promise.resolve();
 		let termination = null;
 		const readers = new Set();
-		const inputs = new Set();
 		const requests = new Map();
 		const completions = new Map();
 		const emit = data => {
@@ -796,14 +805,10 @@ class NativeHost {
 					return;
 				}
 				if (data.type === "font") return;
-				if (["ofdgoDetectFormat", "ofdgoOpen", "ofdgoOpenPDF"].includes(data.name)) {
-					const input = data.args?.[0];
-					if (input?.nativeFile && !input.temporary) inputs.add(input.nativeFile);
-				}
 				const parallel = READ_ONLY_OPERATIONS.has(data.name);
-				if (replacesPDFSession(data.name, data.args)) {
+				if (replacesSourceSession(data.name, data.args)) {
 					for (const request of requests.values()) {
-						if (request.name === "ofdgoLoadPDF") request.controller.abort();
+						if (request.name === "ofdgoLoadSource") request.controller.abort();
 					}
 				}
 				const controller = new AbortController();
@@ -857,8 +862,6 @@ class NativeHost {
 					unsubscribe?.();
 					for (const resolve of completions.values()) resolve({ok:false, canceled:true, error:"会话已关闭"});
 					completions.clear();
-					await Promise.all([...inputs].map(file => host.call("release", {file}).catch(() => {})));
-					inputs.clear();
 				});
 				return termination;
 			},

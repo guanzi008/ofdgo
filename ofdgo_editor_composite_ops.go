@@ -21,7 +21,6 @@ import (
 	"maps"
 	"slices"
 
-	basegeom "github.com/xiaoqidun/ofdgo/internal/base/geom"
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 )
 
@@ -30,7 +29,7 @@ import (
 // 返回: Box 变换后的端点
 func transformLineBox(box Box, matrix Matrix) Box {
 	x, y := matrix.Transform(box.X, box.Y)
-	w, h := basegeom.Vector(basegeom.MatrixFromValues(matrix.Values()), box.W, box.H)
+	w, h := matrixVector(matrix, box.W, box.H)
 	return Box{X: x, Y: y, W: w, H: h}
 }
 
@@ -158,7 +157,7 @@ func (e *Editor) ReplaceCompositeImage(page int, path ObjectPath, index int, dat
 			if err != nil {
 				return err
 			}
-			if err := validateImageMask(context.Background(), mask, decoded.Bounds().Size()); err != nil {
+			if err := validateImageMaskCompat(context.Background(), mask, decoded.Bounds().Size(), e.compatibility.RelaxImageMask); err != nil {
 				return err
 			}
 		}
@@ -307,7 +306,7 @@ func (m CompositeMember) Shape() (ShapeKind, Box) {
 	if lineShapeKind(kind) {
 		return kind, transformLineBox(box, parent)
 	}
-	if !basegeom.AxisAligned(basegeom.MatrixFromValues(parent.Values())) {
+	if !matrixAxisAligned(parent) {
 		return "", Box{}
 	}
 	return kind, parent.TransformBox(box)

@@ -20,8 +20,6 @@ import (
 	"math"
 	"strconv"
 	"strings"
-
-	basegeom "github.com/xiaoqidun/ofdgo/internal/base/geom"
 )
 
 // 画刷类型，区分纯色、渐变和图案填充
@@ -134,35 +132,6 @@ func withFillAlpha(fillColor *FillColor, alpha *int) *FillColor {
 	merged := *fillColor
 	merged.Alpha = mergeAlpha(fillColor.Alpha, alpha)
 	return &merged
-}
-
-// withStrokeAlpha 合并勾边色透明度
-// 入参: strokeColor 勾边颜色节点, alpha 对象透明度
-// 返回: *StrokeColor 合并后的勾边颜色节点
-func withStrokeAlpha(strokeColor *StrokeColor, alpha *int) *StrokeColor {
-	if strokeColor == nil || alpha == nil {
-		return strokeColor
-	}
-	merged := *strokeColor
-	merged.Alpha = mergeAlpha(strokeColor.Alpha, alpha)
-	return &merged
-}
-
-// colorWithAlpha 合并颜色透明度
-// 入参: c 颜色对象, alpha 对象透明度
-// 返回: color.Color 合并后的颜色对象
-func colorWithAlpha(c color.Color, alpha *int) color.Color {
-	if c == nil || alpha == nil {
-		return c
-	}
-	a := clampColor(*alpha)
-	rgba := colorToRGBA(c)
-	return color.RGBA{
-		R: uint8(int(rgba.R) * a / 255),
-		G: uint8(int(rgba.G) * a / 255),
-		B: uint8(int(rgba.B) * a / 255),
-		A: uint8(int(rgba.A) * a / 255),
-	}
 }
 
 // parsePatternPaint 解析底纹画刷
@@ -347,7 +316,7 @@ func (r *Renderer) ResolvePaint(fill *FillColor) (Paint, error) {
 		if err != nil {
 			return Paint{}, err
 		}
-		if len(start) >= 2 && len(end) >= 2 && len(stops) != 0 && (!basegeom.Equal(start[0], end[0]) || !basegeom.Equal(start[1], end[1])) {
+		if len(start) >= 2 && len(end) >= 2 && len(stops) != 0 && (!geometryEqual(start[0], end[0]) || !geometryEqual(start[1], end[1])) {
 			paint.Kind = PaintLinear
 			paint.Gradient = &Shading{Start: Point{X: start[0], Y: start[1]}, End: Point{X: end[0], Y: end[1]}, Stops: stops, Extend: node.Extend, MapType: node.MapType, MapUnit: node.MapUnit}
 			paint.Gradient.Sample = sample
@@ -492,13 +461,6 @@ func (r *Renderer) parseFillColor(fillColor *FillColor) color.Color {
 		return nil
 	}
 	return r.parseColorWithAlpha(fillColor.Value, fillColor.Index, fillColor.ColorSpace, fillColor.Alpha)
-}
-
-// parseStrokeColor 解析勾边颜色
-// 入参: strokeColor 勾边颜色节点
-// 返回: color.Color 颜色对象
-func (r *Renderer) parseStrokeColor(strokeColor *StrokeColor) color.Color {
-	return r.parseFillColor((*FillColor)(strokeColor))
 }
 
 // parseShdColor 解析渐变颜色

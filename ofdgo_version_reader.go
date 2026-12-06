@@ -191,22 +191,23 @@ func (r *Reader) ExtractVersionContext(ctx context.Context, id string) (*Reader,
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if !r.fileNames[file.Location] {
+		actual := r.resolvePackagePath(file.Location)
+		if !r.hasPackageFile(actual) {
 			return nil, fmt.Errorf("version %s file not found: %s", selected.ID, file.Location)
 		}
-		files[file.Location] = true
+		files[actual] = true
 	}
 	root, overrides, err := r.extractedVersionRootWithOverrides(ctx, version, files)
 	if err != nil {
 		return nil, err
 	}
-	next := &Reader{path: r.path, sourceFile: r.sourceFile, files: map[string][]byte{"OFD.xml": root}, encryption: r.encryption, resources: r.resources}
+	next := &Reader{path: r.path, sourceFile: r.sourceFile, files: map[string][]byte{"OFD.xml": root}, encryption: r.encryption, runtime: r.runtime, compatibility: r.compatibility}
 	maps.Copy(next.files, overrides)
 	for name := range files {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if name != "OFD.xml" && overrides[name] == nil {
+		if !strings.EqualFold(name, "OFD.xml") && overrides[name] == nil {
 			if data, ok := r.files[name]; ok {
 				next.files[name] = data
 			}
@@ -219,7 +220,7 @@ func (r *Reader) ExtractVersionContext(ctx context.Context, id string) (*Reader,
 				return nil, err
 			}
 			name := cleanPackagePath(file.Name)
-			if name != "OFD.xml" && files[name] && overrides[name] == nil && !file.FileInfo().IsDir() {
+			if !strings.EqualFold(name, "OFD.xml") && files[name] && overrides[name] == nil && !file.FileInfo().IsDir() {
 				kept = append(kept, file)
 			}
 		}
@@ -230,7 +231,7 @@ func (r *Reader) ExtractVersionContext(ctx context.Context, id string) (*Reader,
 	if src := r.encryptedSource(); src != nil {
 		keep := make(map[string]bool, len(files))
 		for name := range files {
-			if name != "OFD.xml" && overrides[name] == nil {
+			if !strings.EqualFold(name, "OFD.xml") && overrides[name] == nil {
 				keep[name] = true
 			}
 		}
@@ -366,7 +367,7 @@ func (r *Reader) versionOwnSignatureListContext(ctx context.Context, version Doc
 		matches := 0
 		for _, sigRef := range list.List {
 			sigPath := cleanPackagePath(signatureRefPath(loc, sigRef.BaseLoc))
-			if !validPackagePath(sigPath) || (r.files[sigPath] == nil && !r.fileNames[sigPath]) {
+			if !validPackagePath(sigPath) || !r.hasPackageFile(sigPath) {
 				continue
 			}
 			if r.versionSignatureMatches(ctx, scope, sigRef) {
@@ -397,9 +398,9 @@ func (r *Reader) buildVersionSignatureScope(ctx context.Context, listPath string
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	cleanList := cleanPackagePath(listPath)
-	versionLoc := cleanPackagePath(r.versionInfo.Location)
-	versionDocRoot := cleanPackagePath(r.versionInfo.DocRoot)
+	cleanList := r.resolvePackagePath(listPath)
+	versionLoc := r.resolvePackagePath(r.versionInfo.Location)
+	versionDocRoot := r.resolvePackagePath(r.versionInfo.DocRoot)
 	scope := &versionSignatureScope{
 		listPath:          cleanList,
 		versionLoc:        versionLoc,
@@ -417,7 +418,7 @@ func (r *Reader) buildVersionSignatureScope(ctx context.Context, listPath string
 		scope.versionFiles[versionDocRoot] = true
 	}
 	for _, file := range r.versionInfo.Files {
-		clean := cleanPackagePath(file.Location)
+		clean := r.resolvePackagePath(file.Location)
 		if !validPackagePath(clean) {
 			continue
 		}
@@ -427,7 +428,7 @@ func (r *Reader) buildVersionSignatureScope(ctx context.Context, listPath string
 		}
 	}
 	for _, sigRef := range list.List {
-		sigPath := cleanPackagePath(signatureRefPath(cleanList, sigRef.BaseLoc))
+		sigPath := r.resolvePackagePath(signatureRefPath(cleanList, sigRef.BaseLoc))
 		if validPackagePath(sigPath) && scope.versionFiles[sigPath] {
 			scope.hasExplicitSig = true
 			scope.explicitSigs[sigPath] = true
@@ -447,7 +448,7 @@ func (r *Reader) buildVersionSignatureScope(ctx context.Context, listPath string
 				continue
 			}
 			for _, ref := range sigFile.SignedInfo.References.Reference {
-				if cleanPackagePath(signatureRefPath(sigPath, ref.FileRef)) == versionLoc {
+				if r.resolvePackagePath(signatureRefPath(sigPath, ref.FileRef)) == versionLoc {
 					if scope.lockingExplicitSigs == nil {
 						scope.lockingExplicitSigs = make(map[string]bool)
 					}
@@ -457,7 +458,7 @@ func (r *Reader) buildVersionSignatureScope(ctx context.Context, listPath string
 			}
 		}
 	}
-	if r.doc != nil && cleanPackagePath(r.documentRoot) == versionDocRoot {
+	if r.doc != nil && r.resolvePackagePath(r.documentRoot) == versionDocRoot {
 		for _, page := range r.doc.Pages.Page {
 			if id := editorResourceID(page.ID); id != "" {
 				scope.versionPages[id] = true

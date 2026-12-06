@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build (windows && amd64) || (linux && !android && (amd64 || arm64 || loong64))
+
 package webview
 
 import (
@@ -453,7 +455,7 @@ func (s *fileStore) beginHolderCall(holder, name string, args []any) func(bool) 
 					} else {
 						state.detectToken = ""
 					}
-				case "ofdgoOpen", "ofdgoOpenPDF":
+				case "ofdgoOpen", "ofdgoOpenSource":
 					if ok {
 						state.mainToken = firstToken
 						state.detectToken = ""
@@ -812,7 +814,7 @@ func (s *fileStore) releaseEntry(entry *fileEntry) error {
 }
 
 // bytes 登记原生输出，页面退出时释放未读取数据
-// 入参: ctx 页面上下文, data 输出数据
+// 入参: ctx 页面Context, data 输出数据
 // 返回: map[string]any 资源描述，页面取消或授权表关闭时返回nil
 func (s *fileStore) bytes(ctx context.Context, data []byte) map[string]any {
 	if data == nil {
@@ -1105,7 +1107,7 @@ func (s *fileStore) reserve(id, base, extension string, directory bool) (string,
 }
 
 // begin 创建文件写入事务
-// 入参: ctx 取消上下文, id 输出授权标识
+// 入参: ctx 取消Context, id 输出授权标识
 // 返回: *fileWriter 事务写入器, error 创建错误
 func (s *fileStore) begin(ctx context.Context, id string) (*fileWriter, error) {
 	s.mu.Lock()

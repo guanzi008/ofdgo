@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !js || !wasm
+//go:build (windows && amd64) || (linux && !android && (amd64 || arm64 || loong64))
 
 package webview
 
@@ -36,6 +36,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xiaoqidun/guigo"
@@ -43,6 +44,7 @@ import (
 	webuiassets "github.com/xiaoqidun/ofdgo/assets/webui"
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
 	"github.com/xiaoqidun/ofdgo/internal/build"
+	"github.com/xiaoqidun/ofdgo/internal/printer"
 	"github.com/xiaoqidun/ofdgo/internal/webui"
 )
 
@@ -61,33 +63,39 @@ const (
 
 // host 连接桌面系统能力和共用文档业务
 type host struct {
-	themeMu        sync.Mutex
-	theme          applicationTheme
-	themePath      string
-	mu             sync.Mutex
-	window         *guigo.Window
-	files          *fileStore
-	docResources   *docResourceStore
-	svgStreams     *svgStreamStore
-	engines        map[string]*webui.NativeEngine
-	engineStops    map[string]func() bool
-	closingEngines map[string]*engineClose
-	conversionPool *ofdgo.ConversionPool
-	resources      *ofdgo.Resources
-	cancels        map[string]context.CancelFunc
-	batchResults   map[string]any
-	batchOutputs   map[string]batchOutput
-	fontOnce       sync.Once
-	fonts          []map[string]any
-	fontFiles      map[string]string
-	fontCache      fontDataCache
-	pendingPaths   []string
-	launchMu       sync.Mutex
-	launchActivate bool
-	launchClosed   bool
-	launchPending  int
-	frontendReady  bool
-	closeAllowed   bool
+	configMu        sync.Mutex
+	config          applicationConfig
+	configPath      string
+	themeDark       bool
+	printerMu       sync.Mutex
+	printerServer   *printer.Server
+	printerError    string
+	printerDialogMu sync.Mutex
+	mu              sync.Mutex
+	window          *guigo.Window
+	windowReady     chan struct{}
+	files           *fileStore
+	docResources    *docResourceStore
+	svgStreams      *svgStreamStore
+	engines         map[string]*webui.NativeEngine
+	engineStops     map[string]func() bool
+	closingEngines  map[string]*engineClose
+	conversionPool  *ofdgo.ConversionPool
+	runtime         *ofdgo.Runtime
+	cancels         map[string]context.CancelFunc
+	batchResults    map[string]any
+	batchOutputs    map[string]batchOutput
+	fontOnce        sync.Once
+	fonts           []map[string]any
+	fontFiles       map[string]string
+	fontCache       fontDataCache
+	pendingPaths    []string
+	launchMu        sync.Mutex
+	launchActivate  bool
+	launchClosed    bool
+	launchPending   int
+	frontendReady   bool
+	closeAllowed    bool
 }
 
 // parsedVersion 保存已解析的构建版本信息，支持语义版本号与时间戳构建号
@@ -199,10 +207,10 @@ type committedFileWriter struct {
 }
 
 // Run 启动共用WebUI的原生入口
-// 入参: ctx 运行上下文, paths 初始文件路径, dataDir 浏览器数据目录
+// 入参: ctx 运行Context, paths 初始文件路径, dataDir 浏览器数据目录
 // 返回: error 启动或运行错误
 func Run(ctx context.Context, paths []string, dataDir string) error {
-	options, err := windowOptions(dataDir)
+	appOptions, winOptions, err := hostOptions(dataDir)
 	if err != nil {
 		return err
 	}
@@ -213,20 +221,20 @@ func Run(ctx context.Context, paths []string, dataDir string) error {
 			return err
 		}
 	}
-	h := &host{pendingPaths: paths, themePath: filepath.Join(options.UserDataDir, "appearance.json")}
-	if err := h.loadTheme(); err != nil {
+	h := &host{pendingPaths: paths, configPath: filepath.Join(appOptions.UserDataDir, "config.json"), windowReady: make(chan struct{})}
+	if err := h.loadConfig(); err != nil {
 		return err
 	}
-	options.TitleBarColors = themeColors(h.theme.Dark)
-	options.WindowMaterial = windowMaterial(h.theme.Material)
+	winOptions.TitleBarColors = themeColors(h.themeDark)
+	winOptions.WindowMaterial = windowMaterial(h.config.Appearance.Material)
 	data, err := json.Marshal(paths)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(options.UserDataDir, 0700); err != nil {
+	if err := os.MkdirAll(appOptions.UserDataDir, 0700); err != nil {
 		return err
 	}
-	key, err := instanceDirectory(options.UserDataDir)
+	key, err := instanceDirectory(appOptions.UserDataDir)
 	if err != nil {
 		return err
 	}
@@ -235,7 +243,7 @@ func Run(ctx context.Context, paths []string, dataDir string) error {
 		return err
 	}
 	defer instance.Close()
-	options.Instance = instance
+	appOptions.Instance = instance
 	files, err := newFileStore()
 	if err != nil {
 		return err
@@ -246,50 +254,84 @@ func Run(ctx context.Context, paths []string, dataDir string) error {
 	h.engines = make(map[string]*webui.NativeEngine)
 	h.cancels = make(map[string]context.CancelFunc)
 	h.fontFiles = make(map[string]string)
-	cacheBytes := int64(256 << 20)
-	if memory := conversionMemory; memory != nil {
-		cacheBytes = max(32<<20, memory()/8)
-	}
-	h.resources, err = ofdgo.NewResources(ofdgo.ResourceOptions{CacheBytes: cacheBytes, AvailableMemory: conversionMemory})
+	cacheBytes := max(int64(32<<20), conversionMemory()/8)
+	h.runtime, err = ofdgo.NewRuntime(ofdgo.RuntimeOptions{CacheBytes: cacheBytes, AvailableMemory: conversionMemory})
 	if err != nil {
 		files.close()
 		return err
 	}
-	h.conversionPool = h.resources.ConversionPool()
+	h.conversionPool = h.runtime.ConversionPool()
 	defer h.close()
+	h.startVirtualPrinterOnBoot(ctx)
 	bindings := make(map[string]guigo.HandlerFunc)
-	for _, name := range []string{"engine.open", "engine.close", "engine.call", "engine.start", "engine.cancel", "engine.finish", "batch", "open", "save", "directory", "temp.directory", "temp.remove", "file", "release", "drop.release", "child", "remove", "write.begin", "write.data", "write.commit", "write.abort", "fonts", "ready", "launch.done", "title", "window.info", "window.drag", "window.close", "appearance", "update.check", "update.open", "association.query", "association.register", "association.remove", "print.capabilities", "print.dialog", "print.printers", "print.query", "print.properties", "print"} {
+	for _, name := range []string{"engine.open", "engine.close", "engine.call", "engine.start", "engine.cancel", "engine.finish", "batch", "open", "save", "directory", "temp.directory", "temp.remove", "file", "release", "drop.release", "child", "remove", "write.begin", "write.data", "write.commit", "write.abort", "fonts", "ready", "launch.done", "title", "window.info", "window.drag", "window.close", "config.query", "appearance", "compatibility", "printer.query", "printer.update", "printer.install", "printer.uninstall", "printer.directory", "update.check", "update.open", "association.query", "association.register", "association.remove", "print.capabilities", "print.dialog", "print.printers", "print.query", "print.properties", "print"} {
 		bindings["ofdgo.host."+name] = func(ctx context.Context, args any) (any, error) { return h.call(ctx, name, args) }
 	}
-	options.Handler = h.httpHandler()
-	options.ResourceHandler = h.resource
-	options.Bindings = bindings
-	options.OnReady = func(window *guigo.Window) {
-		h.mu.Lock()
-		h.window = window
-		h.mu.Unlock()
+	winOptions.Handler = h.httpHandler()
+	winOptions.ResourceHandler = h.resource
+	winOptions.Bindings = bindings
+	winOptions.OnDrop = h.openPaths
+	winOptions.OnTitleBarChanged = func(info guigo.TitleBarInfo) {
+		h.emit("ofdgo.window", info)
 	}
-	options.OnClose = func() {
+	winOptions.OnClosing = func(ctx context.Context) bool {
+		return h.handleClosing()
+	}
+	winOptions.OnError = func(err error) {
+		h.emit("ofdgo.error", err.Error())
+	}
+	var readyOnce sync.Once
+	signalReady := func() { readyOnce.Do(func() { close(h.windowReady) }) }
+	defer signalReady()
+	markClosed := func() {
 		h.launchMu.Lock()
 		h.launchClosed = true
-		h.launchMu.Unlock()
 		h.mu.Lock()
+		h.window = nil
 		for _, cancel := range h.cancels {
 			cancel()
 		}
 		h.mu.Unlock()
+		signalReady()
+		h.launchMu.Unlock()
 	}
-	options.OnDrop = h.openPaths
-	options.OnTitleBarChanged = func(info guigo.TitleBarInfo) {
-		h.emit("ofdgo.window", info)
+	var startErr atomic.Value
+	appOptions.OnReady = func(app *guigo.App) {
+		defer signalReady()
+		winOptions.OnClose = func() {
+			markClosed()
+			_ = app.Quit()
+		}
+		window, err := app.NewWindow(ctx, winOptions)
+		if err != nil {
+			startErr.Store(err)
+			signalReady()
+			_ = app.Quit()
+			return
+		}
+		h.launchMu.Lock()
+		if !h.launchClosed {
+			h.mu.Lock()
+			h.window = window
+			h.mu.Unlock()
+		}
+		signalReady()
+		if !h.launchClosed {
+			_ = h.flushLaunch()
+		}
+		h.launchMu.Unlock()
 	}
-	options.OnClosing = func(ctx context.Context) bool {
-		return h.handleClosing()
-	}
-	options.OnError = func(err error) {
+	appOptions.OnError = func(err error) {
 		h.emit("ofdgo.error", err.Error())
 	}
-	return guigo.Run(ctx, options)
+	appOptions.OnClose = markClosed
+	if err := guigo.Run(ctx, appOptions); err != nil {
+		return err
+	}
+	if v := startErr.Load(); v != nil {
+		return v.(error)
+	}
+	return nil
 }
 
 // httpHandler 创建桌面端内置HTTP处理器
@@ -373,7 +415,7 @@ func newSVGStreamStore(maxBytes int64) *svgStreamStore {
 // 返回: bool 是否需要轮换文档资源令牌并清空旧内存池
 func rotatesDocResources(name string) bool {
 	switch name {
-	case "ofdgoOpen", "ofdgoOpenPDF", "ofdgoCreateDocument", "ofdgoImportImages", "ofdgoSelectDocument", "ofdgoSelectVersion", "ofdgoChangeDocument", "ofdgoChangeVersion":
+	case "ofdgoOpen", "ofdgoOpenSource", "ofdgoCreateDocument", "ofdgoImportImages", "ofdgoSelectDocument", "ofdgoSelectVersion", "ofdgoChangeDocument", "ofdgoChangeVersion":
 		return true
 	}
 	return false
@@ -494,11 +536,13 @@ func associationOptions() (guigo.AssociationOptions, error) {
 		return guigo.AssociationOptions{}, err
 	}
 	return guigo.AssociationOptions{
-		AppID: "OFDGo", Name: "OFDGo", Description: "OFD、PDF阅读与编辑工具",
+		AppID: "OFDGo", Name: "OFDGo", Description: "OFD、PDF、XPS阅读与编辑工具",
 		Executable: executable, Arguments: []string{"--"},
 		Types: []guigo.FileAssociation{
 			{ID: "OFD", Name: "OFD文档", Extensions: []string{".ofd"}},
 			{ID: "PDF", Name: "PDF文档", Extensions: []string{".pdf"}},
+			{ID: "XPS", Name: "XPS文档", Extensions: []string{".xps"}},
+			{ID: "OXPS", Name: "OpenXPS文档", Extensions: []string{".oxps"}},
 		},
 	}, nil
 }
@@ -555,14 +599,14 @@ func associationError(err error) error {
 }
 
 // applicationUpdate 比较官网与当前构建版本，兼容语义版本号与时间戳格式，仅远程更新时返回true
-// 入参: ctx 请求上下文, version 当前版本, endpoint 官网地址
+// 入参: ctx 请求Context, version 当前版本, endpoint 官网地址
 // 返回: bool 是否有更新, error 检查错误
 func applicationUpdate(ctx context.Context, version, endpoint string) (bool, error) {
 	return applicationUpdateWithTransport(ctx, nil, version, endpoint)
 }
 
 // applicationUpdateWithTransport 使用可选传输层检查远程更新，并禁止HTTPS重定向降级为HTTP
-// 入参: ctx 请求上下文, transport 可选HTTP传输层, version 当前版本, endpoint 官网地址
+// 入参: ctx 请求Context, transport 可选HTTP传输层, version 当前版本, endpoint 官网地址
 // 返回: bool 是否有更新, error 检查错误
 func applicationUpdateWithTransport(ctx context.Context, transport http.RoundTripper, version, endpoint string) (bool, error) {
 	current, ok := parseBuildVersion(version)
@@ -866,7 +910,7 @@ func dialogFilters(args map[string]any) []guigo.FileFilter {
 			}
 			switch value {
 			case "image/*":
-				extensions = append(extensions, ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".gif", ".webp", ".jb2", ".jbig2")
+				extensions = append(extensions, ".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".gif", ".webp", ".jb2", ".jbig2", ".wdp", ".hdp", ".jxr")
 			case "font/*":
 				extensions = append(extensions, ".ttf", ".otf", ".ttc", ".otc")
 			default:
@@ -921,10 +965,10 @@ func dialogError(err error) error {
 	return err
 }
 
-// windowOptions 创建原生窗口配置
+// hostOptions 创建应用宿主及主窗口配置
 // 入参: dataDir 自定义浏览器数据目录
-// 返回: guigo.Options 窗口配置, error 配置错误
-func windowOptions(dataDir string) (guigo.Options, error) {
+// 返回: guigo.AppOptions 应用配置, guigo.WindowOptions 窗口配置, error 配置错误
+func hostOptions(dataDir string) (guigo.AppOptions, guigo.WindowOptions, error) {
 	appID := "ofdgo"
 	cacheName := appID
 	if runtime.GOOS == "windows" {
@@ -934,33 +978,36 @@ func windowOptions(dataDir string) (guigo.Options, error) {
 	if dataDir == "" {
 		cache, err := os.UserCacheDir()
 		if err != nil {
-			return guigo.Options{}, err
+			return guigo.AppOptions{}, guigo.WindowOptions{}, err
 		}
 		dataDir = filepath.Join(cache, cacheName)
 	}
 	dataDir, err := filepath.Abs(dataDir)
 	if err != nil {
-		return guigo.Options{}, err
+		return guigo.AppOptions{}, guigo.WindowOptions{}, err
 	}
 	icon, err := webuiassets.NativeFS.ReadFile("ofdgo.png")
 	if err != nil {
-		return guigo.Options{}, err
+		return guigo.AppOptions{}, guigo.WindowOptions{}, err
 	}
-	return guigo.Options{
-		AppID:          appID,
+	appOptions := guigo.AppOptions{
+		AppID:       appID,
+		UserDataDir: dataDir,
+		Icon:        icon,
+	}
+	winOptions := guigo.WindowOptions{
 		Title:          "OFDGo - OFD编辑器",
 		TitleBar:       guigo.TitleBarContent,
 		TitleBarColors: themeColors(guigo.SystemDark()),
 		WindowMaterial: guigo.WindowSolid,
-		Icon:           icon,
 		Width:          1440,
 		Height:         900,
 		MinWidth:       360,
 		MinHeight:      240,
 		Center:         true,
 		Maximized:      true,
-		UserDataDir:    dataDir,
-	}, nil
+	}
+	return appOptions, winOptions, nil
 }
 
 // get 查询缓存并在命中时刷新最近使用顺序
@@ -1743,6 +1790,18 @@ func (h *host) serveMemoryResource(w http.ResponseWriter, r *http.Request) bool 
 	return false
 }
 
+// waitWindow 等待主窗口句柄就绪并返回当前窗口
+// 返回: *guigo.Window 窗口句柄
+func (h *host) waitWindow() *guigo.Window {
+	if h.windowReady != nil {
+		<-h.windowReady
+	}
+	h.mu.Lock()
+	window := h.window
+	h.mu.Unlock()
+	return window
+}
+
 // emit 发送当前窗口事件
 // 入参: name 事件名称, value 事件数据
 func (h *host) emit(name string, value any) {
@@ -1753,9 +1812,7 @@ func (h *host) emit(name string, value any) {
 // 入参: name 事件名称, value 事件数据
 // 返回: error 投递错误
 func (h *host) emitError(name string, value any) error {
-	h.mu.Lock()
-	w := h.window
-	h.mu.Unlock()
+	w := h.waitWindow()
 	if w == nil {
 		return guigo.ErrClosed
 	}
@@ -1795,7 +1852,7 @@ func (h *host) sendPaths(names []string, event string) (bool, error) {
 }
 
 // receiveLaunch 接收已有进程转交的文件及激活请求
-// 入参: ctx 请求上下文, data 文件路径消息
+// 入参: ctx 请求Context, data 文件路径消息
 // 返回: error 接收错误
 func (h *host) receiveLaunch(ctx context.Context, data []byte) error {
 	var paths []string
@@ -1850,7 +1907,7 @@ func (h *host) flushLaunch() error {
 }
 
 // call 执行宿主协议并保留业务结果结构
-// 入参: ctx 调用上下文, name 方法名称, value 已解码参数
+// 入参: ctx 调用Context, name 方法名称, value 已解码参数
 // 返回: any 调用结果, error 执行错误
 func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 	args, ok := value.(map[string]any)
@@ -1860,14 +1917,49 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 	text := func(key string) string { value, _ := args[key].(string); return value }
 	flag := func(key string) bool { value, _ := args[key].(bool); return value }
 	switch name {
+	case "config.query":
+		return h.queryConfig(), nil
 	case "appearance":
-		return nil, h.setTheme(applicationTheme{Mode: text("mode"), Dark: flag("dark"), Material: text("material")})
+		return nil, h.setTheme(text("theme"), flag("dark"), text("material"))
+	case "compatibility":
+		var opacity int
+		switch v := args["stampOpacity"].(type) {
+		case float64:
+			opacity = int(v)
+		case int:
+			opacity = v
+		}
+		return h.setCompatibility(applicationCompatibility{
+			PathCase:        text("pathCase"),
+			ImageMask:       text("imageMask"),
+			StampBackground: text("stampBackground"),
+			StampOpacity:    opacity,
+		})
+	case "printer.query":
+		return h.queryVirtualPrinter(), nil
+	case "printer.update":
+		return h.updateVirtualPrinter(applicationVirtualPrinter{
+			Enabled:       flag("enabled"),
+			SaveMode:      text("saveMode"),
+			SaveDirectory: text("saveDirectory"),
+			ListenAddress: text("listenAddress"),
+		})
+	case "printer.install":
+		return h.installSystemPrinter()
+	case "printer.uninstall":
+		return h.uninstallSystemPrinter()
+	case "printer.directory":
+		return h.pickVirtualPrinterDirectory(ctx)
 	case "print.capabilities", "print.dialog", "print.printers", "print.query", "print.properties", "print":
-		h.mu.Lock()
-		window := h.window
-		h.mu.Unlock()
-		if window == nil {
-			return nil, fmt.Errorf("窗口尚未就绪")
+		if name == "print.printers" {
+			return guigo.ListPrinters(ctx)
+		}
+		var window *guigo.Window
+		if name != "print.query" {
+			window = h.waitWindow()
+			if window == nil {
+				return nil, fmt.Errorf("窗口尚未就绪")
+			}
 		}
 		if name == "print.capabilities" {
 			return window.PrintCapabilities(ctx)
@@ -1879,15 +1971,12 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 			}
 			return nil, dialogError(window.ShowPrintDialog(ctx, kind))
 		}
-		if name == "print.printers" {
-			return window.ListPrinters(ctx)
-		}
 		if name == "print.properties" {
-			printer := strings.TrimSpace(text("printer"))
-			if printer == "" || strings.ContainsRune(printer, 0) {
+			printerName := strings.TrimSpace(text("printer"))
+			if printerName == "" || strings.ContainsRune(printerName, 0) {
 				return nil, fmt.Errorf("打印机名称无效")
 			}
-			return nil, dialogError(window.ShowPrinterProperties(ctx, printer))
+			return nil, dialogError(window.ShowPrinterProperties(ctx, printerName))
 		}
 		data, err := json.Marshal(args)
 		if err != nil {
@@ -1897,7 +1986,7 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 		if err := json.Unmarshal(data, &options); err != nil {
 			return nil, err
 		}
-		profile, err := window.QueryPrinter(ctx, options)
+		profile, err := guigo.QueryPrinter(ctx, options)
 		if err != nil {
 			return nil, err
 		}
@@ -1915,14 +2004,10 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 			return nil, err
 		}
 		engine := webui.NewNativeEngine(func(token string) (io.ReaderAt, int64, error) { return h.files.resolveHolder(id, token) })
-		parallelism, cacheBytes := max(2, runtime.GOMAXPROCS(0)), int64(engineCacheMaxBytes)
-		if memory := conversionMemory; memory != nil {
-			available := memory()
-			cacheBytes = min(int64(engineCacheMaxBytes), max(64<<20, available/16))
-		}
+		parallelism, cacheBytes := max(2, runtime.GOMAXPROCS(0)), min(int64(engineCacheMaxBytes), max(int64(64<<20), conversionMemory()/16))
 		engine.RenderParallelism = parallelism
 		engine.ConversionPool = h.conversionPool
-		engine.Resources = h.resources
+		engine.Runtime = h.runtime
 		engine.OpenWriter = h.openWriter
 		engine.ReserveOutput = h.reserveOutput
 		engine.CleanupOutput = h.cleanupOutput
@@ -2014,10 +2099,22 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 			succeeded := result != nil && result["ok"] == true
 			finishCall(succeeded)
 			encoded := h.encode(page, result)
-			unchanged := false
+			skipped := false
 			if succeeded {
 				if data, ok := result["data"].(map[string]any); ok {
-					unchanged, _ = data["unchanged"].(bool)
+					unchanged, _ := data["unchanged"].(bool)
+					var writtenBytes int64
+					switch v := data["bytes"].(type) {
+					case int64:
+						writtenBytes = v
+					case int:
+						writtenBytes = int64(v)
+					case float64:
+						writtenBytes = int64(v)
+					case json.Number:
+						writtenBytes, _ = v.Int64()
+					}
+					skipped = unchanged && writtenBytes == 0
 				}
 			}
 			h.mu.Lock()
@@ -2030,7 +2127,7 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 				h.batchResults = make(map[string]any)
 			}
 			h.batchResults[key] = encoded
-			if succeeded && !unchanged && destID != "" && outputName != "" {
+			if succeeded && !skipped && destID != "" && outputName != "" {
 				if h.batchOutputs == nil {
 					h.batchOutputs = make(map[string]batchOutput)
 				}
@@ -2115,9 +2212,7 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 		}
 		return guigo.Result{Value: encoded, Discard: func() { h.discard(encoded) }}, nil
 	case "open", "save", "directory":
-		h.mu.Lock()
-		window := h.window
-		h.mu.Unlock()
+		window := h.waitWindow()
 		if window == nil {
 			return nil, fmt.Errorf("窗口尚未就绪")
 		}
@@ -2317,8 +2412,9 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 		h.fontOnce.Do(h.readFonts)
 		return h.fonts, nil
 	case "title":
+		window := h.waitWindow()
 		h.mu.Lock()
-		window, closing := h.window, h.closeAllowed
+		closing := h.closeAllowed
 		h.mu.Unlock()
 		if window == nil || closing {
 			return nil, nil
@@ -2328,9 +2424,7 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 		}
 		return nil, nil
 	case "window.info", "window.drag", "window.close":
-		h.mu.Lock()
-		window := h.window
-		h.mu.Unlock()
+		window := h.waitWindow()
 		if window == nil {
 			return nil, fmt.Errorf("窗口尚未就绪")
 		}
@@ -2397,7 +2491,7 @@ func (h *host) call(ctx context.Context, name string, value any) (any, error) {
 }
 
 // encodeRenderPage 对页面渲染结果执行零拷贝编码，图片与字体直连只读内存池，大SVG转为一次性自动释放流
-// 入参: ctx 页面上下文, engineID 会话标识, docToken 文档资源令牌, result 原生渲染结果
+// 入参: ctx 页面Context, engineID 会话标识, docToken 文档资源令牌, result 原生渲染结果
 // 返回: any 零拷贝编码后的渲染响应
 func (h *host) encodeRenderPage(ctx context.Context, engineID, docToken string, result map[string]any) any {
 	data, ok := result["data"].(map[string]any)
@@ -2442,7 +2536,7 @@ func (h *host) encodeRenderPage(ctx context.Context, engineID, docToken string, 
 }
 
 // encodeRenderImages 将渲染结果中的图片字节登记到只读文档内存池并返回直读地址
-// 入参: ctx 页面上下文, engineID 会话标识, docToken 文档资源令牌, value 图片列表
+// 入参: ctx 页面Context, engineID 会话标识, docToken 文档资源令牌, value 图片列表
 // 返回: any 零拷贝图片描述列表
 func (h *host) encodeRenderImages(ctx context.Context, engineID, docToken string, value any) any {
 	items, ok := value.([]any)
@@ -2481,7 +2575,7 @@ func (h *host) encodeRenderImages(ctx context.Context, engineID, docToken string
 }
 
 // encodeRenderFonts 将渲染结果中的字体字节登记到只读文档内存池并返回直读地址
-// 入参: ctx 页面上下文, engineID 会话标识, docToken 文档资源令牌, value 字体列表
+// 入参: ctx 页面Context, engineID 会话标识, docToken 文档资源令牌, value 字体列表
 // 返回: any 零拷贝字体描述列表
 func (h *host) encodeRenderFonts(ctx context.Context, engineID, docToken string, value any) any {
 	items, ok := value.([]any)
@@ -2529,7 +2623,7 @@ func (h *host) encodeRenderFonts(ctx context.Context, engineID, docToken string,
 }
 
 // encodeSVGFontData 将按需请求的字体字节登记到只读文档内存池并返回直读地址
-// 入参: ctx 页面上下文, engineID 会话标识, docToken 文档资源令牌, args 请求参数, result 原生响应
+// 入参: ctx 页面Context, engineID 会话标识, docToken 文档资源令牌, args 请求参数, result 原生响应
 // 返回: any 编码后的字体响应
 func (h *host) encodeSVGFontData(ctx context.Context, engineID, docToken string, args []any, result map[string]any) any {
 	data, ok := result["data"].(map[string]any)
@@ -2549,7 +2643,7 @@ func (h *host) encodeSVGFontData(ctx context.Context, engineID, docToken string,
 }
 
 // encode 将二进制输出登记为页面资源
-// 入参: ctx 页面上下文, value 原生调用结果
+// 入参: ctx 页面Context, value 原生调用结果
 // 返回: any 包含资源描述的调用结果
 func (h *host) encode(ctx context.Context, value any) any {
 	switch v := value.(type) {
@@ -2595,7 +2689,7 @@ func (h *host) discard(value any) {
 }
 
 // openWriter 将授权目标转换为原生事务写入器
-// 入参: ctx 调用上下文, value 目标句柄, name 输出文件名
+// 入参: ctx 调用Context, value 目标句柄, name 输出文件名
 // 返回: io.WriteCloser 事务写入器, error 创建错误
 func (h *host) openWriter(ctx context.Context, value any, name string) (io.WriteCloser, error) {
 	if err := ctx.Err(); err != nil {
@@ -2694,7 +2788,7 @@ func (s *fileStore) committedFile(id string) (map[string]any, error) {
 }
 
 // reserveOutput 为一次转换预留独立输出文件或目录
-// 入参: ctx 调用上下文, request 输出请求
+// 入参: ctx 调用Context, request 输出请求
 // 返回: webui.NativeOutputTarget 预留目标, error 创建错误
 func (h *host) reserveOutput(ctx context.Context, request webui.NativeOutputRequest) (webui.NativeOutputTarget, error) {
 	if err := ctx.Err(); err != nil {
@@ -2706,7 +2800,7 @@ func (h *host) reserveOutput(ctx context.Context, request webui.NativeOutputRequ
 }
 
 // cleanupOutput 回滚本次转换创建的输出入口
-// 入参: ctx 调用上下文, target 预留目标
+// 入参: ctx 调用Context, target 预留目标
 // 返回: error 清理错误
 func (h *host) cleanupOutput(ctx context.Context, target webui.NativeOutputTarget) error {
 	return h.files.remove(handleID(target.Destination), target.Name, true)
@@ -2758,7 +2852,7 @@ func (h *host) readFonts() {
 }
 
 // loadFont 按转换请求读取并缓存单个系统字体
-// 入参: ctx 调用上下文, name 字体别名对应的文件名
+// 入参: ctx 调用Context, name 字体别名对应的文件名
 // 返回: []byte 字体数据, error 读取错误
 func (h *host) loadFont(ctx context.Context, name string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
@@ -2823,12 +2917,17 @@ func (h *host) closeEngine(id string) error {
 			delete(h.batchResults, key)
 		}
 	}
-	for key := range h.batchOutputs {
+	var outputs []batchOutput
+	for key, output := range h.batchOutputs {
 		if strings.HasPrefix(key, id+"/") {
+			outputs = append(outputs, output)
 			delete(h.batchOutputs, key)
 		}
 	}
 	h.mu.Unlock()
+	for _, output := range outputs {
+		h.files.disown(output.destination, output.name)
+	}
 	for _, result := range results {
 		h.discard(result)
 	}
@@ -2849,6 +2948,7 @@ func (h *host) closeEngine(id string) error {
 
 // close 取消任务并释放当前窗口持有的会话
 func (h *host) close() {
+	h.stopVirtualPrinter()
 	h.launchMu.Lock()
 	h.launchClosed = true
 	h.launchMu.Unlock()
@@ -2880,8 +2980,8 @@ func (h *host) close() {
 	if h.svgStreams != nil {
 		h.svgStreams.close()
 	}
-	if h.resources != nil {
-		h.resources.Clear()
+	if h.runtime != nil {
+		h.runtime.Clear()
 	}
 	_ = h.files.close()
 }

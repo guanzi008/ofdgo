@@ -25,6 +25,7 @@
 - 三维处理：解析、材质、纹理、动画、渲染
 - 格式转换：互转、选页、并行、进度、打包
 - 打印输出：预览、双面、合印、小册、海报
+- 虚拟打印：独立、队列、弹窗、静默、并行
 - 引擎架构：解耦、后端、并发、缓存、预算
 - 应用交互：标签、链接、关联、拖放、复用
 
@@ -38,7 +39,7 @@ https://ofdgo.aite.me/#url=<URL编码后的文件地址>
 
 | 参数 | 必填 | 说明 |
 | --- | --- | --- |
-| `url` | 是 | 文件地址，支持OFD、PDF |
+| `url` | 是 | 文件地址，支持OFD、PDF、XPS、OpenXPS |
 | `name` | 否 | 文件名称，默认自动获取 |
 | `page` | 否 | 物理页码，默认1，超过总页数取末页 |
 
@@ -100,7 +101,7 @@ go build -o ofdgo_windows_amd64.exe -trimpath -ldflags "-H windowsgui -s -w -bui
 | --- | --- |
 | UOS 20 | amd64、arm64、loongarch64 |
 | AOSC OS | loongarch64 |
-| Deepin 25 | amd64、arm64、loong64 |
+| Deepin 23/25 | amd64、arm64、loong64 |
 | 麒麟 V10 | arm64、loongarch64 |
 
 下载对应的包后安装：
@@ -118,6 +119,32 @@ sudo apt install ./ofdgo_*_kylinv10_loongarch64.deb    # 麒麟 V10 龙芯
 ```
 
 安装后从应用菜单打开 OFDGo，或运行 `ofdgo 文件.ofd`。构建命令和包内文件见 [`debian/README.md`](debian/README.md)。
+
+# 虚拟打印
+基于IPP协议实现，打印输出OFD，默认：`http://127.0.0.1:8631/ipp/print`
+
+```batch
+set CGO_ENABLED=0
+
+:: 构建Linux arm64（aarch64）
+set GOOS=linux
+set GOARCH=arm64
+go build -o printer_linux_arm64 -trimpath -ldflags "-s -w -buildid=" ./cmd/printer
+
+:: 构建Linux amd64（x64/x86_64）
+set GOOS=linux
+set GOARCH=amd64
+go build -o printer_linux_amd64 -trimpath -ldflags "-s -w -buildid=" ./cmd/printer
+
+:: 构建Windows amd64（x64/x86_64）
+set GOOS=windows
+set GOARCH=amd64
+go build -o printer_windows_amd64.exe -trimpath -ldflags "-s -w -buildid=" ./cmd/printer
+```
+
+```shell
+./printer_linux_amd64 -listen 127.0.0.1:8631 -output ./output
+```
 
 # 安装引擎
 ```shell
@@ -234,10 +261,12 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer ofdFile.Close()
 	// 3. 转换文档
-	report, err := ofdgo.ConvertPDF(context.Background(), input, ofdFile, ofdgo.PDFImportOptions{})
+	report, err := ofdgo.Convert(context.Background(), input, ofdFile, ofdgo.ConvertOptions{OutputFormat: ofdgo.FormatOFD})
 	if err != nil {
+		log.Fatal(err)
+	}
+	if err := ofdFile.Close(); err != nil {
 		log.Fatal(err)
 	}
 	// 4. 查看警告
@@ -276,10 +305,12 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer pdfFile.Close()
 	// 3. 渲染PDF文件
 	renderer := ofdgo.NewRenderer(reader)
 	if err := renderer.RenderToMultiPagePDF(pdfFile); err != nil {
+		log.Fatal(err)
+	}
+	if err := pdfFile.Close(); err != nil {
 		log.Fatal(err)
 	}
 }

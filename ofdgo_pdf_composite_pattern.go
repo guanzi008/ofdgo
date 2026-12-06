@@ -47,6 +47,12 @@ type pdfDensePatternFold struct {
 	channels []uint8
 }
 
+// pdfShadingSourceKey 区分图案的使用几何及填充或描边
+type pdfShadingSourceKey struct {
+	pattern  *pdfgo.ShadingPattern
+	geometry pdfCompositeKey
+}
+
 // pdfCompositeOverPixel 对两个透明底合成像素执行标准源覆盖混合
 // 入参: dst 目标像素, src 源像素, components 颜色分量数
 func pdfCompositeOverPixel(dst *pdfCompositePixel, src pdfCompositePixel, components int) {
@@ -69,12 +75,6 @@ func pdfCompositeOverPixel(dst *pdfCompositePixel, src pdfCompositePixel, compon
 	if dst.Effect > dst.Shape {
 		dst.Effect = dst.Shape
 	}
-}
-
-// pdfShadingSourceKey 区分图案的使用几何及填充或描边
-type pdfShadingSourceKey struct {
-	pattern  *pdfgo.ShadingPattern
-	geometry pdfCompositeKey
 }
 
 // pdfCompositePatternCell 合并互不重叠单元的覆盖贡献，避免相邻抗锯齿边缘重复混合
@@ -1037,6 +1037,14 @@ func (c *pdfCompositor) shadingPattern(pattern *pdfgo.ShadingPattern, node pdfCo
 		return nil, err
 	}
 	defer c.releaseCoverage(coverage)
+	var imgSampler *pdfCompositeImageSampler
+	if nodes[0].image != nil {
+		imgSampler, err = c.prepareImageSampler(nodes[0].image, space)
+		if err != nil {
+			c.releasePixels(result)
+			return nil, err
+		}
+	}
 	step := 25.4 / c.importer.rasterDPI
 	for i := range result {
 		if i%pdfCompositeTileSize == 0 {
@@ -1050,9 +1058,9 @@ func (c *pdfCompositor) shadingPattern(pattern *pdfgo.ShadingPattern, node pdfCo
 			a := baseimage.AlphaAt(coverage, i%c.width, i/c.width)
 			shape = float64(a) / 65535
 		}
-		if nodes[0].image != nil && shape != 0 {
+		if imgSampler != nil && shape != 0 {
 			point := c.inverse.Apply(pdfgo.Point{X: c.box.X + (float64(i%c.width)+.5)*step, Y: c.box.Y + (float64(i/c.width)+.5)*step})
-			_, alpha, err := c.imageColor(nodes[0].image, point, space)
+			_, alpha, err := imgSampler.color(point)
 			if err != nil {
 				c.releasePixels(result)
 				return nil, err

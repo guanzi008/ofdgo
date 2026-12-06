@@ -152,17 +152,32 @@ func (r *Reader) versionFileDependencies(ctx context.Context, entry string, part
 // 返回: map[string]bool 全部依赖, map[string]bool 结构文件, error 读取、结构或取消错误
 func (r *Reader) versionDependencies(ctx context.Context, entry string, parts map[string][]byte, generated map[string]editorGeneratedReferences) (map[string]bool, map[string]bool, error) {
 	view := *r
+	var normParts map[string][]byte
 	if len(parts) != 0 {
 		view.files = maps.Clone(r.files)
 		if view.files == nil {
 			view.files = make(map[string][]byte, len(parts))
 		}
-		maps.Copy(view.files, parts)
+		normParts = make(map[string][]byte, len(parts))
+		for name, data := range parts {
+			actual := r.resolvePackagePath(name)
+			view.files[actual] = data
+			normParts[actual] = data
+		}
 	}
+	normGen := generated
+	if len(generated) != 0 {
+		normGen = make(map[string]editorGeneratedReferences, len(generated))
+		for name, known := range generated {
+			normGen[r.resolvePackagePath(name)] = known
+		}
+	}
+	entry = view.resolvePackagePath(entry)
 	used := map[string]bool{entry: true}
 	queued := map[string]bool{entry: true}
 	queue := []string{entry}
 	add := func(name string, kind int) {
+		name = view.resolvePackagePath(name)
 		used[name] = true
 		if kind == packageReferenceXML && !queued[name] {
 			queued[name] = true
@@ -175,7 +190,7 @@ func (r *Reader) versionDependencies(ctx context.Context, entry string, parts ma
 		}
 		name := queue[0]
 		queue = queue[1:]
-		if data, ok := parts[name]; ok && generated[name].stagedLeaf(data) {
+		if data, ok := normParts[name]; ok && normGen[name].stagedLeaf(data) {
 			continue
 		}
 		if err := view.documentFileReferences(ctx, name, false, add); err != nil {
@@ -190,13 +205,27 @@ func (r *Reader) versionDependencies(ctx context.Context, entry string, parts ma
 // 返回: *versionEditGraph 依赖图, error 读取、结构或取消错误
 func (r *Reader) versionEditGraph(ctx context.Context, entry string, parts map[string][]byte, generated map[string]editorGeneratedReferences) (*versionEditGraph, error) {
 	view := *r
+	var normParts map[string][]byte
 	if len(parts) != 0 {
 		view.files = maps.Clone(r.files)
 		if view.files == nil {
 			view.files = make(map[string][]byte, len(parts))
 		}
-		maps.Copy(view.files, parts)
+		normParts = make(map[string][]byte, len(parts))
+		for name, data := range parts {
+			actual := r.resolvePackagePath(name)
+			view.files[actual] = data
+			normParts[actual] = data
+		}
 	}
+	normGen := generated
+	if len(generated) != 0 {
+		normGen = make(map[string]editorGeneratedReferences, len(generated))
+		for name, known := range generated {
+			normGen[r.resolvePackagePath(name)] = known
+		}
+	}
+	entry = view.resolvePackagePath(entry)
 	graph := &versionEditGraph{files: make(map[string]*versionEditFile), used: make(map[string]bool)}
 	queue := []string{entry}
 	queued := map[string]bool{entry: true}
@@ -206,14 +235,15 @@ func (r *Reader) versionEditGraph(ctx context.Context, entry string, parts map[s
 		}
 		name := queue[0]
 		queue = queue[1:]
-		data, ok := parts[name]
-		if ok && generated[name].stagedLeaf(data) {
+		data, ok := normParts[name]
+		if ok && normGen[name].stagedLeaf(data) {
 			graph.files[name], graph.used[name] = &versionEditFile{}, true
 			continue
 		}
 		file := &versionEditFile{reader: &view, name: name, data: view.files[name]}
 		graph.files[name], graph.used[name] = file, true
 		add := func(target string, kind int) {
+			target = view.resolvePackagePath(target)
 			graph.used[target] = true
 			if kind == packageReferenceXML && !queued[target] {
 				queued[target] = true
@@ -221,7 +251,7 @@ func (r *Reader) versionEditGraph(ctx context.Context, entry string, parts map[s
 			}
 		}
 		record := func(node *editorXML, attribute, target string) {
-			file.links = append(file.links, versionEditLink{node: node, attribute: attribute, target: target})
+			file.links = append(file.links, versionEditLink{node: node, attribute: attribute, target: view.resolvePackagePath(target)})
 		}
 		if err := view.scanDocumentFileReferences(ctx, name, false, add, record, nil); err != nil {
 			return nil, err
@@ -279,6 +309,13 @@ func (r *Reader) packageVersioned() bool {
 // 入参: ctx 取消上下文, index 文档索引
 // 返回: map[string]bool 受保护文件路径, error 读取、结构或取消错误
 func (r *Reader) documentNonCurrentVersionFiles(ctx context.Context, index int) (map[string]bool, error) {
+	return r.documentInactiveVersionFiles(ctx, index, true)
+}
+
+// documentInactiveVersionFiles 汇总指定版本化文档的非活动版本与原始入口依赖
+// 入参: ctx 取消Context, index 文档索引, preserveAllOtherDoc 查询非当前文档时是否保护其全部版本
+// 返回: map[string]bool 受保护文件路径, error 读取、结构或取消错误
+func (r *Reader) documentInactiveVersionFiles(ctx context.Context, index int, preserveAllOtherDoc bool) (map[string]bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -303,14 +340,14 @@ func (r *Reader) documentNonCurrentVersionFiles(ctx context.Context, index int) 
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if !otherDoc && view.versionInfo != nil && version.ID == view.versionInfo.ID {
+		if (!otherDoc || !preserveAllOtherDoc) && view.versionInfo != nil && version.ID == view.versionInfo.ID {
 			continue
 		}
-		shared[version.Location] = true
+		shared[view.resolvePackagePath(version.Location)] = true
 		for _, file := range version.Files {
-			shared[file.Location] = true
+			shared[view.resolvePackagePath(file.Location)] = true
 		}
-		if version.DocRoot != "" && view.fileNames[version.DocRoot] {
+		if version.DocRoot != "" && view.hasPackageFile(version.DocRoot) {
 			deps, depErr := view.versionFileDependencies(ctx, version.DocRoot, nil, nil)
 			if depErr != nil {
 				if ctx.Err() != nil {
@@ -321,7 +358,7 @@ func (r *Reader) documentNonCurrentVersionFiles(ctx context.Context, index int) 
 			}
 		}
 	}
-	if (otherDoc || view.versionInfo != nil) && view.ofd.DocBody[index].DocRoot != "" {
+	if (otherDoc && preserveAllOtherDoc || view.versionInfo != nil) && view.ofd.DocBody[index].DocRoot != "" {
 		entry, err := versionFileLocation("OFD.xml", view.ofd.DocBody[index].DocRoot)
 		if err != nil {
 			return nil, err
@@ -339,6 +376,20 @@ func (r *Reader) documentNonCurrentVersionFiles(ctx context.Context, index int) 
 // 入参: ctx 取消上下文
 // 返回: map[string]bool 需要保留的文件, error 读取或取消错误
 func (r *Reader) versionPreservedFiles(ctx context.Context) (map[string]bool, error) {
+	return r.versionPreservedFilesMode(ctx, true)
+}
+
+// packageVersionPreservedFiles 汇总全包各文档非活动历史版本与原始入口依赖，供全包字体处理裁剪各文档活动版本独占字体
+// 入参: ctx 取消Context
+// 返回: map[string]bool 需要保留的文件, error 读取或取消错误
+func (r *Reader) packageVersionPreservedFiles(ctx context.Context) (map[string]bool, error) {
+	return r.versionPreservedFilesMode(ctx, false)
+}
+
+// versionPreservedFilesMode 按多文档保护模式汇总封面、签章与历史版本依赖
+// 入参: ctx 取消Context, preserveAllOtherDoc 是否将非当前文档的活动版本一并保护
+// 返回: map[string]bool 需要保留的文件, error 读取或取消错误
+func (r *Reader) versionPreservedFilesMode(ctx context.Context, preserveAllOtherDoc bool) (map[string]bool, error) {
 	shared := make(map[string]bool)
 	if r.documentRoot == "" && r.currentVersioned() {
 		if _, err := r.DocumentRootContext(ctx); err != nil {
@@ -360,13 +411,14 @@ func (r *Reader) versionPreservedFiles(ctx context.Context) (map[string]bool, er
 			if err != nil {
 				return nil, err
 			}
-			shared[name] = true
+			shared[r.resolvePackagePath(name)] = true
 		}
 	}
 	if r.versionInfo != nil {
 		if sigNode := body.child("Signatures"); sigNode != nil {
 			sigList, err := versionFileLocation("OFD.xml", editorImportText(data, sigNode))
 			if err == nil && sigList != "" {
+				sigList = r.resolvePackagePath(sigList)
 				listData, readErr := r.readFileViewContext(ctx, sigList)
 				if err := ctx.Err(); err != nil {
 					return nil, err
@@ -381,7 +433,7 @@ func (r *Reader) versionPreservedFiles(ctx context.Context) (map[string]bool, er
 						if err := ctx.Err(); err != nil {
 							return nil, err
 						}
-						sigPath := cleanPackagePath(resolveResourcePath(sigList, "", item.BaseLoc))
+						sigPath := r.resolvePackagePath(resolveResourcePath(sigList, "", item.BaseLoc))
 						if !validPackagePath(sigPath) {
 							continue
 						}
@@ -391,8 +443,12 @@ func (r *Reader) versionPreservedFiles(ctx context.Context) (map[string]bool, er
 							return nil, err
 						}
 						if sigErr == nil {
-							maps.Copy(shared, owned)
-							maps.Copy(shared, protected)
+							for name := range owned {
+								shared[r.resolvePackagePath(name)] = true
+							}
+							for name := range protected {
+								shared[r.resolvePackagePath(name)] = true
+							}
 							delete(shared, "")
 							delete(shared, ".")
 						}
@@ -417,7 +473,7 @@ func (r *Reader) versionPreservedFiles(ctx context.Context) (map[string]bool, er
 		if !r.ofd.DocBody[index].versioned {
 			continue
 		}
-		files, err := r.documentNonCurrentVersionFiles(ctx, index)
+		files, err := r.documentInactiveVersionFiles(ctx, index, preserveAllOtherDoc)
 		if err != nil {
 			return nil, err
 		}
@@ -444,7 +500,7 @@ func (r *Reader) versionResourceFiles(ctx context.Context, parts map[string][]by
 	selected := maps.Clone(files)
 	if r.versionInfo != nil {
 		for _, file := range r.versionInfo.Files {
-			files[file.Location] = true
+			files[r.resolvePackagePath(file.Location)] = true
 		}
 	}
 	var indexes []int
@@ -475,7 +531,7 @@ func (r *Reader) versionFileUnchanged(ctx context.Context, name string, data []b
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	name = cleanPackagePath(name)
+	name = r.resolvePackagePath(name)
 	if original, ok := r.files[name]; ok {
 		if len(original) != len(data) {
 			return false, nil
@@ -551,13 +607,28 @@ func (r *Reader) versionOutputChangesWithRemaps(ctx context.Context, changes map
 	if r.DocumentCount() == 1 && !r.currentVersioned() || len(changes) == 0 && len(removed) == 0 && len(remaps) == 0 {
 		return changes, ctx.Err()
 	}
-	parts := maps.Clone(changes)
-	if parts == nil {
-		parts = make(map[string][]byte)
+	parts := make(map[string][]byte, len(changes))
+	var rawGenerated map[string]editorGeneratedReferences
+	for rawName, data := range changes {
+		actual := r.resolvePackagePath(rawName)
+		parts[actual] = data
+		if len(generated) != 0 {
+			if known, ok := generated[actual]; ok {
+				if rawGenerated == nil {
+					rawGenerated = make(map[string]editorGeneratedReferences, len(generated))
+				}
+				rawGenerated[actual] = known
+			} else if known, ok := generated[rawName]; ok {
+				if rawGenerated == nil {
+					rawGenerated = make(map[string]editorGeneratedReferences, len(generated))
+				}
+				rawGenerated[actual] = known
+			}
+		}
 	}
 	var buffer []byte
 	for name, data := range parts {
-		if generated[name].stagedLeaf(data) {
+		if rawGenerated[name].stagedLeaf(data) {
 			continue
 		}
 		same, err := r.versionFileUnchanged(ctx, name, data, &buffer)
@@ -589,10 +660,11 @@ func (r *Reader) versionOutputChangesWithRemaps(ctx context.Context, changes map
 		}
 		maps.Copy(shared, otherFiles)
 	}
+	ofdPath := r.resolvePackagePath("OFD.xml")
 	if r.versionInfo == nil && len(removed) == 0 {
 		changed := false
 		for name := range parts {
-			if name != "OFD.xml" && shared[name] {
+			if !strings.EqualFold(name, "OFD.xml") && shared[name] {
 				changed = true
 				break
 			}
@@ -601,12 +673,18 @@ func (r *Reader) versionOutputChangesWithRemaps(ctx context.Context, changes map
 			return parts, ctx.Err()
 		}
 	}
-	graph, err := r.versionEditGraph(ctx, entry, parts, generated)
+	graph, err := r.versionEditGraph(ctx, entry, parts, rawGenerated)
 	if err != nil {
 		return nil, err
 	}
 	outputRemoved := removed
-	removed = maps.Clone(removed)
+	if len(removed) != 0 {
+		normRemoved := make(map[string]bool, len(removed))
+		for rawName := range removed {
+			normRemoved[r.resolvePackagePath(rawName)] = true
+		}
+		removed = normRemoved
+	}
 	for name := range removed {
 		if graph.used[name] {
 			delete(removed, name)
@@ -617,7 +695,18 @@ func (r *Reader) versionOutputChangesWithRemaps(ctx context.Context, changes map
 	owned := maps.Clone(graph.used)
 	if r.versionInfo != nil {
 		for _, file := range r.versionInfo.Files {
-			owned[file.Location] = true
+			owned[r.resolvePackagePath(file.Location)] = true
+		}
+	}
+	var normRemaps map[string]string
+	if len(remaps) != 0 {
+		normRemaps = make(map[string]string, len(remaps))
+		for source, target := range remaps {
+			cleanSource := r.resolvePackagePath(source)
+			cleanTarget := r.resolvePackagePath(target)
+			if validPackagePath(cleanSource) && validPackagePath(cleanTarget) {
+				normRemaps[cleanSource] = cleanTarget
+			}
 		}
 	}
 	paths := make(map[string]string)
@@ -632,7 +721,7 @@ func (r *Reader) versionOutputChangesWithRemaps(ctx context.Context, changes map
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if name != "OFD.xml" && shared[name] && owned[name] && remaps[name] == "" {
+		if !strings.EqualFold(name, "OFD.xml") && shared[name] && owned[name] && normRemaps[name] == "" {
 			allocate(name)
 		}
 	}
@@ -678,25 +767,21 @@ func (r *Reader) versionOutputChangesWithRemaps(ctx context.Context, changes map
 	if r.versionInfo != nil {
 		manifestPaths := paths
 		manifestUsed := graph.used
-		if len(remaps) != 0 {
+		if len(normRemaps) != 0 {
 			manifestPaths = maps.Clone(paths)
 			manifestUsed = maps.Clone(graph.used)
-			for source, target := range remaps {
-				cleanSource := cleanPackagePath(source)
-				cleanTarget := cleanPackagePath(target)
-				if validPackagePath(cleanSource) && validPackagePath(cleanTarget) {
-					manifestPaths[cleanSource] = cleanTarget
-					manifestUsed[cleanTarget] = true
-				}
+			for cleanSource, cleanTarget := range normRemaps {
+				manifestPaths[cleanSource] = cleanTarget
+				manifestUsed[cleanTarget] = true
 			}
 		}
 		if err := r.versionManifest(ctx, parts, manifestPaths, manifestUsed, shared, removed); err != nil {
 			return nil, err
 		}
-	} else if target := paths[entry]; target != "" {
-		data, ok := parts["OFD.xml"]
+	} else if target := paths[r.resolvePackagePath(entry)]; target != "" {
+		data, ok := parts[ofdPath]
 		if !ok {
-			data, err = r.readFileViewContext(ctx, "OFD.xml")
+			data, err = r.readFileViewContext(ctx, ofdPath)
 			if err != nil {
 				return nil, err
 			}
@@ -706,7 +791,7 @@ func (r *Reader) versionOutputChangesWithRemaps(ctx context.Context, changes map
 			return nil, err
 		}
 		node := root.childAt("DocBody", r.documentIndex).child("DocRoot")
-		parts["OFD.xml"] = editorPatchXML(data, []editorXMLPatch{editorXMLContent(data, node, editorFontXMLText("/"+target))})
+		parts[ofdPath] = editorPatchXML(data, []editorXMLPatch{editorXMLContent(data, node, editorFontXMLText("/"+target))})
 	}
 	retainedShared := shared
 	if len(removed) != 0 && len(otherIndexes) != 0 && len(parts) != 0 {
@@ -735,15 +820,24 @@ func (r *Reader) versionOutputChangesWithRemaps(ctx context.Context, changes map
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	for name := range outputRemoved {
-		if _, ok := removed[name]; !ok {
-			delete(outputRemoved, name)
+	for rawName := range outputRemoved {
+		if !removed[r.resolvePackagePath(rawName)] {
+			delete(outputRemoved, rawName)
 		}
 	}
-	for source, target := range paths {
-		if known := generated[source]; known.stagedLeaf(parts[target]) {
-			generated[target] = known
-			delete(generated, source)
+	if len(generated) != 0 {
+		for rawName := range maps.Clone(generated) {
+			actual := r.resolvePackagePath(rawName)
+			if actual != rawName && validPackagePath(actual) {
+				generated[actual] = generated[rawName]
+				delete(generated, rawName)
+			}
+		}
+		for source, target := range paths {
+			if known := generated[source]; known.stagedLeaf(parts[target]) {
+				generated[target] = known
+				delete(generated, source)
+			}
 		}
 	}
 	return parts, nil
@@ -778,6 +872,7 @@ func (r *Reader) versionManifest(ctx context.Context, parts map[string][]byte, p
 		if err != nil {
 			return err
 		}
+		name = r.resolvePackagePath(name)
 		if removed[name] {
 			patches = append(patches, editorXMLPatch{start: node.start, end: node.end})
 			continue
@@ -815,19 +910,20 @@ func (r *Reader) versionManifest(ctx context.Context, parts map[string][]byte, p
 	if len(added) != 0 {
 		patches = append(patches, editorXMLPatch{list.close, list.close, added})
 	}
-	if target := paths[version.DocRoot]; target != "" {
+	if target := paths[r.resolvePackagePath(version.DocRoot)]; target != "" {
 		patches = append(patches, editorXMLContent(data, root.child("DocRoot"), editorFontXMLText("/"+target)))
 	}
 	updated := editorPatchXML(data, patches)
 	if bytes.Equal(updated, data) {
 		return nil
 	}
-	name := version.Location
+	name := r.resolvePackagePath(version.Location)
 	if shared[name] {
 		name = packageAvailableName(r, parts, name)
-		entry, ok := parts["OFD.xml"]
+		ofdPath := r.resolvePackagePath("OFD.xml")
+		entry, ok := parts[ofdPath]
 		if !ok {
-			entry, err = r.readFileViewContext(ctx, "OFD.xml")
+			entry, err = r.readFileViewContext(ctx, ofdPath)
 			if err != nil {
 				return err
 			}
@@ -842,7 +938,7 @@ func (r *Reader) versionManifest(ctx context.Context, parts map[string][]byte, p
 				if err != nil {
 					return err
 				}
-				parts["OFD.xml"] = editorPatchXML(entry, []editorXMLPatch{{node.start, node.end, fragment}})
+				parts[ofdPath] = editorPatchXML(entry, []editorXMLPatch{{node.start, node.end, fragment}})
 				break
 			}
 		}

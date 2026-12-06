@@ -49,13 +49,13 @@ type ResourceSummary struct {
 	ReferenceCount int `json:"referenceCount"`
 }
 
-// ResourceReference 记录资源引用所在的XML及字段，Page为零基页码，非页面或多实例文件为-1
+// ResourceReference 记录资源引用所在的XML及字段，PageIndex为零基页码，非页面或多实例文件为-1
 // Object为最近的图元标识，模板、注解、图案和复合资源通过File区分，不推断其页面实例数
 type ResourceReference struct {
-	File   string `json:"file"`
-	Page   int    `json:"page"`
-	Object string `json:"object"`
-	Role   string `json:"role"`
+	File      string `json:"file"`
+	PageIndex int    `json:"pageIndex"`
+	Object    string `json:"object"`
+	Role      string `json:"role"`
 }
 
 // ResourceLocation 保存资源引用的页面实例范围，Page从1开始，Bounds单位为毫米
@@ -118,7 +118,7 @@ func scanResourcePage(ctx context.Context, file *editorFontXML, pages map[string
 	add := func(role, value, object, elem string) {
 		if value != "" {
 			localRefs = append(localRefs, rawResourceRef{
-				ref:   ResourceReference{File: file.name, Page: page, Object: object, Role: role},
+				ref:   ResourceReference{File: file.name, PageIndex: page, Object: object, Role: role},
 				elem:  elem,
 				value: value,
 			})
@@ -154,7 +154,7 @@ func scanResourcePage(ctx context.Context, file *editorFontXML, pages map[string
 				}
 				seen = true
 			}
-			if classifyOFDNamespace(token.Name.Space) == ofdXMLUnknown || slices.Contains([]string{"Attachments", "Signatures", "CustomTags", "Extensions", "ExtendData", "Data"}, token.Name.Local) {
+			if classifyOFDNamespace(token.Name.Space) == ofdXMLUnknown || slices.Contains([]string{"Annotations", "PageAnnot", "Attachments", "Signatures", "CustomTags", "Extensions", "ExtendData", "Data"}, token.Name.Local) {
 				return false, false, nil, nil
 			}
 			for _, attr := range token.Attr {
@@ -188,12 +188,10 @@ func scanResourcePage(ctx context.Context, file *editorFontXML, pages map[string
 			}
 			value := ""
 			switch frame.name {
-			case "PublicRes", "DocumentRes", "PageRes", "Annotations":
+			case "PublicRes", "DocumentRes", "PageRes":
 				frame.link = true
 			case "Page", "TemplatePage", "CompositeGraphicUnit":
 				value = node.attr("BaseLoc")
-			case "PageAnnot":
-				value = node.attr("FileLoc")
 			case "DrawParam":
 				value = node.attr("Link")
 			}
@@ -666,7 +664,7 @@ func (r *Renderer) ResourceLocations(ctx context.Context, kind, id string, refer
 	}
 	var result []ResourceLocation
 	for page := range doc.Pages.Page {
-		if ref.Page >= 0 && ref.Page != page || !hasObjectWanted {
+		if ref.PageIndex >= 0 && ref.PageIndex != page || !hasObjectWanted {
 			continue
 		}
 		content, err := r.reader.PageContentByIndexContext(ctx, page)
@@ -1052,7 +1050,7 @@ func (r *Reader) resourceCatalogMode(ctx context.Context, retain bool) (*resourc
 			add := func(role, value string) {
 				if value != "" {
 					rawRefs = append(rawRefs, rawResourceRef{
-						ref:   ResourceReference{File: name, Page: page, Object: object, Role: role},
+						ref:   ResourceReference{File: name, PageIndex: page, Object: object, Role: role},
 						elem:  node.name.Local,
 						value: value,
 					})
@@ -1190,11 +1188,12 @@ func (r *Reader) resourceCatalogMode(ctx context.Context, retain bool) (*resourc
 			return cmp.Compare(a.File, b.File)
 		})
 		if item.File != "" {
-			if data, ok := r.files[cleanPackagePath(item.File)]; ok {
+			actual := r.resolvePackagePath(item.File)
+			if data, ok := r.files[actual]; ok {
 				item.Size = uint64(len(data))
-			} else if file, ok := r.packageFile(item.File); ok {
+			} else if file, ok := r.packageFile(actual); ok {
 				item.Size = file.UncompressedSize64
-			} else if size, ok := r.encryptedSource().size(item.File); ok {
+			} else if size, ok := r.encryptedSource().size(actual); ok {
 				item.Size = size
 			} else {
 				item.Missing = true
