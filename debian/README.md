@@ -23,3 +23,7 @@ UOS 20 的 amd64 和 ARM64 包使用 glibc 2.28 构建，也可在对应架构�
 麒麟 ARM64 包默认使用软件合成，避免部分驱动下的启动白屏。需要启用合成时可运行 `WEBKIT_DISABLE_COMPOSITING_MODE=0 ofdgo`。
 
 包内安装 `/usr/bin/ofdgo`、桌面入口、图标及 OFD 文件类型。`Maintainer` 是这个分支的维护者，原作者和许可见包内 `copyright`、`NOTICE` 和 `LICENSE`。
+
+Linux 虚拟打印依赖本机 CUPS。在「系统设置 → 虚拟打印」开启服务后，点「添加」注册 OFDGo 打印队列。需要管理员权限时，系统会弹出授权窗口。
+
+文档打印窗口可选择 CUPS 中已安装的打印机，也可打开系统打印窗口。

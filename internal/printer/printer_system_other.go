@@ -12,27 +12,27 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build (!js || !wasm) && !windows
+//go:build (!js || !wasm) && !windows && (!linux || android)
 
 package printer
 
 import "errors"
 
-// QuerySystemPrinter 返回非Windows平台的系统打印队列状态（不支持自动安装）
+// QuerySystemPrinter 返回未适配平台的系统打印队列状态（不支持自动安装）
 // 入参: targetURL 期望绑定的IPP服务地址
 // 返回: SystemStatus 系统打印队列状态
 func QuerySystemPrinter(targetURL string) SystemStatus {
 	return SystemStatus{}
 }
 
-// InstallSystemPrinter 在非Windows平台返回不支持错误
+// InstallSystemPrinter 在未适配平台返回不支持错误
 // 入参: targetURL 期望绑定的IPP服务地址
 // 返回: error 不支持错误
 func InstallSystemPrinter(targetURL string) error {
 	return errors.New("当前系统不支持自动添加虚拟打印机")
 }
 
-// UninstallSystemPrinter 在非Windows平台返回不支持错误
+// UninstallSystemPrinter 在未适配平台返回不支持错误
 // 返回: error 不支持错误
 func UninstallSystemPrinter() error {
 	return errors.New("当前系统不支持自动移除虚拟打印机")

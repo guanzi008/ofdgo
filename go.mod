@@ -24,4 +24,4 @@ require (
 	golang.org/x/crypto v0.59.0 // indirect
 )
 
-replace github.com/xiaoqidun/guigo => github.com/guanzi008/guigo v0.0.0-20261206110943-7fa77c1cf138
+replace github.com/xiaoqidun/guigo => github.com/guanzi008/guigo v0.0.0-20261207053800-c17c9f2be998

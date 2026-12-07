@@ -1,5 +1,7 @@
 :root {
 	color-scheme: light;
+	-webkit-text-size-adjust: 100%;
+	text-size-adjust: 100%;
 	font-family: "Segoe UI", "Microsoft YaHei", Arial, sans-serif;
 	background: var(--base);
 	color: var(--text);
@@ -736,7 +738,7 @@ a:focus-visible {
 	overflow-y: auto;
 	overflow-x: hidden;
 	overscroll-behavior: contain;
-	font-size: 14px;
+	font-size: 13px;
 	border-radius: var(--radius-control);
 }
 
@@ -1210,6 +1212,7 @@ button:not(:disabled):hover {
 }
 
 .form-dialog {
+	--control-height: max(28px, calc(1.4em + 10px));
 	inset: 0;
 	width: 320px;
 	max-width: calc(100% - 24px);
@@ -1222,7 +1225,8 @@ button:not(:disabled):hover {
 	background: var(--popup-fill);
 	color: var(--text);
 	box-shadow: var(--shadow-soft);
-	font-size: 14px;
+	font-size: 13px;
+	line-height: 1.4;
 }
 
 .form-dialog::backdrop {
@@ -1546,7 +1550,7 @@ button:not(:disabled):hover {
 }
 
 @media (max-width: 700px) {
-	.convert-dialog { --control-height: 36px; }
+	.convert-dialog { --control-height: max(36px, calc(1.4em + 10px)); }
 	.convert-dialog > form {
 		display: flex;
 		flex-direction: column;
@@ -1906,7 +1910,8 @@ button:not(:disabled):hover {
 	display: flex;
 	align-items: center;
 	justify-content: center;
-	height: var(--control-height);
+	min-height: var(--control-height);
+	padding: 3px 6px;
 	border: 1px solid var(--line);
 	background: var(--control-fill);
 }
@@ -1978,6 +1983,21 @@ button:not(:disabled):hover {
 	border-radius: var(--radius-control);
 	background: var(--control-fill);
 	color: var(--text);
+}
+
+.form-dialog input,
+.form-dialog select,
+.form-dialog textarea,
+.form-dialog button {
+	font-size: inherit;
+	line-height: 1.4;
+}
+
+.form-dialog .form-select > span {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
 }
 
 .form-select select {

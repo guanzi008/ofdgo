@@ -6,6 +6,7 @@ Priority: optional
 Architecture: @ARCH@
 Maintainer: guanzi008 <245205080@qq.com>
 Depends: @DEPENDS@
+Recommends: cups
 Homepage: https://github.com/guanzi008/ofdgo
 Description: OFD and PDF document viewer and editor
  Native desktop application based on OFDGo and GUIGo.

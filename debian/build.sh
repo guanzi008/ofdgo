@@ -86,7 +86,7 @@ build_tags=guigo_gtk3
 if [ "$target:$arch" = kylinv10:arm64 ]; then
     build_tags="$build_tags,ofdgo_kylin"
 fi
-package_version="$version+$target.${OFDGO_PACKAGE_REVISION:-2}"
+package_version="$version+$target.${OFDGO_PACKAGE_REVISION:-3}"
 output_dir=${OFDGO_DIST_DIR:-"$repo/dist"}
 output="$output_dir/ofdgo_${version}_${target}_${arch}.deb"
 stage=$(mktemp -d "${TMPDIR:-/tmp}/ofdgo-deb.XXXXXXXX")
