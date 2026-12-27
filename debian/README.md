@@ -5,13 +5,13 @@
 | 系统 | 构建命令 | Go |
 | --- | --- | --- |
 | UOS 20 龙芯版 | `./scripts/build-uos20-loongarch64.sh` | 龙芯社区 Go 1.26.4 |
-| UOS 20 ARM64 | `./scripts/build-uos20-arm64.sh` | Go 1.26.4 或更新版 |
+| UOS 20 ARM64 | `./scripts/build-uos20-arm64.sh` | Go 1.27.3 |
 | UOS 20 amd64 | `./scripts/build-uos20-amd64.sh` | Go 1.26.4 或更新版 |
 | AOSC OS 龙芯版 | `./scripts/build-aosc-loongarch64.sh` | AOSC OS 的 Go |
 | Deepin 25 龙芯版 | `./scripts/build-deepin25-loong64.sh` | Go 1.26.4 或更新版 |
-| Deepin 25 ARM64 | `./scripts/build-deepin25-arm64.sh` | Go 1.26.4 或更新版 |
+| Deepin 25 ARM64 | `./scripts/build-deepin25-arm64.sh` | Go 1.27.3 |
 | Deepin 25 amd64 | `./scripts/build-deepin25-amd64.sh` | Go 1.26.4 或更新版 |
-| 麒麟 V10 ARM64 | `./scripts/build-kylinv10-arm64.sh` | Go 1.26.4 或更新版 |
+| 麒麟 V10 ARM64 | `./scripts/build-kylinv10-arm64.sh` | Go 1.27.3 |
 | 麒麟 V10 龙芯版 | `./scripts/build-kylinv10-loongarch64.sh` | 龙芯社区 Go 1.26.4 |
 
 构建前安装 `gcc`、`pkg-config`、`libgtk-3-dev`（AOSC OS 包名为 `gtk-3`）和 `git`。构建脚本会核对系统、架构，并把依赖写入 deb。上游版本记在 `debian/upstream-version`，同步源码时一起更新；用 `OFDGO_BUILD_VERSION` 可以指定发布版本。`OFDGO_DIST_DIR` 可以指定输出目录。
