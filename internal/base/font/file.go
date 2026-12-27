@@ -20,6 +20,9 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
+	"os"
+	"path/filepath"
 	"strings"
 	"unicode/utf8"
 )
@@ -232,27 +235,106 @@ func ReadLocalizedFacesAt(reader io.ReaderAt, size int64, platform, language uin
 // 入参: data OpenType数据, index 零起始字体索引
 // 返回: []byte 独立字体数据, error 格式或索引错误
 func ExtractFace(data []byte, index int) ([]byte, error) {
-	var err error
+	return extractFace(data, index, true)
+}
+
+// ExtractFaceImmutable 提取调用方保证只读不可变字节中的单字体或集合项，未改写表时免克隆直返
+// 入参: data 只读OpenType数据, index 零起始字体索引
+// 返回: []byte 只读字体数据, error 格式或索引错误
+func ExtractFaceImmutable(data []byte, index int) ([]byte, error) {
+	return extractFace(data, index, false)
+}
+
+// extractFace 按指定隔离策略提取单字体或集合项并规范字符映射
+// 入参: data OpenType数据, index 零起始字体索引, cloneUnchanged 未修改时是否克隆副本
+// 返回: []byte 字体数据, error 格式或索引错误
+func extractFace(data []byte, index int, cloneUnchanged bool) ([]byte, error) {
 	if bytes.HasPrefix(data, []byte("ttcf")) {
+		var err error
 		data, err = ExtractCollectionFont(data, index)
 		if err != nil {
 			return nil, err
 		}
 		index = 0
+		cloneUnchanged = false
 	}
-	tables, err := FileTables(data, index)
+	return normalizeFaceCmap(data, index, cloneUnchanged)
+}
+
+// FileFaceFingerprint 仅读取磁盘字体文件表目录并计算域分离元数据指纹，免除大字体全量SHA-256
+// 入参: path 字体文件路径, index 零起始字体索引
+// 返回: [32]byte 域分离元数据指纹, int64 文件大小, int64 修改时间纳秒, error 打开或格式错误
+func FileFaceFingerprint(path string, index int) ([32]byte, int64, int64, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return [32]byte{}, 0, 0, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return [32]byte{}, 0, 0, err
+	}
+	if !info.Mode().IsRegular() {
+		return [32]byte{}, 0, 0, fmt.Errorf("non-regular font file")
+	}
+	_, rawDir, _, err := readFaceDirectoryRawAt(file, info.Size(), index)
+	if err != nil {
+		return [32]byte{}, 0, 0, err
+	}
+	modTime := info.ModTime().UnixNano()
+	return faceDirectoryFingerprint(filepath.Clean(path), info.Size(), modTime, index, rawDir), info.Size(), modTime, nil
+}
+
+// ExtractFaceFile 按文件路径与索引通过io.ReaderAt局部提取单字体或集合项并规范字符映射，避免大集合整文件读盘
+// 入参: path 字体文件路径, index 零起始字体索引
+// 返回: []byte 独立字体数据, error 打开、格式或索引错误
+func ExtractFaceFile(path string, index int) ([]byte, error) {
+	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
-	cmap, err := normalizeCmap(tables["cmap"])
+	defer file.Close()
+	info, err := file.Stat()
 	if err != nil {
 		return nil, err
 	}
-	if !bytes.Equal(cmap, tables["cmap"]) {
-		tables["cmap"] = cmap
-		return SerializeOTF(tables)
+	return ExtractFaceAt(file, info.Size(), index)
+}
+
+// ExtractFaceAt 通过io.ReaderAt局部提取单字体或集合项并规范字符映射，避免大集合整文件读盘
+// 入参: reader 随机读取流, size 文件总字节数, index 零起始字体索引
+// 返回: []byte 独立字体数据, error 读取、格式或索引错误
+func ExtractFaceAt(reader io.ReaderAt, size int64, index int) ([]byte, error) {
+	if reader == nil || size < 12 {
+		return nil, fmt.Errorf("invalid font header")
 	}
-	return bytes.Clone(data), nil
+	var sig [4]byte
+	if err := readAtFull(reader, sig[:], 0); err != nil {
+		return nil, err
+	}
+	var data []byte
+	var err error
+	if string(sig[:]) == "ttcf" {
+		data, err = ExtractCollectionFontAt(reader, size, index)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		if string(sig[:]) != "\x00\x01\x00\x00" && string(sig[:]) != "OTTO" && string(sig[:]) != "true" {
+			return nil, fmt.Errorf("invalid OpenType header")
+		}
+		if index != 0 {
+			return nil, fmt.Errorf("invalid font index %d", index)
+		}
+		if uint64(size) > math.MaxUint32 || size > int64(math.MaxInt) {
+			return nil, fmt.Errorf("font table data too large")
+		}
+		data = make([]byte, int(size))
+		if err := readAtFull(reader, data, 0); err != nil {
+			return nil, err
+		}
+	}
+	return normalizeFaceCmap(data, 0, false)
 }
 
 // MissingGlyphs 检查独立字体的字符覆盖，忽略段落换行并按首次出现顺序去重
@@ -266,7 +348,7 @@ func MissingGlyphs(data []byte, text string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	sfnt, err := ParseSFNT(data)
+	sfnt, err := ParseSFNTCached(data)
 	if err != nil {
 		return "", err
 	}
@@ -325,6 +407,28 @@ func faceInfoLanguage(data []byte, index int, platform, language uint16) Face {
 		style = localized(17)
 	}
 	return Face{Index: index, FullName: localized(4, 6, 16, 1), Family: localized(16, 1), Style: localized(17, 2), PostScriptName: name(6), Names: fontNamesFromValues(records, values), MenuFamily: family, MenuStyle: style, FamilyKey: key}
+}
+
+// normalizeFaceCmap 规范独立字体数据的字符映射表，未变更时按需克隆以避免共享调用方切片
+// 入参: data 独立字体数据, index 零起始字体索引, cloneUnchanged 未修改时是否返回独立副本
+// 返回: []byte 规范后的字体数据, error 解析或序列化错误
+func normalizeFaceCmap(data []byte, index int, cloneUnchanged bool) ([]byte, error) {
+	tables, err := FileTables(data, index)
+	if err != nil {
+		return nil, err
+	}
+	cmap, err := normalizeCmap(tables["cmap"])
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.Equal(cmap, tables["cmap"]) {
+		tables["cmap"] = cmap
+		return SerializeOTF(tables)
+	}
+	if cloneUnchanged {
+		return bytes.Clone(data), nil
+	}
+	return data, nil
 }
 
 // readAtFull 从随机读取流读取完整缓冲区，允许末尾恰好返回EOF

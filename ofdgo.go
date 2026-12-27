@@ -16,8 +16,8 @@
 package ofdgo
 
 import (
-	"archive/zip"
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -26,7 +26,11 @@ import (
 	"io/fs"
 	"os"
 	"runtime"
+	"slices"
+	"strconv"
+	"strings"
 	"sync"
+	"sync/atomic"
 
 	basefile "github.com/xiaoqidun/ofdgo/internal/base/file"
 )
@@ -34,17 +38,24 @@ import (
 // ErrSameFile 表示输出流指向当前正在读取的输入文件
 var ErrSameFile = errors.New("output refers to the active input file")
 
+// inputMemReader 封装纯内存只读随机读取器，供无锁原子快路读取
+type inputMemReader struct {
+	reader io.ReaderAt
+}
+
 // Input 统一文件、内存及顺序流的随机读取，可并发读取和关闭，不可复制
 // 调用方应在阅读、编辑及转换结束后调用Close，借入的数据需在此期间保持不变
 // 借入的随机读取器应支持并发ReadAt，Close不会关闭调用方传入的读取器
 type Input struct {
-	mu     sync.RWMutex
-	reader io.ReaderAt
-	size   int64
-	path   string
-	file   *os.File
-	info   os.FileInfo
-	temp   bool
+	mem      atomic.Pointer[inputMemReader]
+	mu       sync.RWMutex
+	reader   io.ReaderAt
+	size     int64
+	path     string
+	file     *os.File
+	info     os.FileInfo
+	temp     bool
+	readPool *inputReadPool
 }
 
 // InputOptions 设置顺序输入的缓存及大小限制，单位为字节
@@ -56,6 +67,23 @@ type InputOptions struct {
 	MemoryLimit int64
 	MaxSize     int64
 	TempDir     string
+}
+
+// CompatibilityOptions 配置非标准OFD文件的兼容选项，零值严格遵循GB/T 33190标准
+// IgnorePathCase在精确路径未命中且忽略大小写匹配唯一时回退至实际包内路径
+// RelaxImageMask放宽图像蒙版的尺寸一致性与格式限制
+// TransparentStampBackground将印章的白色背景转换为透明
+// StampOpacity设置印章整体不透明度百分比(1至100)，0或100保持原始不透明度
+type CompatibilityOptions struct {
+	IgnorePathCase             bool `json:"ignorePathCase,omitempty"`
+	RelaxImageMask             bool `json:"relaxImageMask,omitempty"`
+	TransparentStampBackground bool `json:"transparentStampBackground,omitempty"`
+	StampOpacity               int  `json:"stampOpacity,omitempty"`
+}
+
+// multiCloser 顺序关闭多个关联资源并聚合全部关闭错误
+type multiCloser struct {
+	closers []io.Closer
 }
 
 // OpenFile 打开文件输入，不复制文件内容，Close释放文件句柄
@@ -88,6 +116,7 @@ func OpenFile(ctx context.Context, path string, options InputOptions) (*Input, e
 		input.Close()
 		return nil, err
 	}
+	input.initReadPool()
 	return input, nil
 }
 
@@ -159,7 +188,7 @@ func ReadInput(ctx context.Context, reader io.Reader, options InputOptions) (*In
 	limit := options.MemoryLimit
 	if limit == 0 {
 		limit = 8 << 20
-		if runtime.GOOS == "js" {
+		if runtime.GOARCH == "wasm" {
 			limit = -1
 		}
 	}
@@ -224,9 +253,12 @@ func ReadInput(ctx context.Context, reader io.Reader, options InputOptions) (*In
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	input.reader = bytes.NewReader(memory.Bytes())
 	if input.file != nil {
 		input.reader = input.file
+	} else {
+		memReader := bytes.NewReader(memory.Bytes())
+		input.reader = memReader
+		input.mem.Store(&inputMemReader{reader: memReader})
 	}
 	success = true
 	return input, nil
@@ -253,19 +285,79 @@ func NewReaderContext(ctx context.Context, input *Input, options ...ReaderOption
 	if input == nil {
 		return nil, fmt.Errorf("missing input")
 	}
-	zr, err := zip.NewReader(input, input.Size())
+	fz, err := newFastZipReaderContext(ctx, input, input.Size())
 	if err != nil {
 		return nil, err
 	}
 	reader := &Reader{
 		path:       input.path,
-		zip:        zr,
+		fastZip:    fz,
 		sourceFile: input.info,
 	}
 	if err := reader.openContext(ctx, options); err != nil {
 		return nil, err
 	}
 	return reader, nil
+}
+
+// OpenFileReader 直接从本地文件路径打开OFD阅读器，调用Close时自动关闭底层文件句柄
+// 入参: path 文件路径, options 阅读选项
+// 返回: *Reader 阅读器实例, error 打开或解析错误
+func OpenFileReader(path string, options ...ReaderOption) (*Reader, error) {
+	return OpenFileReaderContext(context.Background(), path, options...)
+}
+
+// OpenFileReaderContext 按取消上下文直接从本地文件路径打开OFD阅读器，调用Close时自动关闭底层文件句柄
+// 入参: ctx 取消上下文，nil使用后台上下文, path 文件路径, options 阅读选项
+// 返回: *Reader 阅读器实例, error 打开、解析或取消错误
+func OpenFileReaderContext(ctx context.Context, path string, options ...ReaderOption) (*Reader, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	input, err := OpenFile(ctx, path, InputOptions{})
+	if err != nil {
+		return nil, err
+	}
+	var merged []ReaderOption
+	merged = append(merged, options...)
+	var probe readerOptions
+	for _, option := range options {
+		if option != nil {
+			option(&probe)
+		}
+	}
+	for i := range probe.credentials {
+		clear(probe.credentials[i].Password)
+	}
+	if probe.closer != nil {
+		merged = append(merged, WithCloser(multiCloser{closers: []io.Closer{probe.closer, input}}))
+	} else {
+		merged = append(merged, WithCloser(input))
+	}
+	reader, err := NewReaderContext(ctx, input, merged...)
+	if err != nil {
+		_ = input.Close()
+		return nil, err
+	}
+	return reader, nil
+}
+
+// OpenBytes 直接从内存字节切片打开OFD阅读器，数据在阅读器使用期间不得被调用方原地修改
+// 入参: data OFD字节数据, options 阅读选项
+// 返回: *Reader 阅读器实例, error 解析错误
+func OpenBytes(data []byte, options ...ReaderOption) (*Reader, error) {
+	return OpenBytesContext(context.Background(), data, options...)
+}
+
+// OpenBytesContext 按取消上下文直接从内存字节切片打开OFD阅读器，数据在阅读器使用期间不得被调用方原地修改
+// 入参: ctx 取消上下文，nil使用后台上下文, data OFD字节数据, options 阅读选项
+// 返回: *Reader 阅读器实例, error 解析或取消错误
+func OpenBytesContext(ctx context.Context, data []byte, options ...ReaderOption) (*Reader, error) {
+	input, err := NewInput(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		return nil, err
+	}
+	return NewReaderContext(ctx, input, options...)
 }
 
 // NewRenderer 创建渲染器
@@ -292,6 +384,7 @@ func NewRenderer(reader *Reader, opts ...RendererOption) *Renderer {
 		backendStates:         make(map[any]any),
 	}
 	r.resetFontCache()
+	r.syncBoundSnapshot(reader)
 	for _, opt := range opts {
 		if opt != nil {
 			opt(r)
@@ -326,6 +419,36 @@ func WithAnnotations(enable bool) RendererOption {
 func WithCompression(options CompressionOptions) RendererOption {
 	return func(r *Renderer) {
 		r.compression = options
+	}
+}
+
+// WithOOXExport 设置Office三格式导出的版面模式与资源策略
+// 入参: options Office导出选项
+// 返回: RendererOption 渲染选项
+func WithOOXExport(options OOXExportOptions) RendererOption {
+	cloned := cloneOOXExportOptions(options)
+	return func(r *Renderer) {
+		r.ooxExport = cloneOOXExportOptions(cloned)
+	}
+}
+
+// WithHTML 设置HTML导出的版面模式与交互选项
+// 入参: options HTML导出选项
+// 返回: RendererOption 渲染选项
+func WithHTML(options HTMLOptions) RendererOption {
+	cloned := cloneHTMLOptions(options)
+	return func(r *Renderer) {
+		r.htmlOptions = cloneHTMLOptions(cloned)
+	}
+}
+
+// WithOutputPassword 设置PDF/DOCX/XLSX/PPTX加密导出格式的输出口令，传空切片清除口令
+// 入参: password 导出加密口令字节切片
+// 返回: RendererOption 渲染选项
+func WithOutputPassword(password []byte) RendererOption {
+	cloned := slices.Clone(password)
+	return func(r *Renderer) {
+		r.SetOutputPassword(cloned)
 	}
 }
 
@@ -404,22 +527,134 @@ func sameOutputFile(source os.FileInfo, writer io.Writer) error {
 	return nil
 }
 
+// mergeCompatibility 合并两组非标准兼容选项，布尔开关按逻辑或合并，非零印章不透明度以primary优先
+// 入参: primary 主兼容选项, secondary 补充兼容选项
+// 返回: CompatibilityOptions 合并后的兼容选项
+func mergeCompatibility(primary, secondary CompatibilityOptions) CompatibilityOptions {
+	merged := CompatibilityOptions{
+		IgnorePathCase:             primary.IgnorePathCase || secondary.IgnorePathCase,
+		RelaxImageMask:             primary.RelaxImageMask || secondary.RelaxImageMask,
+		TransparentStampBackground: primary.TransparentStampBackground || secondary.TransparentStampBackground,
+		StampOpacity:               primary.StampOpacity,
+	}
+	if merged.StampOpacity == 0 {
+		merged.StampOpacity = secondary.StampOpacity
+	}
+	return merged
+}
+
+// WithCompatibility 设置阅读器及派生编辑器、渲染器与验签默认继承的非标准兼容选项
+// 入参: options 非标准兼容选项
+// 返回: ReaderOption 阅读选项
+func WithCompatibility(options CompatibilityOptions) ReaderOption {
+	return func(settings *readerOptions) { settings.compatibility = options }
+}
+
+// WithRenderCompatibility 覆盖渲染器使用的非标准兼容选项
+// 入参: options 非标准兼容选项
+// 返回: RendererOption 渲染选项
+func WithRenderCompatibility(options CompatibilityOptions) RendererOption {
+	return func(r *Renderer) { r.compatibility = options }
+}
+
+// WithSignatureCompatibility 覆盖单次签名验证使用的非标准兼容选项
+// 入参: options 非标准兼容选项
+// 返回: SignatureVerifyOption 签名验证选项
+func WithSignatureCompatibility(options CompatibilityOptions) SignatureVerifyOption {
+	return func(o *signatureVerifyOptions) {
+		o.compatibility = options
+		o.hasCompatibility = true
+	}
+}
+
+// ParsePageRange 解析一基页码及闭区间，返回升序去重的零基页面索引
+// 入参: value 页码表达式，如1-6,7,8-10, count 文档总页数
+// 返回: []int 页面索引, error 错误信息
+func ParsePageRange(value string, count int) ([]int, error) {
+	var intervals [][2]int
+	for _, part := range strings.Split(strings.ReplaceAll(value, "，", ","), ",") {
+		first, last, interval := strings.Cut(strings.TrimSpace(part), "-")
+		start, err := strconv.Atoi(strings.TrimSpace(first))
+		if err != nil {
+			return nil, fmt.Errorf("invalid page range %q", part)
+		}
+		end := start
+		if interval {
+			end, err = strconv.Atoi(strings.TrimSpace(last))
+			if err != nil {
+				return nil, fmt.Errorf("invalid page range %q", part)
+			}
+		}
+		if start < 1 || end < start || end > count {
+			return nil, fmt.Errorf("page range %q outside 1-%d", part, count)
+		}
+		intervals = append(intervals, [2]int{start - 1, end})
+	}
+	slices.SortFunc(intervals, func(a, b [2]int) int { return cmp.Compare(a[0], b[0]) })
+	merged := intervals[:0]
+	for _, interval := range intervals {
+		if len(merged) != 0 && interval[0] <= merged[len(merged)-1][1] {
+			merged[len(merged)-1][1] = max(merged[len(merged)-1][1], interval[1])
+		} else {
+			merged = append(merged, interval)
+		}
+	}
+	length := 0
+	for _, interval := range merged {
+		length += interval[1] - interval[0]
+	}
+	indices := make([]int, 0, length)
+	for _, interval := range merged {
+		for index := interval[0]; index < interval[1]; index++ {
+			indices = append(indices, index)
+		}
+	}
+	return indices, nil
+}
+
+// exportPageIndices 校验导出索引并按原页序去重，省略索引时选取全部页面
+// 入参: count 文档总页数, indices 零基页面索引
+// 返回: []int 页面索引, error 错误信息
+func exportPageIndices(count int, indices []int) ([]int, error) {
+	if count == 0 {
+		return nil, fmt.Errorf("no pages found")
+	}
+	if len(indices) == 0 {
+		indices = make([]int, count)
+		for index := range indices {
+			indices[index] = index
+		}
+		return indices, nil
+	}
+	for _, index := range indices {
+		if index < 0 || index >= count {
+			return nil, fmt.Errorf("page index %d out of range", index)
+		}
+	}
+	indices = slices.Clone(indices)
+	slices.Sort(indices)
+	return slices.Compact(indices), nil
+}
+
 // Size 返回输入字节数，关闭后仍可查询
 // 返回: int64 数据大小
 func (s *Input) Size() int64 {
 	return s.size
 }
 
-// ReadAt 读取指定位置的数据，关闭后返回os.ErrClosed
+// ReadAt 读取指定位置的数据，自有不可变内存源走无锁快路，关闭后返回os.ErrClosed
 // 入参: data 目标缓冲区, offset 字节偏移
 // 返回: int 读取字节数, error 读取错误
 func (s *Input) ReadAt(data []byte, offset int64) (int, error) {
+	if holder := s.mem.Load(); holder != nil {
+		return readBoundedAt(holder.reader, s.size, data, offset)
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.reader == nil {
 		return 0, os.ErrClosed
 	}
-	return readBoundedAt(s.reader, s.size, data, offset)
+	return s.readAtLocked(data, offset)
 }
 
 // Close 释放自有文件和缓存，等待正在进行的读取结束，可重复调用
@@ -427,13 +662,15 @@ func (s *Input) ReadAt(data []byte, offset int64) (int, error) {
 func (s *Input) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.mem.Store(nil)
 	s.reader = nil
+	poolErr := s.closeReadPool()
 	if s.file == nil {
-		return nil
+		return poolErr
 	}
 	file := s.file
 	s.file = nil
-	err := file.Close()
+	err := errors.Join(poolErr, file.Close())
 	if s.temp {
 		err = errors.Join(err, os.Remove(file.Name()))
 	}
@@ -448,4 +685,201 @@ func (s *Input) checkOptions(ctx context.Context, options InputOptions) error {
 		return fmt.Errorf("input exceeds size limit")
 	}
 	return ctx.Err()
+}
+
+// Validate 检查非标准兼容选项的参数范围
+// 返回: error 参数错误
+func (o CompatibilityOptions) Validate() error {
+	if o.StampOpacity < 0 || o.StampOpacity > 100 {
+		return fmt.Errorf("compatibility stamp opacity must be between 0 and 100")
+	}
+	return nil
+}
+
+// normalized 归一化合法默认取值，将100%与零值统一便于比较和缓存隔离
+// 返回: CompatibilityOptions 归一化后的非标准兼容选项
+func (o CompatibilityOptions) normalized() CompatibilityOptions {
+	if o.StampOpacity == 100 {
+		o.StampOpacity = 0
+	}
+	return o
+}
+
+// stampAlphaByte 返回印章整体不透明度对应的单字节透明度因子
+// 返回: uint8 不透明度字节(255表示保持原样)
+func (o CompatibilityOptions) stampAlphaByte() uint8 {
+	if o.StampOpacity <= 0 || o.StampOpacity >= 100 {
+		return 255
+	}
+	return uint8((o.StampOpacity*255 + 50) / 100)
+}
+
+// detachedCopy 派生阅读器浅拷贝并分离ZIP暂存缓冲与解压器，避免与原实例共享或重复归还池对象
+// 返回: *Reader 独立持有ZIP暂存缓冲的只读副本
+func (r *Reader) detachedCopy() *Reader {
+	if r == nil {
+		return nil
+	}
+	copied := *r
+	copied.detachZipScratch()
+	return &copied
+}
+
+// Compatibility 返回阅读器当前的非标准兼容选项
+// 返回: CompatibilityOptions 非标准兼容选项
+func (r *Reader) Compatibility() CompatibilityOptions {
+	if r == nil {
+		return CompatibilityOptions{}
+	}
+	return r.compatibility
+}
+
+// SetCompatibility 同步更新阅读器的非标准兼容选项并在路径规则变更时清理受影响的只读缓存
+// 入参: options 非标准兼容选项
+func (r *Reader) SetCompatibility(options CompatibilityOptions) {
+	if r == nil {
+		return
+	}
+	prev := r.compatibility
+	r.compatibility = options
+	if options.IgnorePathCase {
+		r.ensureArchiveLower()
+	}
+	if prev.IgnorePathCase != options.IgnorePathCase && r.memPages == nil {
+		r.pageContents = newRenderCache[pageContentKey, PageContent](r.runtime, defaultPageContentCacheBytes)
+		clear(r.pageHeaderCache)
+		if r.pageHeaders != nil {
+			r.pageHeaders = &pageHeaderStore{items: make(map[string]pageHeaderEntry)}
+		}
+		if r.stampSealCache != nil {
+			r.stampSealCache = newStampSealCache(r.runtime)
+		}
+		r.resFileCache = make(map[string]*parsedRes)
+		r.resFiles = newRenderCache[string, *parsedRes](r.runtime, defaultResFileCacheBytes)
+		r.declaredFonts = &declaredFontsStore{}
+		r.sharedFontFaces = &fontFaceStore{ignoreCase: options.IgnorePathCase}
+		r.sharedResourceList = &resourceListStore{}
+		r.sigIndex = &signatureIndexStore{}
+		r.resourcesRead = make(map[string]bool)
+		r.fontResourcesRead = false
+		r.imageCatalog = nil
+		r.resourceInfoCache = nil
+		r.annotIndexLoaded = false
+		r.annots, r.annotationFiles, r.pageAnnotFiles, r.pageAnnotsLoaded = nil, nil, nil, nil
+		r.pageAnnotCanon, r.annotCanon, r.annotCanonLen = nil, nil, 0
+		r.sigIndexLoaded = false
+		r.stamps, r.pendingStamps, r.pageStampsLoaded = nil, nil, nil
+		r.pendingStampKeys, r.stampCanon, r.stampCanonLen = nil, nil, 0
+		if r.doc != nil {
+			if strings.TrimSpace(r.doc.Attachments.Path) != "" {
+				r.doc.Attachments.Attachment = nil
+			}
+			r.relatedPending = true
+			if r.ofd != nil && r.documentRoot != "" {
+				_ = r.reloadDocumentResourcesContext(context.Background(), r.doc)
+			}
+		}
+	}
+}
+
+// Compatibility 返回渲染器当前的非标准兼容选项
+// 返回: CompatibilityOptions 非标准兼容选项
+func (r *Renderer) Compatibility() CompatibilityOptions {
+	if r == nil {
+		return CompatibilityOptions{}
+	}
+	return r.compatibility
+}
+
+// SetCompatibility 更新渲染器当前的非标准兼容选项并重置受影响的缓存
+// 入参: options 非标准兼容选项
+func (r *Renderer) SetCompatibility(options CompatibilityOptions) {
+	if r == nil {
+		return
+	}
+	prev := r.compatibility
+	r.compatibility = options
+	if prev.normalized() != options.normalized() {
+		r.resetCompatibilityCaches(prev.IgnorePathCase != options.IgnorePathCase)
+	}
+}
+
+// resetCompatibilityCaches 清理渲染器中依赖非标准兼容选项的局部状态与路径缓存
+// 入参: pathCaseChanged 是否变更包路径大小写兼容模式
+func (r *Renderer) resetCompatibilityCaches(pathCaseChanged bool) {
+	if r.backendStates != nil {
+		for _, state := range r.backendStates {
+			if resetter, ok := state.(backendCompatibilityResetter); ok && resetter != nil {
+				resetter.resetCompatibility()
+			}
+		}
+		delete(r.backendStates, stampContentStateKey{})
+	}
+	if pathCaseChanged {
+		if r.reader != nil {
+			r.drawParams = r.reader.drawParamCache
+			r.resolvedDrawParams = nil
+			r.compositeGraphicUnits = r.reader.compositeGraphicUnitCache
+			r.hasBaseScope = false
+			r.scopedDrawParams = nil
+			r.scopedComposites = nil
+		}
+		r.imageCache = newRenderCache[string, image.Image](r.runtime(), imageCacheLimit)
+		clear(r.templatePageCache)
+		r.sharedBackendMu.Lock()
+		r.templatePages = nil
+		var nextShared map[any]any
+		if r.sharedBackendStates != nil {
+			nextShared = make(map[any]any, len(r.sharedBackendStates))
+			for key, val := range r.sharedBackendStates {
+				if _, ok := key.(sharedPathCacheKey); !ok {
+					nextShared[key] = val
+				}
+			}
+		}
+		r.sharedBackendMu.Unlock()
+		r.resetFontCache()
+		if nextShared != nil {
+			r.sharedBackendMu.Lock()
+			r.sharedBackendStates = nextShared
+			r.sharedBackendMu.Unlock()
+		}
+	}
+}
+
+// Compatibility 返回编辑器当前的非标准兼容选项
+// 返回: CompatibilityOptions 非标准兼容选项
+func (e *Editor) Compatibility() CompatibilityOptions {
+	if e == nil {
+		return CompatibilityOptions{}
+	}
+	return e.compatibility
+}
+
+// SetCompatibility 更新编辑器及其源阅读器快照使用的非标准兼容选项
+// 入参: options 非标准兼容选项
+func (e *Editor) SetCompatibility(options CompatibilityOptions) {
+	if e == nil {
+		return
+	}
+	e.compatibility = options
+	e.fontRenderer = nil
+	if e.source != nil && e.source.reader != nil {
+		e.source.reader.SetCompatibility(options)
+	}
+	if e.ownedReader != nil {
+		e.ownedReader.SetCompatibility(options)
+	}
+}
+
+// Close 依次关闭聚合的底层关闭器并汇总全部错误
+// 返回: error 关闭错误
+func (c multiCloser) Close() error {
+	var err error
+	for _, item := range c.closers {
+		if item != nil {
+			err = errors.Join(err, item.Close())
+		}
+	}
+	return err
 }

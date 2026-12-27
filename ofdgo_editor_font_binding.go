@@ -81,7 +81,7 @@ type editorBindingFontCache struct {
 }
 
 // originalBindingFont 提取包内原字体供字形映射核对，不使用外部同名字体代替
-// 入参: ctx 取消Context, scan 文档引用, declaration 字体声明
+// 入参: ctx 取消上下文, scan 文档引用, declaration 字体声明
 // 返回: FontFile 独立字体, error 读取、解析或取消错误
 func originalBindingFont(ctx context.Context, scan *editorFontDocument, declaration *editorFontDeclaration) (FontFile, error) {
 	data, err := scan.fontCache.read(ctx, scan.reader, declaration.location)
@@ -100,7 +100,7 @@ func originalBindingFont(ctx context.Context, scan *editorFontDocument, declarat
 }
 
 // fontBindingFile 查找未占用的字体路径，同名内容一致时复用已有文件或本次待写资源
-// 入参: ctx 取消Context, reader 包快照, pending 待写资源, name 期望路径, data 字体内容
+// 入参: ctx 取消上下文, reader 包快照, pending 待写资源, name 期望路径, data 字体内容
 // 返回: string 包内路径, bool 是否复用, error 取消错误
 func fontBindingFile(ctx context.Context, reader *Reader, pending map[string][]byte, name string, data []byte) (string, bool, error) {
 	base, extension := strings.TrimSuffix(name, path.Ext(name)), path.Ext(name)
@@ -158,7 +158,7 @@ func sameBindingFont(source, target []byte) bool {
 }
 
 // checkFontBinding 核对字符覆盖及字形编号，外置仅允许等价的一对一字符映射
-// 入参: ctx 取消Context, object 文字对象, font 目标字体, mode 保存方式
+// 入参: ctx 取消上下文, object 文字对象, font 目标字体, mode 保存方式
 // 返回: error 字符、字形或取消错误
 func checkFontBinding(ctx context.Context, object TextObject, font *FontResource, mode FontMode) error {
 	if err := ctx.Err(); err != nil {
@@ -239,6 +239,44 @@ func checkFontBinding(ctx context.Context, object TextObject, font *FontResource
 	return ctx.Err()
 }
 
+// signatureProtectedFontFiles 收集全包受电子签章保护的资源与正文路径，签章解析失败时保守保护整包
+// 入参: ctx 取消上下文, reader 包快照
+// 返回: map[string]bool 受保护文件路径集合, bool 是否保守保护整包, error 取消错误
+func signatureProtectedFontFiles(ctx context.Context, reader *Reader) (map[string]bool, bool, error) {
+	if reader == nil {
+		return nil, false, ctx.Err()
+	}
+	protectedFiles, err := reader.signatureReferenceFiles(ctx, -1)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, false, ctx.Err()
+		}
+		return nil, true, nil
+	}
+	return protectedFiles, false, ctx.Err()
+}
+
+// isFontFileSignatureProtected 判断指定包内路径是否受现有电子签章保护
+// 入参: reader 包快照, protectedFiles 受保护文件路径集合, allProtected 是否整包受保护, name 待改写文件路径
+// 返回: bool 是否受电子签章保护
+func isFontFileSignatureProtected(reader *Reader, protectedFiles map[string]bool, allProtected bool, name string) bool {
+	if allProtected {
+		return true
+	}
+	if len(protectedFiles) == 0 || name == "" {
+		return false
+	}
+	if protectedFiles[name] || protectedFiles[cleanPackagePath(name)] {
+		return true
+	}
+	if reader != nil {
+		if resolved := reader.resolvePackagePath(name); resolved != "" && protectedFiles[resolved] {
+			return true
+		}
+	}
+	return false
+}
+
 // externalFontName 去除PDF字体子集前缀
 // 入参: name 字体名称
 // 返回: string 外部匹配名称
@@ -255,7 +293,7 @@ func externalFontName(name string) string {
 }
 
 // editableVersionLocation 确认当前编辑版本独占且未受签章保护的Version.xml路径
-// 入参: ctx 取消Context, reader 包快照, protectedFiles 受签章保护的文件路径
+// 入参: ctx 取消上下文, reader 包快照, protectedFiles 受签章保护的文件路径
 // 返回: string 允许同步更新的Version.xml路径，非独占、受保护或非版本入口时为空, error 读取或取消错误
 func editableVersionLocation(ctx context.Context, reader *Reader, protectedFiles map[string]bool) (string, error) {
 	if err := ctx.Err(); err != nil {
@@ -264,7 +302,8 @@ func editableVersionLocation(ctx context.Context, reader *Reader, protectedFiles
 	if !reader.currentVersioned() {
 		return "", nil
 	}
-	view := *reader
+	view := reader.detachedCopy()
+	defer view.releaseZipScratch()
 	if _, err := view.DocumentRootContext(ctx); err != nil {
 		return "", err
 	}
@@ -311,7 +350,7 @@ func editableVersionLocation(ctx context.Context, reader *Reader, protectedFiles
 }
 
 // pruneUnreferencedFiles 流式核对全包文件引用并仅同步当前编辑版本独占的Version.xml，尊重签章与历史版本保护
-// 入参: ctx 取消Context, reader 包快照, candidates 待清理的文件路径
+// 入参: ctx 取消上下文, reader 包快照, candidates 待清理的文件路径
 // 返回: error 取消或读取错误
 func pruneUnreferencedFiles(ctx context.Context, reader *Reader, candidates ...string) error {
 	if err := ctx.Err(); err != nil {
@@ -371,7 +410,7 @@ func pruneUnreferencedFiles(ctx context.Context, reader *Reader, candidates ...s
 	files := make(map[string]bool)
 	versions := make(map[string][]versionEditLink)
 	names := slices.Sorted(maps.Keys(structures))
-	for _, name := range slices.Sorted(maps.Keys(reader.fileNames)) {
+	for _, name := range slices.Sorted(maps.Keys(reader.ensureFileNames())) {
 		if !structures[name] && strings.HasSuffix(strings.ToLower(name), ".xml") {
 			names = append(names, name)
 		}
@@ -472,7 +511,7 @@ func pruneUnreferencedFiles(ctx context.Context, reader *Reader, candidates ...s
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	view := *reader
+	view := reader.detachedCopy()
 	view.files = maps.Clone(reader.files)
 	if view.files == nil {
 		view.files = make(map[string][]byte)
@@ -480,28 +519,36 @@ func pruneUnreferencedFiles(ctx context.Context, reader *Reader, candidates ...s
 	maps.Copy(view.files, updates)
 	for name := range view.files {
 		if err := ctx.Err(); err != nil {
+			view.releaseZipScratch()
 			return err
 		}
 		if removed[reader.resolvePackagePath(name)] || removed[cleanPackagePath(name)] {
 			delete(view.files, name)
 		}
 	}
-	if view.zip != nil {
-		pruneReaderZip(&view, func(file *zip.File) bool { return !removed[cleanPackagePath(file.Name)] })
+	if len(removed) != 0 {
+		if view.fastZip != nil && view.zip == nil {
+			view.markPackageFilesDeleted(removed)
+		} else if view.zip != nil {
+			pruneReaderZip(view, func(file *zip.File) bool { return !removed[cleanPackagePath(file.Name)] })
+		}
 	}
 	if src := view.encryptedSource(); src != nil {
 		view.setEncryptedSource(src.omit(removed))
 	}
 	if err := view.initRootContext(ctx); err != nil {
+		view.releaseZipScratch()
 		return err
 	}
-	*reader = view
+	reader.releaseZipScratch()
+	view.releaseZipScratch()
+	*reader = *view
 	return nil
 }
 
 // EmbedFont 嵌入当前文档指定字体，保留资源标识及全部使用位置，成功后可撤销
 // file为空时从编辑器字体来源精确匹配；显式文件表示调用方确认替换，仍校验字符和字形
-// 入参: ctx 取消Context, id 字体标识, file 字体文件, index 集合索引
+// 入参: ctx 取消上下文, id 字体标识, file 字体文件, index 集合索引
 // 返回: error 字体、映射或包结构错误，失败时文档不变
 func (e *Editor) EmbedFont(ctx context.Context, id string, file FontFile, index int) error {
 	return e.changeFont(ctx, id, FontEmbed, file, index)
@@ -509,7 +556,7 @@ func (e *Editor) EmbedFont(ctx context.Context, id string, file FontFile, index 
 
 // ExternalizeFont 将当前文档指定字体改为外部引用，不保证其他设备具备该字体
 // 仅移除可由原字体字符映射等价恢复的显式字形变换，无法确认的映射保持内嵌并返回错误
-// 入参: ctx 取消Context, id 字体标识
+// 入参: ctx 取消上下文, id 字体标识
 // 返回: error 字体、映射或包结构错误，失败时文档不变
 func (e *Editor) ExternalizeFont(ctx context.Context, id string) error {
 	return e.changeFont(ctx, id, FontExternal, FontFile{}, 0)
@@ -517,14 +564,14 @@ func (e *Editor) ExternalizeFont(ctx context.Context, id string) error {
 
 // ProcessFonts 处理包内各文档的字体，逐字体保留不能转换的资源，取消或包结构错误时整体不提交
 // 返回成功与未处理明细，整个操作计入一条撤销记录
-// 入参: ctx 取消Context, mode 保存方式
+// 入参: ctx 取消上下文, mode 保存方式
 // 返回: []FontChange 字体处理结果, error 取消或结构错误
 func (e *Editor) ProcessFonts(ctx context.Context, mode FontMode) ([]FontChange, error) {
 	return e.ProcessFontsWithOptions(ctx, FontProcessOptions{Mode: mode})
 }
 
 // ProcessFontsWithOptions 处理包内字体并回报已处理数量，失败或取消时不提交修改
-// 入参: ctx 取消Context, options 字体处理选项
+// 入参: ctx 取消上下文, options 字体处理选项
 // 返回: []FontChange 字体处理结果, error 取消、回调或结构错误
 func (e *Editor) ProcessFontsWithOptions(ctx context.Context, options FontProcessOptions) ([]FontChange, error) {
 	if e == nil {
@@ -545,6 +592,11 @@ func (e *Editor) ProcessFontsWithOptions(ctx context.Context, options FontProces
 	}
 	if e.backends.FontResources == nil {
 		return nil, ErrBackendUnavailable
+	}
+	if e.pendingImport != nil {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return nil, err
+		}
 	}
 	progress := func(stage string, completed, total int) error {
 		if err := ctx.Err(); err != nil {
@@ -577,6 +629,10 @@ func (e *Editor) ProcessFontsWithOptions(ctx context.Context, options FontProces
 		doc int
 		id  string
 	}
+	protectedFiles, allProtected, err := signatureProtectedFontFiles(ctx, reader)
+	if err != nil {
+		return nil, err
+	}
 	var report []FontChange
 	var externalFiles []string
 	newlyEmbedded := make(map[fontDocKey]bool)
@@ -589,6 +645,9 @@ func (e *Editor) ProcessFontsWithOptions(ctx context.Context, options FontProces
 		if err != nil {
 			return nil, err
 		}
+		scan.protectedReady = true
+		scan.protectedFiles = protectedFiles
+		scan.allProtected = allProtected
 		pending := &editorFontChange{patches: make(map[string][]editorXMLPatch), files: make(map[string][]byte)}
 		ids := slices.Sorted(maps.Keys(scan.fonts))
 		ids = slices.DeleteFunc(ids, func(id string) bool {
@@ -600,16 +659,19 @@ func (e *Editor) ProcessFontsWithOptions(ctx context.Context, options FontProces
 		}
 		for _, id := range ids {
 			if err := ctx.Err(); err != nil {
+				scan.release()
 				return nil, err
 			}
 			declaration := scan.fonts[id]
 			if err := progress("fonts", len(report), total); err != nil {
+				scan.release()
 				return nil, err
 			}
 			item := FontChange{DocumentIndex: document, ID: id, Name: declaration.font.FontName}
 			change, err := e.prepareFontBinding(ctx, scan, id, mode, FontFile{}, 0, pending.files)
 			if err != nil {
 				if ctx.Err() != nil {
+					scan.release()
 					return nil, ctx.Err()
 				}
 				item.Reason = err.Error()
@@ -624,6 +686,7 @@ func (e *Editor) ProcessFontsWithOptions(ctx context.Context, options FontProces
 			}
 			report = append(report, item)
 			if err := progress("fonts", len(report), total); err != nil {
+				scan.release()
 				return nil, err
 			}
 			if item.Changed {
@@ -635,8 +698,10 @@ func (e *Editor) ProcessFontsWithOptions(ctx context.Context, options FontProces
 				}
 			}
 		}
-		if err := pending.apply(ctx, scan); err != nil {
-			return nil, err
+		applyErr := pending.apply(ctx, scan)
+		scan.release()
+		if applyErr != nil {
+			return nil, applyErr
 		}
 	}
 	if mode == FontEmbed {
@@ -663,13 +728,13 @@ func (e *Editor) ProcessFontsWithOptions(ctx context.Context, options FontProces
 		if err := pruneUnreferencedFiles(ctx, reader, externalFiles...); err != nil {
 			return nil, err
 		}
-		err = e.commitResourceSnapshotWithCompaction(ctx, reader, true)
+		err = e.commitResourceSnapshotWithCompaction(ctx, reader, true, true)
 	}
 	return report, err
 }
 
 // subsetEmbeddedFontsInReader 按全包实际用字裁剪快照中可安全裁剪的内嵌字体，跳过已汇报的新嵌入记录
-// 入参: ctx 取消Context, reader 包快照, retired 待淘汰路径集合, skipReport 是否跳过变更项汇报回调, progress 阶段进度回调, reported 已汇报总数
+// 入参: ctx 取消上下文, reader 包快照, retired 待淘汰路径集合, skipReport 是否跳过变更项汇报回调, progress 阶段进度回调, reported 已汇报总数
 // 返回: []FontChange 新增裁剪记录, bool 是否有字体文件被缩小, error 取消或结构错误
 func (e *Editor) subsetEmbeddedFontsInReader(ctx context.Context, reader *Reader, retired map[string]bool, skipReport func(doc int, id string) bool, progress func(stage string, completed, total int) error, reported int) ([]FontChange, bool, error) {
 	protectedFiles, sigErr := reader.signatureReferenceFiles(ctx, -1)
@@ -691,7 +756,7 @@ func (e *Editor) subsetEmbeddedFontsInReader(ctx context.Context, reader *Reader
 		}
 	}
 	read := func(name string) ([]byte, error) { return reader.readFileViewContext(ctx, name) }
-	refs, resources, references, safe, err := scanEditorResourceFiles(ctx, reader, reader.files, nil, maps.Clone(reader.fileNames), retired, editorProgress(nil), true, nil)
+	refs, resources, references, safe, err := scanEditorResourceFiles(ctx, reader, reader.files, nil, maps.Clone(reader.ensureFileNames()), retired, editorProgress(nil), true, nil)
 	if err != nil {
 		return nil, false, err
 	}
@@ -710,74 +775,242 @@ func (e *Editor) subsetEmbeddedFontsInReader(ctx context.Context, reader *Reader
 		return nil, false, err
 	}
 	markReferenceFilesUnsafe(usage, references, reader.resolvePackagePath)
-	type docFontScan struct {
-		document int
-		scan     *editorFontDocument
+	type docFontDecl struct {
+		id       string
+		name     string
+		location string
 	}
-	scans := make([]docFontScan, 0, reader.DocumentCount())
-	for document := range reader.DocumentCount() {
-		scan, err := scanEditorFontFilesMode(ctx, reader, document, nil, false, nil)
-		if err != nil {
+	type docFontEntry struct {
+		document     int
+		fonts        map[string]docFontDecl
+		duplicateIDs map[string]bool
+	}
+	resourceSet := make(map[string]bool, len(resources))
+	for _, resPath := range resources {
+		resourceSet[resPath] = true
+	}
+	docCount := reader.DocumentCount()
+	docResources := make([][]string, docCount)
+	if reader.ofd != nil && len(reader.ofd.DocBody) == docCount && references != nil {
+		for docIdx := range docCount {
+			docRoot := reader.ofd.DocBody[docIdx].DocRoot
+			if reader.ofd.DocBody[docIdx].versioned || docIdx == reader.documentIndex && reader.selectedVersion != nil {
+				view, viewErr := editorDocumentViewContext(ctx, reader, docIdx)
+				if viewErr != nil {
+					return nil, false, viewErr
+				}
+				resolvedRoot, rootErr := view.DocumentRootContext(ctx)
+				view.Close()
+				if rootErr != nil {
+					return nil, false, rootErr
+				}
+				docRoot = resolvedRoot
+			}
+			rootPath := reader.resolvePackagePath(docRoot)
+			if rootPath == "" || rootPath == "." {
+				continue
+			}
+			visited := make(map[string]bool)
+			queue := []string{rootPath}
+			visited[rootPath] = true
+			var foundRes []string
+			for head := 0; head < len(queue); head++ {
+				cur := queue[head]
+				if resourceSet[cur] {
+					foundRes = append(foundRes, cur)
+				}
+				nodeRefs := references[cur]
+				if nodeRefs == nil {
+					continue
+				}
+				for target, role := range nodeRefs.roles {
+					if role&packageReferenceXML == 0 {
+						continue
+					}
+					next := reader.resolvePackagePath(target)
+					if next == "" || next == "." || visited[next] {
+						continue
+					}
+					visited[next] = true
+					queue = append(queue, next)
+				}
+			}
+			slices.Sort(foundRes)
+			docResources[docIdx] = foundRes
+		}
+	} else {
+		sortedRes := slices.Clone(resources)
+		slices.Sort(sortedRes)
+		for docIdx := range docCount {
+			docResources[docIdx] = sortedRes
+		}
+	}
+	parsedResFonts := make(map[string][]docFontDecl, len(resources))
+	for _, resPath := range resources {
+		if err := ctx.Err(); err != nil {
 			return nil, false, err
 		}
-		scans = append(scans, docFontScan{document: document, scan: scan})
+		resData, readErr := read(resPath)
+		if readErr != nil {
+			return nil, false, readErr
+		}
+		root, parseErr := parseEditorXMLContext(ctx, resData)
+		if parseErr != nil {
+			return nil, false, parseErr
+		}
+		baseLoc := root.attr("BaseLoc")
+		var decls []docFontDecl
+		for fontNode := range editorResourceNodes(root, "Fonts", "Font") {
+			if fontNode.childAt("FontFile", 1) != nil {
+				return nil, false, fmt.Errorf("multiple font files for %s", fontNode.attr("ID"))
+			}
+			var font Font
+			if err := xml.Unmarshal(resData[fontNode.start:fontNode.end], &font); err != nil {
+				return nil, false, err
+			}
+			id := editorResourceID(font.ID)
+			if id == "" {
+				continue
+			}
+			loc := ""
+			if font.FontFile != "" {
+				loc = resolveResourcePath(resPath, baseLoc, font.FontFile)
+			}
+			decls = append(decls, docFontDecl{id: id, name: font.FontName, location: loc})
+		}
+		parsedResFonts[resPath] = decls
+	}
+	entries := make([]docFontEntry, 0, docCount)
+	for docIdx := range docCount {
+		entry := docFontEntry{document: docIdx, fonts: make(map[string]docFontDecl), duplicateIDs: make(map[string]bool)}
+		for _, resPath := range docResources[docIdx] {
+			fileSeen := make(map[string]bool)
+			for _, decl := range parsedResFonts[resPath] {
+				if fileSeen[decl.id] {
+					return nil, false, fmt.Errorf("missing or duplicate font ID %q", decl.id)
+				}
+				fileSeen[decl.id] = true
+				if _, exists := entry.fonts[decl.id]; exists {
+					entry.duplicateIDs[decl.id] = true
+				} else {
+					entry.fonts[decl.id] = decl
+				}
+			}
+		}
+		entries = append(entries, entry)
 	}
 	type subsetFileOutcome struct {
 		shrunk bool
 		reason string
 	}
 	processed := make(map[string]subsetFileOutcome)
-	var extra []FontChange
+	type pendingSubsetFont struct {
+		cleanLoc string
+		rawLoc   string
+		data     []byte
+		key      editorSourceFontKey
+		usage    *editorFontUsage
+	}
+	var pending []pendingSubsetFont
+	var batchTasks []editorSourceFontTask
+	seenLoc := make(map[string]bool)
+	seenTaskKey := make(map[editorSourceFontKey]bool)
+	for _, entry := range entries {
+		for _, id := range slices.Sorted(maps.Keys(entry.fonts)) {
+			if err := ctx.Err(); err != nil {
+				return nil, false, err
+			}
+			decl := entry.fonts[id]
+			if decl.location == "" || entry.duplicateIDs[id] {
+				continue
+			}
+			cleanLoc := reader.resolvePackagePath(decl.location)
+			if seenLoc[cleanLoc] {
+				continue
+			}
+			seenLoc[cleanLoc] = true
+			if protectedFiles[cleanLoc] || protectedFiles[cleanPackagePath(decl.location)] || versionProtected[cleanLoc] || versionProtected[cleanPackagePath(decl.location)] {
+				processed[cleanLoc] = subsetFileOutcome{}
+				continue
+			}
+			fontUsage := usage[cleanLoc]
+			if fontUsage == nil {
+				fontUsage = usage[cleanPackagePath(decl.location)]
+			}
+			if fontUsage == nil || fontUsage.unsafe || len(fontUsage.chars)+len(fontUsage.glyphs) == 0 {
+				processed[cleanLoc] = subsetFileOutcome{}
+				continue
+			}
+			data, readErr := read(cleanLoc)
+			if readErr != nil {
+				if ctx.Err() != nil {
+					return nil, false, ctx.Err()
+				}
+				processed[cleanLoc] = subsetFileOutcome{reason: readErr.Error()}
+				continue
+			}
+			if bytes.HasPrefix(data, []byte("ttcf")) {
+				processed[cleanLoc] = subsetFileOutcome{}
+				continue
+			}
+			cacheKey, chars, glyphs := buildEditorSourceFontKey(data, fontUsage)
+			pending = append(pending, pendingSubsetFont{cleanLoc: cleanLoc, rawLoc: decl.location, data: data, key: cacheKey, usage: fontUsage})
+			if !seenTaskKey[cacheKey] {
+				seenTaskKey[cacheKey] = true
+				batchTasks = append(batchTasks, editorSourceFontTask{name: cleanLoc, key: cacheKey, data: data, characters: chars, glyphs: glyphs})
+			}
+		}
+	}
+	var fontCache editorSourceFontCache
+	var batchErrs map[editorSourceFontKey]error
+	if len(batchTasks) >= 2 {
+		var batchErr error
+		batchErrs, batchErr = fontCache.prepareBatch(ctx, e.backends.FontResources, batchTasks)
+		if batchErr != nil {
+			return nil, false, batchErr
+		}
+	}
 	changed := false
-	for _, entry := range scans {
-		ids := slices.Sorted(maps.Keys(entry.scan.fonts))
+	for _, item := range pending {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		var outcome subsetFileOutcome
+		if subErr := batchErrs[item.key]; subErr != nil {
+			outcome.reason = subErr.Error()
+		} else {
+			candidate, subErr := fontCache.subset(ctx, e.backends.FontResources, item.data, item.usage)
+			if subErr != nil {
+				if ctx.Err() != nil {
+					return nil, false, ctx.Err()
+				}
+				outcome.reason = subErr.Error()
+			} else if len(candidate) > 0 && len(candidate) < len(item.data) {
+				if reader.files == nil {
+					reader.files = make(map[string][]byte)
+				}
+				reader.files[item.cleanLoc] = candidate
+				outcome.shrunk = true
+				changed = true
+			}
+		}
+		processed[item.cleanLoc] = outcome
+	}
+	var extra []FontChange
+	for _, entry := range entries {
+		ids := slices.Sorted(maps.Keys(entry.fonts))
 		for _, id := range ids {
 			if err := ctx.Err(); err != nil {
 				return nil, false, err
 			}
-			decl := entry.scan.fonts[id]
-			if decl.location == "" || entry.scan.duplicateIDs[id] {
+			decl := entry.fonts[id]
+			if decl.location == "" || entry.duplicateIDs[id] {
 				continue
 			}
 			cleanLoc := reader.resolvePackagePath(decl.location)
-			outcome, done := processed[cleanLoc]
-			if !done {
-				if !protectedFiles[cleanLoc] && !protectedFiles[cleanPackagePath(decl.location)] && !versionProtected[cleanLoc] && !versionProtected[cleanPackagePath(decl.location)] {
-					fontUsage := usage[cleanLoc]
-					if fontUsage == nil {
-						fontUsage = usage[cleanPackagePath(decl.location)]
-					}
-					if fontUsage != nil && !fontUsage.unsafe && len(fontUsage.chars)+len(fontUsage.glyphs) != 0 {
-						data, readErr := read(cleanLoc)
-						if readErr != nil {
-							if ctx.Err() != nil {
-								return nil, false, ctx.Err()
-							}
-							outcome.reason = readErr.Error()
-						} else if !bytes.HasPrefix(data, []byte("ttcf")) {
-							chars := slices.Sorted(maps.Keys(fontUsage.chars))
-							glyphs := slices.Sorted(maps.Keys(fontUsage.glyphs))
-							candidate, subErr := e.backends.FontResources.SubsetSourceFont(data, FontUsage{Characters: chars, Glyphs: glyphs})
-							if subErr != nil {
-								if ctx.Err() != nil {
-									return nil, false, ctx.Err()
-								}
-								outcome.reason = subErr.Error()
-							} else if len(candidate) > 0 && len(candidate) < len(data) {
-								if reader.files == nil {
-									reader.files = make(map[string][]byte)
-								}
-								reader.files[cleanLoc] = candidate
-								outcome.shrunk = true
-								changed = true
-							}
-						}
-					}
-				}
-				processed[cleanLoc] = outcome
-			}
+			outcome := processed[cleanLoc]
 			if (outcome.shrunk || outcome.reason != "") && (skipReport == nil || !skipReport(entry.document, id)) {
-				extra = append(extra, FontChange{DocumentIndex: entry.document, ID: id, Name: decl.font.FontName, Changed: outcome.shrunk, Reason: outcome.reason})
+				extra = append(extra, FontChange{DocumentIndex: entry.document, ID: id, Name: decl.name, Changed: outcome.shrunk, Reason: outcome.reason})
 				if progress != nil {
 					if err := progress("fonts", reported+len(extra), 0); err != nil {
 						return nil, false, err
@@ -789,81 +1022,17 @@ func (e *Editor) subsetEmbeddedFontsInReader(ctx context.Context, reader *Reader
 	return extra, changed, nil
 }
 
-// apply 合并同一文档的XML修改，再统一隔离其他文档及版本使用的文件
-// 入参: ctx 取消Context, scan 修改前的文档引用
-// 返回: error 取消、引用或结构错误
-func (c *editorFontChange) apply(ctx context.Context, scan *editorFontDocument) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if len(c.patches) == 0 && len(c.files) == 0 {
-		return nil
-	}
-	changes := maps.Clone(c.files)
-	for name, patches := range c.patches {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		changes[name] = editorPatchXML(scan.files[name].data, patches)
-	}
-	if err := invalidateResourcePreviews(ctx, scan, changes, c.fonts...); err != nil {
-		return err
-	}
-	return scan.apply(ctx, changes)
-}
-
-// read 复用当前文档最近读取的字体，避免共享引用重复解压，不缓存错误或取消结果
-// 入参: ctx 取消Context, reader 包快照, name 字体路径
-// 返回: []byte 只读字体数据, error 读取或取消错误
-func (c *editorBindingFontCache) read(ctx context.Context, reader *Reader, name string) ([]byte, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	name = cleanPackagePath(name)
-	if c.source == name && c.data != nil {
-		return c.data, nil
-	}
-	c.source, c.data = "", nil
-	data, err := reader.readFileViewContext(ctx, name)
-	if err != nil {
-		return nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	c.source, c.data = name, data
-	return data, nil
-}
-
-// open 按字体内容、名称及集合索引复用最近的解析结果，不缓存错误或取消结果
-// 入参: ctx 取消Context, backend 字体资源后端, file 字体文件, index 集合索引
-// 返回: *FontResource 只读字体资源, error 解析或取消错误
-func (c *editorBindingFontCache) open(ctx context.Context, backend FontResourceBackend, file FontFile, index int) (*FontResource, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	checksum := sha256.Sum256(file.Data)
-	if c.font != nil && c.checksum == checksum && c.name == file.Name && c.index == index {
-		return c.font, ctx.Err()
-	}
-	c.font = nil
-	font, err := backend.OpenFontResource(file, index)
-	if err != nil {
-		return nil, err
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	c.checksum, c.name, c.index, c.font = checksum, file.Name, index, font
-	return font, nil
-}
-
 // changeFont 在独立包快照中修改单个字体，成功后一次提交
-// 入参: ctx 取消Context, id 字体标识, mode 保存方式, file 字体数据, index 集合索引
+// 入参: ctx 取消上下文, id 字体标识, mode 保存方式, file 字体数据, index 集合索引
 // 返回: error 检查或提交错误
 func (e *Editor) changeFont(ctx context.Context, id string, mode FontMode, file FontFile, index int) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if e.pendingImport != nil {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return err
+		}
 	}
 	reader, err := e.Reader(ctx)
 	if err != nil {
@@ -874,6 +1043,14 @@ func (e *Editor) changeFont(ctx context.Context, id string, mode FontMode, file 
 	if err != nil {
 		return err
 	}
+	defer scan.release()
+	protectedFiles, allProtected, err := signatureProtectedFontFiles(ctx, reader)
+	if err != nil {
+		return err
+	}
+	scan.protectedReady = true
+	scan.protectedFiles = protectedFiles
+	scan.allProtected = allProtected
 	changed, err := e.changeFontSnapshot(ctx, scan, id, mode, file, index)
 	if err != nil || !changed {
 		return err
@@ -883,11 +1060,11 @@ func (e *Editor) changeFont(ctx context.Context, id string, mode FontMode, file 
 			return err
 		}
 	}
-	return e.commitResourceSnapshotWithCompaction(ctx, reader, true)
+	return e.commitResourceSnapshotWithCompaction(ctx, reader, true, true)
 }
 
 // changeFontSnapshot 校验字体全部文字引用并修改独立阅读器，不改写正文定位
-// 入参: ctx 取消Context, scan 文档引用, id 字体标识, mode 保存方式, file 字体文件, index 集合索引
+// 入参: ctx 取消上下文, scan 文档引用, id 字体标识, mode 保存方式, file 字体文件, index 集合索引
 // 返回: bool 是否修改, error 字体或结构错误
 func (e *Editor) changeFontSnapshot(ctx context.Context, scan *editorFontDocument, id string, mode FontMode, file FontFile, index int) (bool, error) {
 	change, err := e.prepareFontBinding(ctx, scan, id, mode, file, index, nil)
@@ -901,7 +1078,7 @@ func (e *Editor) changeFontSnapshot(ctx context.Context, scan *editorFontDocumen
 }
 
 // prepareFontBinding 校验单个字体并生成独立修改集，不改变文档及已准备的资源
-// 入参: ctx 取消Context, scan 文档引用, id 字体标识, mode 保存方式, file 字体文件, index 集合索引, pending 已准备的资源文件
+// 入参: ctx 取消上下文, scan 文档引用, id 字体标识, mode 保存方式, file 字体文件, index 集合索引, pending 已准备的资源文件
 // 返回: *editorFontChange 字体修改，无需处理时为nil, error 字体或结构错误
 func (e *Editor) prepareFontBinding(ctx context.Context, scan *editorFontDocument, id string, mode FontMode, file FontFile, index int, pending map[string][]byte) (*editorFontChange, error) {
 	key := editorResourceID(id)
@@ -915,6 +1092,18 @@ func (e *Editor) prepareFontBinding(ctx context.Context, scan *editorFontDocumen
 	explicit := mode == FontEmbed && len(file.Data) != 0
 	if (mode == FontEmbed) == (declaration.location != "") && !explicit {
 		return nil, nil
+	}
+	if !scan.protectedReady {
+		protectedFiles, allProtected, protErr := signatureProtectedFontFiles(ctx, scan.reader)
+		if protErr != nil {
+			return nil, protErr
+		}
+		scan.protectedReady = true
+		scan.protectedFiles = protectedFiles
+		scan.allProtected = allProtected
+	}
+	if isFontFileSignatureProtected(scan.reader, scan.protectedFiles, scan.allProtected, declaration.file.name) {
+		return nil, fmt.Errorf("font resource is protected by signature")
 	}
 	if scan.unsafe {
 		return nil, fmt.Errorf("font references include unsupported content")
@@ -990,6 +1179,9 @@ func (e *Editor) prepareFontBinding(ctx context.Context, scan *editorFontDocumen
 		if mode == FontExternal {
 			for _, child := range node.children {
 				if child.matchesOFD("CGTransform") {
+					if isFontFileSignatureProtected(scan.reader, scan.protectedFiles, scan.allProtected, file.name) {
+						return nil, fmt.Errorf("font page is protected by signature")
+					}
 					change.patches[file.name] = append(change.patches[file.name], editorXMLPatch{start: child.start, end: child.end})
 				}
 			}
@@ -1063,7 +1255,7 @@ func (e *Editor) prepareFontBinding(ctx context.Context, scan *editorFontDocumen
 
 // resolveBindingFont 精确匹配当前字体并提取独立字体数据，集合索引不传递到提取结果
 // 同一文档复用入口和资源定义，字体解析结果不跨调用保留
-// 入参: ctx 取消Context, scan 文档引用, declaration 字体声明
+// 入参: ctx 取消上下文, scan 文档引用, declaration 字体声明
 // 返回: FontFile 独立字体, error 匹配或解析错误
 func (e *Editor) resolveBindingFont(ctx context.Context, scan *editorFontDocument, declaration *editorFontDeclaration) (FontFile, error) {
 	if err := ctx.Err(); err != nil {
@@ -1075,14 +1267,16 @@ func (e *Editor) resolveBindingFont(ctx context.Context, scan *editorFontDocumen
 		if resources == nil {
 			resources = scan.reader.runtime
 		}
-		reader = &Reader{zip: scan.reader.zip, encrypted: scan.reader.encryptedSource(), sourceFile: scan.reader.sourceFile, files: maps.Clone(scan.reader.files), documentIndex: scan.index, runtime: resources, compatibility: e.compatibility}
+		reader = &Reader{zip: scan.reader.zip, fastZip: scan.reader.fastZip, encrypted: scan.reader.encryptedSource(), sourceFile: scan.reader.sourceFile, files: maps.Clone(scan.reader.files), deleted: maps.Clone(scan.reader.currentDeleted()), documentIndex: scan.index, runtime: resources, compatibility: e.compatibility}
 		if scan.index == scan.reader.documentIndex {
 			reader.selectedVersion = scan.reader.selectedVersion
 		}
 		if err := reader.initRootContext(ctx); err != nil {
+			reader.releaseZipScratch()
 			return FontFile{}, err
 		}
 		if _, err := reader.docContext(ctx); err != nil {
+			reader.releaseZipScratch()
 			return FontFile{}, err
 		}
 		scan.fontReader = reader
@@ -1115,16 +1309,16 @@ func (e *Editor) resolveBindingFont(ctx context.Context, scan *editorFontDocumen
 }
 
 // commitResourceSnapshot 重建资源缓存并记录包快照，避免旧缓存跨撤销或重做复用
-// 入参: ctx 取消Context, reader 修改后的独立快照
+// 入参: ctx 取消上下文, reader 修改后的独立快照
 // 返回: error 重建错误
 func (e *Editor) commitResourceSnapshot(ctx context.Context, reader *Reader) error {
-	return e.commitResourceSnapshotWithCompaction(ctx, reader, false)
+	return e.commitResourceSnapshotWithCompaction(ctx, reader, false, false)
 }
 
 // commitResourceSnapshotWithCompaction 重建资源缓存并按需标记输出前资源整理与字体裁剪状态
-// 入参: ctx 取消Context, reader 修改后的独立快照, forceShrink 是否强制标记待裁剪
+// 入参: ctx 取消上下文, reader 修改后的独立快照, forceShrink 是否强制标记待裁剪, fontsChanged 是否明确变更字体声明
 // 返回: error 重建错误
-func (e *Editor) commitResourceSnapshotWithCompaction(ctx context.Context, reader *Reader, forceShrink bool) error {
+func (e *Editor) commitResourceSnapshotWithCompaction(ctx context.Context, reader *Reader, forceShrink, fontsChanged bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -1140,7 +1334,17 @@ func (e *Editor) commitResourceSnapshotWithCompaction(ctx context.Context, reade
 	if pdfDest == nil {
 		pdfDest = reader.pdfDestinations.clone()
 	}
-	clean := &Reader{zip: reader.zip, encrypted: reader.encryptedSource(), sourceFile: sourceFile, files: maps.Clone(reader.files), documentIndex: reader.DocumentIndex(), selectedVersion: reader.selectedVersion, runtime: resources, pdfDestinations: pdfDest, uncompactedFonts: reader.uncompactedFonts, compatibility: e.compatibility}
+	files := maps.Clone(reader.currentFiles())
+	if len(reader.currentMemPages()) != 0 {
+		if files == nil {
+			files = make(map[string][]byte, len(reader.currentMemPages()))
+		}
+		if err := reader.materializeMemPagesContext(ctx, files); err != nil {
+			return err
+		}
+	}
+	clean := &Reader{zip: reader.zip, fastZip: reader.fastZip, encrypted: reader.encryptedSource(), sourceFile: sourceFile, files: files, deleted: maps.Clone(reader.currentDeleted()), documentIndex: reader.DocumentIndex(), selectedVersion: reader.selectedVersion, runtime: resources, pdfDestinations: pdfDest, uncompactedFonts: reader.uncompactedFonts, compatibility: e.compatibility}
+	defer clean.releaseZipScratch()
 	if err := clean.initRootContext(ctx); err != nil {
 		return err
 	}
@@ -1206,6 +1410,9 @@ func (e *Editor) commitResourceSnapshotWithCompaction(ctx context.Context, reade
 			}
 		}
 		next.source.removedAttachments = maps.Clone(e.source.removedAttachments)
+		next.source.retiredTemplates = maps.Clone(e.source.retiredTemplates)
+		next.source.structureObjects = cloneNestedMap(e.source.structureObjects)
+		next.source.structureStarts = cloneNestedMap(e.source.structureStarts)
 		next.source.fallbackDocID = e.source.fallbackDocID
 		next.source.fromNew = e.source.fromNew
 	} else if e.source == nil && next.source != nil && next.DocumentCount() == 1 {
@@ -1217,30 +1424,38 @@ func (e *Editor) commitResourceSnapshotWithCompaction(ctx context.Context, reade
 	}
 	before := e.transactionSnapshot()
 	before.pdfDestinations = e.pdfDestinations.clone()
+	if !fontsChanged {
+		fontsChanged = hasMaterializedFont || !sameEditorSourceFonts(before.source, next.source) || !sameEditorFontResources(before.resources, next.resources)
+	}
 	e.restoreResourceSnapshot(*next)
-	if change := e.recordChange(); change != nil {
+	if change := e.recordChangeScope(EditorChanges{All: true, FontsChanged: fontsChanged, FontsOverwritten: fontsChanged}); change != nil {
 		after := e.transactionSnapshot()
 		after.pdfDestinations = e.pdfDestinations.clone()
 		before.history, after.history = nil, nil
-		before.encryption, before.encHold, after.encryption, after.encHold = nil, nil, nil, nil
+		before.encryption, before.encHold, after.encryption, after.encHold, before.xmlRefCache, after.xmlRefCache = nil, nil, nil, nil, nil, nil
+		beforeState, afterState := &before, &after
 		change.undo = func(e *Editor) {
-			after.retainDocumentResources(e)
-			e.restoreResourceSnapshot(before)
+			afterState.retainDocumentResources(e)
+			e.restoreResourceSnapshot(*beforeState)
 		}
 		change.redo = func(e *Editor) {
-			before.retainDocumentResources(e)
-			e.restoreResourceSnapshot(after)
+			beforeState.retainDocumentResources(e)
+			e.restoreResourceSnapshot(*afterState)
+		}
+		change.pruneResources = func(dead map[string]bool) {
+			pruneEditorStateResources(beforeState, dead)
+			pruneEditorStateResources(afterState, dead)
 		}
 	}
 	return nil
 }
 
 // retainPendingResources 保留未写入包的会话资源及未变化的注册映射，不提前持久化资源
-// 入参: ctx 取消Context, source 修改前的编辑状态
+// 入参: ctx 取消上下文, source 修改前的编辑状态
 // 返回: error 取消错误
 func (e *Editor) retainPendingResources(ctx context.Context, source *Editor) error {
 	e.maxID = max(e.maxID, source.maxID)
-	if len(source.resources) == 0 && len(source.resourceID) == 0 {
+	if len(source.resources) == 0 && len(source.resourceID) == 0 && len(source.pendingFonts) == 0 {
 		return ctx.Err()
 	}
 	used := make(map[string]bool)
@@ -1294,6 +1509,14 @@ func (e *Editor) retainPendingResources(ctx context.Context, source *Editor) err
 		if font := source.fonts[id]; font != nil {
 			e.fonts[id] = font
 		}
+		if resource.font != nil {
+			if key := editorResourceID(id); key != "" && source.pendingFonts[key] {
+				if e.pendingFonts == nil {
+					e.pendingFonts = make(map[string]bool)
+				}
+				e.pendingFonts[key] = true
+			}
+		}
 		if size, exists := source.images[id]; exists {
 			e.images[id] = size
 		}
@@ -1328,19 +1551,34 @@ func (e *Editor) retainPendingResources(ctx context.Context, source *Editor) err
 	if retained[source.fontRegistration.id] {
 		e.fontRegistration = source.fontRegistration
 	}
+	if source.pendingFonts[""] {
+		if e.pendingFonts == nil {
+			e.pendingFonts = make(map[string]bool)
+		}
+		e.pendingFonts[""] = true
+	}
 	return ctx.Err()
 }
 
 // retainLoadedStates 在重建资源快照后保留已加载页面及注解的内存会话状态
-// 入参: ctx 取消Context, source 修改前的编辑状态
+// 入参: ctx 取消上下文, source 修改前的编辑状态
 // 返回: error 页面读取或取消错误
 func (e *Editor) retainLoadedStates(ctx context.Context, source *Editor) error {
-	if source.source != nil && len(source.source.annotationStates) != 0 && e.source != nil {
-		cloned := make(map[string]map[string]editorCompositeState, len(source.source.annotationStates))
-		for key, states := range source.source.annotationStates {
-			cloned[key] = maps.Clone(states)
+	if source.source != nil && e.source != nil {
+		if len(source.source.annotationStates) != 0 {
+			cloned := make(map[string]map[string]editorCompositeState, len(source.source.annotationStates))
+			for key, states := range source.source.annotationStates {
+				cloned[key] = maps.Clone(states)
+			}
+			e.source.annotationStates = cloned
 		}
-		e.source.annotationStates = cloned
+		if len(source.source.templateStates) != 0 {
+			cloned := make(map[string]map[string]editorCompositeState, len(source.source.templateStates))
+			for key, states := range source.source.templateStates {
+				cloned[key] = maps.Clone(states)
+			}
+			e.source.templateStates = cloned
+		}
 	}
 	pageMap := make(map[string]int, len(e.pages))
 	for i, page := range e.pages {
@@ -1360,7 +1598,10 @@ func (e *Editor) retainLoadedStates(ctx context.Context, source *Editor) error {
 		saved := make(map[string]GraphicObject)
 		for _, layer := range oldPage.Content.Layer {
 			for _, obj := range layer.Objects {
-				if obj.state != (editorCompositeState{}) || obj.TextObject.layout != nil || len(obj.CompositeObject.states) != 0 {
+				hasState := obj.state != nil && *obj.state != (editorCompositeState{})
+				hasLayout := obj.Type == "TextObject" && obj.TextObject.layout != nil
+				hasStates := obj.Type == "CompositeObject" && len(obj.CompositeObject.states) != 0
+				if hasState || hasLayout || hasStates {
 					saved[editorObjectID(obj)] = obj
 				}
 			}
@@ -1379,11 +1620,11 @@ func (e *Editor) retainLoadedStates(ctx context.Context, source *Editor) error {
 				if !found {
 					continue
 				}
-				target.state = prev.state
-				if target.Type == "TextObject" && prev.TextObject.layout != nil && target.TextObject.textDigest() == prev.TextObject.textDigest() {
+				target.setCompositeState(prev.compositeState())
+				if target.Type == "TextObject" && prev.Type == "TextObject" && prev.TextObject.layout != nil && target.TextObject.textDigest() == prev.TextObject.textDigest() {
 					target.TextObject.layout = prev.TextObject.layout
 				}
-				if len(prev.CompositeObject.states) != 0 {
+				if target.Type == "CompositeObject" && prev.Type == "CompositeObject" && len(prev.CompositeObject.states) != 0 {
 					target.CompositeObject.states = maps.Clone(prev.CompositeObject.states)
 				}
 			}
@@ -1417,7 +1658,7 @@ func (e *Editor) registeredResource(id string) editorResource {
 }
 
 // matchesRegisteredResource 核对同一注册标识的定义与内容，允许文件迁移但不复用已变化的资源
-// 入参: ctx 取消Context, source 原状态, before 原资源, id 资源标识, local 是否为会话资源
+// 入参: ctx 取消上下文, source 原状态, before 原资源, id 资源标识, local 是否为会话资源
 // 返回: bool 是否可保留注册映射, error 取消错误
 func (e *Editor) matchesRegisteredResource(ctx context.Context, source *Editor, before editorResource, id string, local bool) (bool, error) {
 	after := e.registeredResource(id)
@@ -1481,7 +1722,7 @@ func (e *Editor) restoreResourceSnapshot(state Editor) {
 	if state.identityCounter == nil {
 		state.identityCounter = e.identityCounter
 	}
-	state.history, state.historyIndex, state.historyLimit = e.history, e.historyIndex, e.historyLimit
+	state.history, state.historyIndex, state.historyLimit, state.historyBaseRefs = e.history, e.historyIndex, e.historyLimit, e.historyBaseRefs
 	state.serial, state.revision = e.serial, e.revision
 	if !sameBackend(state.backends.FontResources, e.backends.FontResources) {
 		state.clearFontResourceCache()
@@ -1492,6 +1733,88 @@ func (e *Editor) restoreResourceSnapshot(state Editor) {
 	state.saveTarget, state.sourceFile = e.saveTarget, e.sourceFile
 	state.fontRenderer, state.fontSourcesCache = nil, nil
 	state.fontMetrics = make(map[string]FontMetrics)
+	e.cowFreezeAll()
+	e.pageCOW.release()
 	*e = state
 	e.syncEncryptionHold()
+}
+
+// apply 合并同一文档的XML修改，再统一隔离其他文档及版本使用的文件
+// 入参: ctx 取消上下文, scan 修改前的文档引用
+// 返回: error 取消、引用或结构错误
+func (c *editorFontChange) apply(ctx context.Context, scan *editorFontDocument) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(c.patches) == 0 && len(c.files) == 0 {
+		return nil
+	}
+	changes := maps.Clone(c.files)
+	for name, patches := range c.patches {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		changes[name] = editorPatchXML(scan.files[name].data, patches)
+	}
+	if err := invalidateResourcePreviews(ctx, scan, changes, c.fonts...); err != nil {
+		return err
+	}
+	for name := range changes {
+		if _, explicit := c.patches[name]; explicit {
+			continue
+		}
+		if _, added := c.files[name]; added {
+			continue
+		}
+		if isFontFileSignatureProtected(scan.reader, scan.protectedFiles, scan.allProtected, name) {
+			delete(changes, name)
+		}
+	}
+	return scan.apply(ctx, changes)
+}
+
+// read 复用当前文档最近读取的字体，避免共享引用重复解压，不缓存错误或取消结果
+// 入参: ctx 取消上下文, reader 包快照, name 字体路径
+// 返回: []byte 只读字体数据, error 读取或取消错误
+func (c *editorBindingFontCache) read(ctx context.Context, reader *Reader, name string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	name = cleanPackagePath(name)
+	if c.source == name && c.data != nil {
+		return c.data, nil
+	}
+	c.source, c.data = "", nil
+	data, err := reader.readFileViewContext(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	c.source, c.data = name, data
+	return data, nil
+}
+
+// open 按字体内容、名称及集合索引复用最近的解析结果，不缓存错误或取消结果
+// 入参: ctx 取消上下文, backend 字体资源后端, file 字体文件, index 集合索引
+// 返回: *FontResource 只读字体资源, error 解析或取消错误
+func (c *editorBindingFontCache) open(ctx context.Context, backend FontResourceBackend, file FontFile, index int) (*FontResource, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	checksum := sha256.Sum256(file.Data)
+	if c.font != nil && c.checksum == checksum && c.name == file.Name && c.index == index {
+		return c.font, ctx.Err()
+	}
+	c.font = nil
+	font, err := backend.OpenFontResource(file, index)
+	if err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	c.checksum, c.name, c.index, c.font = checksum, file.Name, index, font
+	return font, nil
 }

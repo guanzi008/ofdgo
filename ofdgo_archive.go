@@ -17,7 +17,6 @@ package ofdgo
 import (
 	"archive/zip"
 	"bytes"
-	"compress/flate"
 	"context"
 	"fmt"
 	"hash/crc32"
@@ -26,18 +25,12 @@ import (
 	"path"
 	"strings"
 	"sync"
+
+	"github.com/xiaoqidun/gfxgo"
 )
 
 // archiveParallelMaxBytes 限制单条目并发预压缩的内存上限，超限文件回退主线程流式写出
 const archiveParallelMaxBytes = 32 << 20
-
-// archiveDefaultDeflaterPool 复用默认压缩等级编码器，不保留输出流引用
-var archiveDefaultDeflaterPool = sync.Pool{
-	New: func() any {
-		writer, _ := flate.NewWriter(io.Discard, flate.DefaultCompression)
-		return writer
-	},
-}
 
 // ArchiveFile 描述已生成的归档文件，不关闭调用方提供的源读取器
 type ArchiveFile struct {
@@ -58,6 +51,16 @@ type archiveEntryTask struct {
 	data []byte
 	err  error
 	done chan struct{}
+}
+
+// pooledGfxFlateWriteCloser 包装gfxgo池化高速DEFLATE压缩器并在关闭时自动归还
+type pooledGfxFlateWriteCloser struct {
+	writer *gfxgo.FlateWriter
+}
+
+// pooledGfxFlateReadCloser 包装gfxgo池化高速DEFLATE解压器并在关闭时自动归还
+type pooledGfxFlateReadCloser struct {
+	reader *gfxgo.FlateReader
 }
 
 // WriteArchive 分块归档文件，保持文件内容，有损选项在此仅提高ZIP压缩等级
@@ -116,9 +119,9 @@ func WriteArchive(ctx context.Context, writer io.Writer, files []ArchiveFile, op
 		}
 		return count, ctx.Err()
 	}
-	level := flate.DefaultCompression
+	level := 6
 	if options.Compression.Mode != CompressionUnchanged {
-		level = flate.BestCompression
+		level = 9
 	}
 	tasks := make([]*archiveEntryTask, len(files))
 	for i, file := range files {
@@ -135,18 +138,8 @@ func WriteArchive(ctx context.Context, writer io.Writer, files []ArchiveFile, op
 		workerWG.Add(1)
 		go func() {
 			defer workerWG.Done()
-			var fw *flate.Writer
-			if level == flate.BestCompression {
-				fw = acquireOutputDeflater(io.Discard)
-				defer releaseOutputDeflater(fw)
-			} else {
-				fw = archiveDefaultDeflaterPool.Get().(*flate.Writer)
-				fw.Reset(io.Discard)
-				defer func() {
-					fw.Reset(io.Discard)
-					archiveDefaultDeflaterPool.Put(fw)
-				}()
-			}
+			fw := gfxgo.AcquireFlateWriter(io.Discard, level)
+			defer gfxgo.ReleaseFlateWriter(fw)
 			copyBuf := make([]byte, 32<<10)
 			for task := range jobs {
 				if err := runCtx.Err(); err != nil {
@@ -272,9 +265,9 @@ func archiveMethod(name string) uint16 {
 }
 
 // compressArchiveEntry 单次读取输入并同时计算CRC32与Flate压缩流
-// 入参: ctx 取消上下文, input 输入源, fw 可复用Flate写入器, buffer 读取缓冲
+// 入参: ctx 取消上下文, input 输入源, fw 可复用gfxgo Flate写入器, buffer 读取缓冲
 // 返回: uint32 IEEE校验值, []byte 压缩数据, error 读取或压缩错误
-func compressArchiveEntry(ctx context.Context, input *Input, fw *flate.Writer, buffer []byte) (uint32, []byte, error) {
+func compressArchiveEntry(ctx context.Context, input *Input, fw *gfxgo.FlateWriter, buffer []byte) (uint32, []byte, error) {
 	size := input.Size()
 	var output bytes.Buffer
 	fw.Reset(&output)
@@ -314,19 +307,71 @@ func writeArchiveStream(ctx context.Context, archive *zip.Writer, file ArchiveFi
 	return nil
 }
 
-// configureArchive 统一归档压缩等级，在单个归档内复用压缩器
+// registerFastZipDecompressor 为ZIP阅读器注册gfxgo池化高速DEFLATE解压器
+// 入参: reader ZIP阅读器
+func registerFastZipDecompressor(reader *zip.Reader) {
+	if reader == nil {
+		return
+	}
+	reader.RegisterDecompressor(zip.Deflate, func(src io.Reader) io.ReadCloser {
+		return &pooledGfxFlateReadCloser{reader: gfxgo.AcquireFlateReader(src)}
+	})
+}
+
+// configureArchive 统一归档压缩等级并接入gfxgo高速池化DEFLATE压缩器复用
 // 入参: archive 归档写入器, options 压缩配置
 func configureArchive(archive *zip.Writer, options CompressionOptions) {
+	level := 6
 	if options.Mode != CompressionUnchanged {
-		var compressor *flate.Writer
-		archive.RegisterCompressor(zip.Deflate, func(writer io.Writer) (io.WriteCloser, error) {
-			if compressor == nil {
-				var err error
-				compressor, err = flate.NewWriter(writer, flate.BestCompression)
-				return compressor, err
-			}
-			compressor.Reset(writer)
-			return compressor, nil
-		})
+		level = 9
 	}
+	archive.RegisterCompressor(zip.Deflate, func(writer io.Writer) (io.WriteCloser, error) {
+		return &pooledGfxFlateWriteCloser{writer: gfxgo.AcquireFlateWriter(writer, level)}, nil
+	})
+}
+
+// Write 写入待压缩字节
+// 入参: data 输入字节
+// 返回: int 写入字节数, error 压缩错误
+func (p *pooledGfxFlateWriteCloser) Write(data []byte) (int, error) {
+	return p.writer.Write(data)
+}
+
+// Close 完成当前条目压缩并将压缩器归还全局强热池
+// 返回: error 刷新关闭错误
+func (p *pooledGfxFlateWriteCloser) Close() error {
+	err := p.writer.Close()
+	gfxgo.ReleaseFlateWriter(p.writer)
+	p.writer = nil
+	return err
+}
+
+// Read 读取解压后的字节
+// 入参: data 目标缓冲
+// 返回: int 读取字节数, error 读取或校验错误
+func (p *pooledGfxFlateReadCloser) Read(data []byte) (int, error) {
+	if p.reader == nil {
+		return 0, io.EOF
+	}
+	return p.reader.Read(data)
+}
+
+// WriteTo 零拷贝直通将解压数据写入目标流
+// 入参: dst 目标输出流
+// 返回: int64 写入字节数, error 读写错误
+func (p *pooledGfxFlateReadCloser) WriteTo(dst io.Writer) (int64, error) {
+	if p.reader == nil {
+		return 0, nil
+	}
+	return p.reader.WriteTo(dst)
+}
+
+// Close 归还池化DEFLATE解压器
+// 返回: error 关闭错误
+func (p *pooledGfxFlateReadCloser) Close() error {
+	if p.reader != nil {
+		gfxgo.ReleaseFlateReader(p.reader)
+		p.reader = nil
+	}
+	return nil
 }

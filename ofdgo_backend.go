@@ -178,7 +178,9 @@ func WithRenderBackends(backends RenderBackends) RendererOption {
 		} {
 			if !sameBackend(pair[0], pair[1]) {
 				r.backendStates = make(map[any]any)
+				r.sharedBackendMu.Lock()
 				r.sharedBackendStates = make(map[any]any)
+				r.sharedBackendMu.Unlock()
 				break
 			}
 		}
@@ -297,7 +299,7 @@ func (p RenderDocumentPage) ReadContent(ctx context.Context, reader *Reader) (*P
 	if reader == nil || p.Source.BaseLoc == "" {
 		return nil, fmt.Errorf("missing document page source")
 	}
-	return reader.PageContentContext(ctx, p.Source)
+	return reader.readPageContentUncached(ctx, p.Source, false)
 }
 
 // Info 返回配置中各能力的提供者，不依赖WebUI推断

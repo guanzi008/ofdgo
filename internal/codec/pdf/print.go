@@ -24,6 +24,7 @@ import (
 	"maps"
 	"strconv"
 
+	"github.com/xiaoqidun/gfxgo"
 	"github.com/xiaoqidun/pdfgo"
 )
 
@@ -52,16 +53,23 @@ type printStreamCopier struct {
 }
 
 // WritePrintPDF 从随机读取源组装打印纸面，保持矢量、文字、资源及透明组
-// 入参: ctx 输出上下文, writer 输出流, source 源PDF, size 源数据长度, sheets 有序纸面
+// 入参: ctx 输出上下文, writer 输出流, source 源PDF, size 源数据长度, sheets 有序纸面, info 文档信息字典
 // 返回: error 资源、编码、写入或取消错误
-func WritePrintPDF(ctx context.Context, writer io.Writer, source io.ReaderAt, size int64, sheets []PrintSheet) error {
+func WritePrintPDF(ctx context.Context, writer io.Writer, source io.ReaderAt, size int64, sheets []PrintSheet, info pdfgo.Dictionary) error {
+	return WritePrintPDFWithLimit(ctx, writer, source, size, sheets, info, 0)
+}
+
+// WritePrintPDFWithLimit 从随机读取源组装打印纸面并将单流解压上限透传至pdfgo阅读器
+// 入参: ctx 输出上下文, writer 输出流, source 源PDF, size 源数据长度, sheets 有序纸面, info 文档信息字典, maxStreamBytes 单流最大解压字节数（0默认，负值不限）
+// 返回: error 资源、编码、写入或取消错误
+func WritePrintPDFWithLimit(ctx context.Context, writer io.Writer, source io.ReaderAt, size int64, sheets []PrintSheet, info pdfgo.Dictionary, maxStreamBytes int64) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	var reader *pdfgo.Reader
 	if size > 0 {
 		var err error
-		reader, err = pdfgo.NewReader(source, size)
+		reader, err = pdfgo.NewReaderWithOptions(source, size, pdfgo.ReaderOptions{MaxStreamBytes: maxStreamBytes})
 		if err != nil {
 			return err
 		}
@@ -215,13 +223,13 @@ func WritePrintPDF(ctx context.Context, writer io.Writer, source io.ReaderAt, si
 			return err
 		}
 	}
-	return sw.Finish(nil, nil)
+	return sw.Finish(nil, info)
 }
 
 // WritePrintImages 逐纸面流式压缩并立刻写出光栅结果，消除多页打印时的整本内存峰值
-// 入参: ctx 输出上下文, writer 输出流, sheets 有序纸面, render 按索引渲染纸面
+// 入参: ctx 输出上下文, writer 输出流, sheets 有序纸面, info 文档信息字典, render 按索引渲染纸面
 // 返回: error 渲染、编码、写入或取消错误
-func WritePrintImages(ctx context.Context, writer io.Writer, sheets []PrintSheet, render func(int) (image.Image, error)) error {
+func WritePrintImages(ctx context.Context, writer io.Writer, sheets []PrintSheet, info pdfgo.Dictionary, render func(int) (image.Image, error)) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -231,7 +239,8 @@ func WritePrintImages(ctx context.Context, writer io.Writer, sheets []PrintSheet
 	}
 	var imgBuf bytes.Buffer
 	var content bytes.Buffer
-	var zw *zlib.Writer
+	zw := gfxgo.AcquireZlibWriter(&imgBuf, zlib.DefaultCompression)
+	defer gfxgo.ReleaseZlibWriter(zw)
 	var row []byte
 	for i, sheet := range sheets {
 		if err := ctx.Err(); err != nil {
@@ -260,11 +269,7 @@ func WritePrintImages(ctx context.Context, writer io.Writer, sheets []PrintSheet
 			row = row[:rowBytes]
 		}
 		imgBuf.Reset()
-		if zw == nil {
-			zw = zlib.NewWriter(&imgBuf)
-		} else {
-			zw.Reset(&imgBuf)
-		}
+		zw.Reset(&imgBuf)
 		if rgba, ok := img.(*image.RGBA); ok {
 			for y := b.Min.Y; y < b.Max.Y; y++ {
 				if err := ctx.Err(); err != nil {
@@ -345,18 +350,19 @@ func WritePrintImages(ctx context.Context, writer io.Writer, sheets []PrintSheet
 			return err
 		}
 	}
-	return sw.Finish(nil, nil)
+	return sw.Finish(nil, info)
 }
 
 // printPDFNumbers 编码内容流数值，不使用PDF语法不接受的科学记数法并校验有限性
 // 入参: out 内容流缓冲区, values 待编码数值
 // 返回: error 非有限数值错误
 func printPDFNumbers(out *bytes.Buffer, values ...float64) error {
+	var buf [64]byte
 	for _, value := range values {
 		if !finite(value) {
 			return fmt.Errorf("invalid print PDF number")
 		}
-		out.WriteString(strconv.FormatFloat(value, 'f', -1, 64))
+		out.Write(strconv.AppendFloat(buf[:0], value, 'f', -1, 64))
 		out.WriteByte(' ')
 	}
 	return nil

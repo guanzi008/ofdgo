@@ -16,11 +16,15 @@ package image
 
 import (
 	"bufio"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"image"
+	"image/color"
 	"io"
 	"math/bits"
+
+	"github.com/xiaoqidun/jxlgo"
 )
 
 // bmpColorMask 保存一个BMP颜色分量的位域位置和取值范围
@@ -34,6 +38,15 @@ type bmpColorMask struct {
 // 入参: input 图片输入流
 // 返回: image.Config 图片配置, string 图片格式, error 头部错误
 func DecodeConfig(input io.Reader) (image.Config, string, error) {
+	if raw, ok := input.(interface{ Bytes() []byte }); ok {
+		if data := raw.Bytes(); IsJXL(data) {
+			info, err := jxlgo.DecodeInfoBytes(context.Background(), data, jxlDecodeOptions(0, ignoreJXLWarning))
+			if err != nil {
+				return image.Config{}, "jxl", err
+			}
+			return image.Config{ColorModel: color.NRGBA64Model, Width: info.Width, Height: info.Height}, "jxl", nil
+		}
+	}
 	buffer := bufio.NewReader(input)
 	prefix, _ := buffer.Peek(34)
 	if IsTIFF(prefix) {
@@ -44,11 +57,18 @@ func DecodeConfig(input io.Reader) (image.Config, string, error) {
 		size := layout.DisplaySize()
 		return image.Config{Width: size.X, Height: size.Y}, "tiff", nil
 	}
+	if IsJXL(prefix) {
+		info, err := jxlgo.DecodeInfo(context.Background(), buffer, jxlDecodeOptions(0, ignoreJXLWarning))
+		if err != nil {
+			return image.Config{}, "jxl", err
+		}
+		return image.Config{ColorModel: color.NRGBA64Model, Width: info.Width, Height: info.Height}, "jxl", nil
+	}
 	if len(prefix) == 34 && string(prefix[:2]) == "BM" {
 		header := binary.LittleEndian.Uint32(prefix[14:18])
 		bpp := binary.LittleEndian.Uint16(prefix[28:30])
 		compression := binary.LittleEndian.Uint32(prefix[30:34])
-		if (bpp == 16 || bpp == 32 && compression == 3) && (header == 40 || header == 52 || header == 56 || header == 108 || header == 124) {
+		if (bpp == 16 || bpp == 32 && compression == 3 || (bpp == 24 || bpp == 32) && compression == 0 && header > 40) && (header == 40 || header == 52 || header == 56 || header == 108 || header == 124) {
 			size := int(header) + 14
 			if header == 40 && compression == 3 {
 				size += 12

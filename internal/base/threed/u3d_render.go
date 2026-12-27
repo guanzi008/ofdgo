@@ -19,7 +19,23 @@ import (
 	"fmt"
 	"image"
 	"math"
+	"sync"
 )
+
+// u3dFrameBufPool 复用U3D渲染SoA帧缓冲以消除逐帧大内存分配与GC停顿
+var u3dFrameBufPool = sync.Pool{
+	New: func() any {
+		return &u3dFrameBuf{}
+	},
+}
+
+// u3dFrameBuf 封装可池化复用的SoA深度、颜色、绘制序与透明片元头数组
+type u3dFrameBuf struct {
+	depths []float64
+	colors [][3]float64
+	orders []uint64
+	heads  []int32
+}
 
 // U3DCamera 定义沿正Z方向观察的相机，ScaleX和ScaleY为投影到像素的倍率
 // ToWorld按列存储，全零表示单位矩阵；Far为0且ClipFar为假时不设置远裁剪面
@@ -69,11 +85,19 @@ type Renderer struct {
 	model                                  *U3DModel
 	width, height                          int
 	remaining                              uint64
-	frame                                  []u3dPixel
+	depths                                 []float64
+	colors                                 [][3]float64
+	orders                                 []uint64
+	heads                                  []int32
 	output                                 *image.RGBA
 	viewport                               [4]float64
 	camera                                 U3DCamera
 	toCamera                               u3dMatrix
+	frustum                                [6][4]float64
+	clipFar                                bool
+	camWorldPos, orthoEye                  u3dVector
+	projCenterX, projCenterY               float64
+	invScaleX, invScaleY                   float64
 	scene                                  []u3dInstance
 	byNode                                 [][]int
 	connected                              []bool
@@ -103,14 +127,6 @@ type Renderer struct {
 	fragments                              int
 	scratch                                []int
 	order                                  uint64
-}
-
-// u3dPixel 保存不透明底色、最近深度及透明片元链
-type u3dPixel struct {
-	color [3]float64
-	depth float64
-	order uint64
-	head  int32
 }
 
 // u3dFragment 保存等待按像素深度混合的透明或非覆盖片元
@@ -230,15 +246,40 @@ func (r *Renderer) Render(options U3DRenderOptions, passes []U3DViewPass) (*imag
 			}
 		}
 	}
-	r.frame = make([]u3dPixel, options.Width*options.Height)
+	pixelCount := options.Width * options.Height
+	fb := u3dFrameBufPool.Get().(*u3dFrameBuf)
+	if cap(fb.depths) < pixelCount {
+		fb.depths = make([]float64, pixelCount)
+		fb.colors = make([][3]float64, pixelCount)
+		fb.orders = make([]uint64, pixelCount)
+		fb.heads = make([]int32, pixelCount)
+	} else {
+		fb.depths = fb.depths[:pixelCount]
+		fb.colors = fb.colors[:pixelCount]
+		fb.orders = fb.orders[:pixelCount]
+		fb.heads = fb.heads[:pixelCount]
+	}
+	r.depths = fb.depths
+	r.colors = fb.colors
+	r.orders = fb.orders
+	r.heads = fb.heads
+	defer func() {
+		r.depths = nil
+		r.colors = nil
+		r.orders = nil
+		r.heads = nil
+		if cap(fb.depths) <= 1<<20 {
+			u3dFrameBufPool.Put(fb)
+		}
+	}()
 	r.output = image.NewRGBA(image.Rect(0, 0, options.Width, options.Height))
-	for i := range r.frame {
-		if i%4096 == 0 {
+	for i := range r.colors {
+		if i&4095 == 0 {
 			if err := r.ctx.Err(); err != nil {
 				return nil, err
 			}
 		}
-		r.frame[i].color = background
+		r.colors[i] = background
 	}
 	if r.view != nil {
 		if err := r.viewLayers(r.view.Backdrops); err != nil {
@@ -255,16 +296,18 @@ func (r *Renderer) Render(options U3DRenderOptions, passes []U3DViewPass) (*imag
 			return nil, err
 		}
 	}
-	for i, pixel := range r.frame {
-		if i%4096 == 0 {
+	pix := r.output.Pix
+	for i, col := range r.colors {
+		if i&4095 == 0 {
 			if err := r.ctx.Err(); err != nil {
 				return nil, err
 			}
 		}
-		for component, v := range pixel.color {
-			r.output.Pix[i*4+component] = byte(math.Round(min(1, max(0, v)) * 255))
-		}
-		r.output.Pix[i*4+3] = 255
+		off := i * 4
+		pix[off] = byte(math.Round(min(1, max(0, col[0])) * 255))
+		pix[off+1] = byte(math.Round(min(1, max(0, col[1])) * 255))
+		pix[off+2] = byte(math.Round(min(1, max(0, col[2])) * 255))
+		pix[off+3] = 255
 	}
 	if err := r.ctx.Err(); err != nil {
 		return nil, err
@@ -397,6 +440,20 @@ func (r *Renderer) SelectView(options U3DRenderOptions) ([]U3DViewPass, error) {
 	if !ok {
 		return nil, fmt.Errorf("invalid U3D camera transform")
 	}
+	r.frustum = r.frustumPlanes()
+	r.clipFar = r.camera.ClipFar || r.camera.Far != 0
+	r.camWorldPos = u3dVector{r.camera.ToWorld[12], r.camera.ToWorld[13], r.camera.ToWorld[14]}
+	if !r.camera.Perspective {
+		if r.camera.ToWorld == ([16]float64{}) {
+			r.orthoEye = u3dVector{0, 0, -1}
+		} else {
+			r.orthoEye = (u3dVector{-r.camera.ToWorld[8], -r.camera.ToWorld[9], -r.camera.ToWorld[10]}).unit()
+		}
+	}
+	r.projCenterX = r.viewport[0] + r.viewport[2]/2 + r.camera.ShiftX
+	r.projCenterY = r.viewport[1] + r.viewport[3]/2 + r.camera.ShiftY
+	r.invScaleX = 1 / r.camera.ScaleX
+	r.invScaleY = 1 / r.camera.ScaleY
 	return passes, nil
 }
 
@@ -474,33 +531,48 @@ func (r *Renderer) renderPass(pass U3DViewPass, passIndex int, last bool) error 
 	if pass.Attributes > 1 || pass.FogMode > 2 {
 		return fmt.Errorf("invalid U3D render pass")
 	}
+	var fog *u3dPassFog
 	if pass.Attributes&1 != 0 {
-		for _, v := range append(pass.FogColor[:], pass.FogNear, pass.FogFar) {
+		for _, v := range [...]float32{pass.FogColor[0], pass.FogColor[1], pass.FogColor[2], pass.FogColor[3], pass.FogNear, pass.FogFar} {
 			if !finite(float64(v)) {
 				return fmt.Errorf("invalid U3D fog value")
 			}
 		}
-		if pass.FogMode == 0 && (pass.FogFar <= pass.FogNear || !finite(float64(pass.FogFar)-float64(pass.FogNear))) || pass.FogMode != 0 && pass.FogFar <= 0 {
+		fogNear, fogFar := float64(pass.FogNear), float64(pass.FogFar)
+		if pass.FogMode == 0 && (fogFar <= fogNear || !finite(fogFar-fogNear)) || pass.FogMode != 0 && fogFar <= 0 {
 			return fmt.Errorf("invalid U3D fog range")
 		}
+		prepared := u3dPassFog{
+			mode:   pass.FogMode,
+			fogFar: fogFar,
+			span:   fogFar - fogNear,
+			color:  [3]float64{float64(pass.FogColor[0]), float64(pass.FogColor[1]), float64(pass.FogColor[2])},
+		}
+		if pass.FogMode == 0 {
+			prepared.invSpan = 1 / prepared.span
+		} else {
+			prepared.expScale = math.Log(100) / fogFar
+		}
+		fog = &prepared
 	}
 	for i, instance := range r.scene {
-		if i%256 == 0 {
+		if i&255 == 0 {
 			if err := r.ctx.Err(); err != nil {
 				return err
 			}
 		}
 		r.members[i] = pass.Root == "" || r.model.Nodes[instance.node].Name == pass.Root || instance.parent >= 0 && r.members[instance.parent]
 	}
-	for i := range r.frame {
-		if i%4096 == 0 {
+	inf := math.Inf(1)
+	clear(r.orders)
+	for i := range r.depths {
+		if i&4095 == 0 {
 			if err := r.ctx.Err(); err != nil {
 				return err
 			}
 		}
-		r.frame[i].depth = math.Inf(1)
-		r.frame[i].order = 0
-		r.frame[i].head = -1
+		r.depths[i] = inf
+		r.heads[i] = -1
 	}
 	r.fragments = 0
 	if r.mode.shaded() {
@@ -510,12 +582,12 @@ func (r *Renderer) renderPass(pass U3DViewPass, passIndex int, last bool) error 
 	}
 	if r.mode == U3DRenderHiddenWireframe {
 		r.depthOnly = true
-		if err := r.drawScene(pass, passIndex); err != nil {
+		if err := r.drawScene(fog, passIndex); err != nil {
 			return err
 		}
 		r.depthOnly = false
 	}
-	if err := r.drawScene(pass, passIndex); err != nil {
+	if err := r.drawScene(fog, passIndex); err != nil {
 		return err
 	}
 	if last {
@@ -527,9 +599,9 @@ func (r *Renderer) renderPass(pass U3DViewPass, passIndex int, last bool) error 
 }
 
 // drawScene 绘制当前轮次中的可见模型，不重置深度及片元缓存
-// 入参: pass 绘制轮次, passIndex 轮次索引
+// 入参: fog 雾效常量, passIndex 轮次索引
 // 返回: error 场景、资源或取消错误
-func (r *Renderer) drawScene(pass U3DViewPass, passIndex int) error {
+func (r *Renderer) drawScene(fog *u3dPassFog, passIndex int) error {
 	for i, instance := range r.scene {
 		if err := r.ctx.Err(); err != nil {
 			return err
@@ -545,7 +617,7 @@ func (r *Renderer) drawScene(pass U3DViewPass, passIndex int) error {
 		if mesh == nil {
 			continue
 		}
-		if err := r.drawMesh(instance, node, mesh, pass, passIndex); err != nil {
+		if err := r.drawMesh(instance, node, mesh, fog, passIndex); err != nil {
 			return err
 		}
 	}

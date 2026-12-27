@@ -25,17 +25,33 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"maps"
 	"math"
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/emmansun/gmsm/padding"
 	"github.com/emmansun/gmsm/sm4"
 )
+
+// sm4CryptoBufSize 指定SM4加解密池化缓冲大小，为分组大小的整数倍
+const sm4CryptoBufSize = 128 << 10
+
+// sm4ParallelEntryLimit 限制并发SM4内存加密的单条目明文上限，超限条目走流式直写
+const sm4ParallelEntryLimit = 4 << 20
+
+// sm4CryptoBufPool 复用SM4流式加解密大块缓冲，归还前强制清零防止明文残留
+var sm4CryptoBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, sm4CryptoBufSize)
+		return &buf
+	},
+}
 
 // encryptedEntryLayer 记录单个密文条目的一层SM4解密参数
 type encryptedEntryLayer struct {
@@ -192,6 +208,59 @@ func EncryptPackageTo(ctx context.Context, input *Input, writer io.Writer, optio
 	}
 	defer r.Close()
 	return encryptPackageToWriter(ctx, writer, r, options, nil)
+}
+
+// DecryptPackage 对GM/T0099加密OFD包执行解密并返回完整明文OFD字节，保留原有全部条目与先签后加密签章
+// 入参: data 加密或明文OFD包字节, options 解密凭据及阅读选项
+// 返回: []byte 明文OFD包字节, error 凭据、读取或解密错误
+func DecryptPackage(data []byte, options ...ReaderOption) ([]byte, error) {
+	return DecryptPackageContext(context.Background(), data, options...)
+}
+
+// DecryptPackageContext 按取消上下文对GM/T0099加密OFD包执行解密并返回完整明文OFD字节
+// 入参: ctx 取消上下文，nil使用后台上下文, data 加密或明文OFD包字节, options 解密凭据及阅读选项
+// 返回: []byte 明文OFD包字节, error 凭据、读取、解密或取消错误
+func DecryptPackageContext(ctx context.Context, data []byte, options ...ReaderOption) ([]byte, error) {
+	var output bytes.Buffer
+	if _, err := DecryptPackageTo(ctx, &Input{reader: bytes.NewReader(data), size: int64(len(data))}, &output, options...); err != nil {
+		return nil, err
+	}
+	return output.Bytes(), nil
+}
+
+// DecryptPackageTo 按取消上下文对OFD输入执行流式GM/T0099解密并写出明文OFD包，不关闭输入或输出流
+// 输入为未加密OFD包时原样直通写出；出错时调用方应丢弃部分输出
+// 入参: ctx 取消上下文，nil使用后台上下文, input 输入源, writer 目标输出流, options 解密凭据及阅读选项
+// 返回: int64 写出字节数, error 凭据、读取、解密或取消错误
+func DecryptPackageTo(ctx context.Context, input *Input, writer io.Writer, options ...ReaderOption) (int64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if input == nil {
+		return 0, fmt.Errorf("missing input")
+	}
+	if writer == nil {
+		return 0, fmt.Errorf("nil output writer")
+	}
+	if err := sameOutputFile(input.info, writer); err != nil {
+		return 0, err
+	}
+	r, err := NewReaderContext(ctx, input, options...)
+	if err != nil {
+		return 0, err
+	}
+	defer r.Close()
+	var count int64
+	out := convertWriter{ctx: ctx, writer: writer, count: &count}
+	if !r.Encryption().Encrypted {
+		_, err = io.Copy(out, io.NewSectionReader(input, 0, input.Size()))
+		return count, err
+	}
+	err = signatureWriteZIPOverlayTo(ctx, out, nil, r.encryptedSource(), r.files, nil, CompressionOptions{}, r.entryLimit())
+	return count, err
 }
 
 // newSM4CBCDecryptReader 构造流式SM4-CBC解密读取器
@@ -577,20 +646,33 @@ func decodeEncryptionBase64(value string) ([]byte, error) {
 	return base64.StdEncoding.DecodeString(strings.ReplaceAll(strings.ReplaceAll(value, " ", ""), "\t", ""))
 }
 
-// streamEncryptSM4CBC 按固定块流式执行SM4-CBC加密及PKCS#7填充并直接写出目标流
-// 入参: ctx 取消上下文, dst 密文写入器, src 明文读取器, key 加密密钥, iv 初始向量
-// 返回: error 加密或取消错误
-func streamEncryptSM4CBC(ctx context.Context, dst io.Writer, src io.Reader, key, iv []byte) error {
-	block, err := sm4.NewCipher(key)
-	if err != nil {
-		return err
+// acquireSM4Buf 从对象池借用SM4加解密专用缓冲
+// 返回: *[]byte 128KiB缓冲指针
+func acquireSM4Buf() *[]byte {
+	return sm4CryptoBufPool.Get().(*[]byte)
+}
+
+// releaseSM4Buf 清零后归还SM4加解密专用缓冲，避免明文或密文片段滞留内存
+// 入参: buf 待归还缓冲指针
+func releaseSM4Buf(buf *[]byte) {
+	if buf == nil {
+		return
 	}
+	clear(*buf)
+	sm4CryptoBufPool.Put(buf)
+}
+
+// streamEncryptSM4CBCBlock 复用已初始化的SM4分组密码器与清零缓冲池流式加密明文流
+// 入参: ctx 取消上下文, dst 密文写入器, src 明文读取器, block 已初始化SM4密码器, iv 初始向量
+// 返回: error 加密或取消错误
+func streamEncryptSM4CBCBlock(ctx context.Context, dst io.Writer, src io.Reader, block cipher.Block, iv []byte) error {
 	if len(iv) != block.BlockSize() {
 		return fmt.Errorf("invalid SM4 IV length")
 	}
 	mode := cipher.NewCBCEncrypter(block, iv)
-	buf := make([]byte, 32*1024)
-	defer clear(buf)
+	bufPtr := acquireSM4Buf()
+	defer releaseSM4Buf(bufPtr)
+	buf := *bufPtr
 	pending := 0
 	for {
 		if err := ctx.Err(); err != nil {
@@ -627,8 +709,44 @@ func streamEncryptSM4CBC(ctx context.Context, dst io.Writer, src io.Reader, key,
 		buf[i] = pad
 	}
 	mode.CryptBlocks(buf[:sm4.BlockSize], buf[:sm4.BlockSize])
-	_, err = dst.Write(buf[:sm4.BlockSize])
+	_, err := dst.Write(buf[:sm4.BlockSize])
 	return err
+}
+
+// encryptSM4CBCBytesBlock 复用SM4分组密码器对内存明文执行单次分配原地CBC加密及PKCS#7填充
+// 入参: block 已初始化SM4密码器, iv 初始向量, plain 明文字节
+// 返回: []byte 密文字节, error 参数错误
+func encryptSM4CBCBytesBlock(block cipher.Block, iv, plain []byte) ([]byte, error) {
+	if len(iv) != block.BlockSize() {
+		return nil, fmt.Errorf("invalid SM4 IV length")
+	}
+	pad := sm4.BlockSize - len(plain)%sm4.BlockSize
+	out := make([]byte, len(plain)+pad)
+	copy(out, plain)
+	for i := len(plain); i < len(out); i++ {
+		out[i] = byte(pad)
+	}
+	cipher.NewCBCEncrypter(block, iv).CryptBlocks(out, out)
+	return out, nil
+}
+
+// readerEntryPlainSize 估算阅读器中指定逻辑条目的明文字节大小，用于决定并发内存加密或流式直写
+// 入参: r 文档阅读器, name 逻辑路径
+// 返回: int64 估算字节数, bool 是否已知
+func readerEntryPlainSize(r *Reader, name string) (int64, bool) {
+	clean := cleanPackagePath(name)
+	if raw, ok := r.files[clean]; ok {
+		return int64(len(raw)), true
+	}
+	if f, ok := r.zipFileByClean(clean); ok && f.UncompressedSize64 <= math.MaxInt64 {
+		return int64(f.UncompressedSize64), true
+	}
+	if r.encrypted != nil {
+		if sz, ok := r.encrypted.size(clean); ok && sz <= math.MaxInt64 {
+			return int64(sz), true
+		}
+	}
+	return 0, false
 }
 
 // encryptPackageToWriter 流式逐条加密阅读器中的包条目并直接写出ZIP归档
@@ -645,11 +763,12 @@ func encryptPackageToWriter(ctx context.Context, writer io.Writer, r *Reader, op
 	if err := validateEncryptionOptions(options); err != nil {
 		return 0, err
 	}
-	if len(r.fileNames) == 0 {
+	if r.archiveEntryCount() == 0 && len(r.files) == 0 && len(r.fileNames) == 0 && r.encryptedSource() == nil {
 		if err := r.indexPackageContext(ctx); err != nil {
 			return 0, err
 		}
 	}
+	fileNames := r.ensureFileNames()
 	provider := options.Provider
 	if provider == nil {
 		provider = GMCryptoProvider{}
@@ -663,6 +782,14 @@ func encryptPackageToWriter(ctx context.Context, writer io.Writer, r *Reader, op
 	}
 	defer clear(key)
 	defer clear(mapIV)
+	var keyBlock, kekBlock cipher.Block
+	if isDefaultProvider {
+		var err error
+		keyBlock, err = sm4.NewCipher(key)
+		if err != nil {
+			return 0, err
+		}
+	}
 	id := "E" + hex.EncodeToString(identifier)
 	seed := encryptionSeed{ID: id, Method: "1.1.1"}
 	var kek []byte
@@ -674,12 +801,23 @@ func encryptPackageToWriter(ctx context.Context, writer io.Writer, r *Reader, op
 			return 0, err
 		}
 		defer clear(kek)
+		if isDefaultProvider {
+			kekBlock, err = sm4.NewCipher(kek)
+			if err != nil {
+				return 0, err
+			}
+		}
 		wrapIV := make([]byte, 16)
 		if _, err := rand.Read(wrapIV); err != nil {
 			return 0, err
 		}
 		defer clear(wrapIV)
-		wrapped, err := provider.EncryptSM4(kek, wrapIV, key)
+		var wrapped []byte
+		if kekBlock != nil {
+			wrapped, err = encryptSM4CBCBytesBlock(kekBlock, wrapIV, key)
+		} else {
+			wrapped, err = provider.EncryptSM4(kek, wrapIV, key)
+		}
 		if err != nil {
 			return 0, err
 		}
@@ -699,7 +837,7 @@ func encryptPackageToWriter(ctx context.Context, writer io.Writer, r *Reader, op
 			seed.Users = append(seed.Users, encryptionUser{Name: recipient.UserName, Role: recipient.UserType, Certificate: base64.StdEncoding.EncodeToString(certificate), Key: base64.StdEncoding.EncodeToString(wrapped), IV: base64.StdEncoding.EncodeToString(mapIV)})
 		}
 	}
-	names := slices.Sorted(maps.Keys(r.fileNames))
+	names := slices.Sorted(maps.Keys(fileNames))
 	entries := encryptionEntries{XMLName: xml.Name{Space: ofdNamespace2016, Local: "EncryptEntries"}, ID: id, Entries: make([]encryptionEntry, 0, len(names))}
 	entryIVs := make([][]byte, len(names))
 	defer func() {
@@ -721,7 +859,12 @@ func encryptPackageToWriter(ctx context.Context, writer io.Writer, r *Reader, op
 	if err != nil {
 		return 0, err
 	}
-	mapData, err := provider.EncryptSM4(key, mapIV, plainMap)
+	var mapData []byte
+	if keyBlock != nil {
+		mapData, err = encryptSM4CBCBytesBlock(keyBlock, mapIV, plainMap)
+	} else {
+		mapData, err = provider.EncryptSM4(key, mapIV, plainMap)
+	}
 	clear(plainMap)
 	if err != nil {
 		return 0, err
@@ -730,7 +873,7 @@ func encryptPackageToWriter(ctx context.Context, writer io.Writer, r *Reader, op
 	if err != nil {
 		return 0, err
 	}
-	list := encryptionList{Records: []encryptionRecord{{ID: id, Provider: encryptionProvider{Name: "OFDGo", Version: "1.0"}, Scope: "All", Date: time.Now().Format(time.RFC3339), Seed: "/Encrypt/DecryptSeed.dat", Entries: "/Encrypt/Entries.dat"}}}
+	list := encryptionList{Records: []encryptionRecord{{ID: id, Provider: encryptionProvider{Name: ofdCreator, Version: "1.0"}, Scope: "All", Date: time.Now().Format(time.RFC3339), Seed: "/Encrypt/DecryptSeed.dat", Entries: "/Encrypt/Entries.dat"}}}
 	listData, err := xml.Marshal(list)
 	if err != nil {
 		return 0, err
@@ -740,7 +883,8 @@ func encryptPackageToWriter(ctx context.Context, writer io.Writer, r *Reader, op
 	}
 	var count int64
 	counting := convertWriter{ctx: ctx, writer: writer, count: &count}
-	archive := zip.NewWriter(counting)
+	buffered, bw := wrapBufferedOutput(counting)
+	archive := zip.NewWriter(buffered)
 	writeStoreEntry := func(entryName string, payload []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -758,50 +902,265 @@ func encryptPackageToWriter(ctx context.Context, writer io.Writer, r *Reader, op
 	if err := writeStoreEntry("Encrypt/Entries.dat", mapData); err != nil {
 		return count, err
 	}
-	for i, name := range names {
-		if i > 0 {
-			if err := progress.report("encrypt", i, len(names)); err != nil {
-				return count, err
+	workers := min(conversionWorkers(ctx), 8)
+	if isDefaultProvider && len(names) >= 2 && workers > 1 {
+		if workers > len(names) {
+			workers = len(names)
+		}
+		type sm4EncJob struct {
+			index  int
+			name   string
+			path   string
+			iv     []byte
+			est    int64
+			cipher []byte
+			crc    uint32
+			err    error
+			done   chan struct{}
+		}
+		window := min(workers*2, 16)
+		maxInFlight := int64(min(workers*8, 64)) << 20
+		workCtx, workCancel := context.WithCancel(ctx)
+		jobs := make(chan *sm4EncJob, window)
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				copyBuf := acquireSM4Buf()
+				defer releaseSM4Buf(copyBuf)
+				var scratch bytes.Buffer
+				for job := range jobs {
+					if err := workCtx.Err(); err != nil {
+						job.err = err
+						close(job.done)
+						continue
+					}
+					clean := cleanPackagePath(job.name)
+					if raw, ok := r.files[clean]; ok {
+						enc, encErr := encryptSM4CBCBytesBlock(keyBlock, job.iv, raw)
+						if encErr != nil {
+							job.err = encErr
+						} else {
+							job.cipher = enc
+							job.crc = crc32.ChecksumIEEE(enc)
+						}
+						close(job.done)
+						continue
+					}
+					rc, openErr := r.openFile(job.name)
+					if openErr != nil {
+						job.err = openErr
+						close(job.done)
+						continue
+					}
+					scratch.Reset()
+					if job.est > 0 && scratch.Cap() < int(job.est) {
+						scratch.Grow(int(job.est))
+					}
+					_, readErr := io.CopyBuffer(&scratch, imageInput{ReadCloser: rc, ctx: workCtx}, *copyBuf)
+					closeErr := rc.Close()
+					plainBytes := scratch.Bytes()
+					if readErr != nil {
+						clear(plainBytes)
+						job.err = readErr
+					} else if closeErr != nil {
+						clear(plainBytes)
+						job.err = closeErr
+					} else {
+						enc, encErr := encryptSM4CBCBytesBlock(keyBlock, job.iv, plainBytes)
+						clear(plainBytes)
+						if encErr != nil {
+							job.err = encErr
+						} else {
+							job.cipher = enc
+							job.crc = crc32.ChecksumIEEE(enc)
+						}
+					}
+					if scratch.Cap() > sm4ParallelEntryLimit {
+						scratch = bytes.Buffer{}
+					}
+					close(job.done)
+				}
+			}()
+		}
+		ring := make([]*sm4EncJob, window)
+		head, ringCount := 0, 0
+		var inFlight int64
+		writeHead := func() error {
+			job := ring[head]
+			ring[head] = nil
+			head = (head + 1) % window
+			ringCount--
+			if job.done != nil {
+				<-job.done
 			}
-		}
-		if err := ctx.Err(); err != nil {
-			return count, err
-		}
-		entryPath := fmt.Sprintf("Encrypt/Files/%d.dat", i)
-		if isDefaultProvider {
-			rc, openErr := r.openFile(name)
+			inFlight -= job.est
+			if job.index > 0 {
+				if err := progress.report("encrypt", job.index, len(names)); err != nil {
+					job.cipher = nil
+					return err
+				}
+			}
+			if err := ctx.Err(); err != nil {
+				job.cipher = nil
+				return err
+			}
+			if job.err != nil {
+				return job.err
+			}
+			if job.done != nil {
+				fh := zip.FileHeader{Name: job.path}
+				prepareOutputHeader(&fh, zip.Store, uint64(len(job.cipher)), uint64(len(job.cipher)), job.crc)
+				dst, createErr := archive.CreateRaw(&fh)
+				if createErr != nil {
+					job.cipher = nil
+					return createErr
+				}
+				_, writeErr := dst.Write(job.cipher)
+				job.cipher = nil
+				return writeErr
+			}
+			rc, openErr := r.openFile(job.name)
 			if openErr != nil {
-				return count, openErr
+				return openErr
 			}
-			dst, createErr := archive.CreateHeader(&zip.FileHeader{Name: entryPath, Method: zip.Store})
+			dst, createErr := archive.CreateHeader(&zip.FileHeader{Name: job.path, Method: zip.Store})
 			if createErr != nil {
 				_ = rc.Close()
-				return count, createErr
+				return createErr
 			}
-			encErr := streamEncryptSM4CBC(ctx, dst, rc, key, entryIVs[i])
+			encErr := streamEncryptSM4CBCBlock(ctx, dst, rc, keyBlock, job.iv)
 			closeErr := rc.Close()
+			if encErr != nil {
+				return encErr
+			}
+			return closeErr
+		}
+		drainReady := func() error {
+			for ringCount > 0 {
+				front := ring[head]
+				if front.done != nil {
+					select {
+					case <-front.done:
+					default:
+						return nil
+					}
+				}
+				if err := writeHead(); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		var pipeErr error
+		for i, name := range names {
+			if err := ctx.Err(); err != nil {
+				pipeErr = err
+				break
+			}
+			entryPath := fmt.Sprintf("Encrypt/Files/%d.dat", i)
+			est, known := readerEntryPlainSize(r, name)
+			var job *sm4EncJob
+			if known && est <= sm4ParallelEntryLimit {
+				estBytes := est + sm4.BlockSize
+				if err := drainReady(); err != nil {
+					pipeErr = err
+					break
+				}
+				for ringCount >= window || ringCount > 0 && inFlight+estBytes > maxInFlight {
+					if err := writeHead(); err != nil {
+						pipeErr = err
+						break
+					}
+				}
+				if pipeErr != nil {
+					break
+				}
+				job = &sm4EncJob{index: i, name: name, path: entryPath, iv: entryIVs[i], est: estBytes, done: make(chan struct{})}
+				ring[(head+ringCount)%window] = job
+				ringCount++
+				inFlight += estBytes
+				jobs <- job
+			} else {
+				if err := drainReady(); err != nil {
+					pipeErr = err
+					break
+				}
+				for ringCount >= window {
+					if err := writeHead(); err != nil {
+						pipeErr = err
+						break
+					}
+				}
+				if pipeErr != nil {
+					break
+				}
+				job = &sm4EncJob{index: i, name: name, path: entryPath, iv: entryIVs[i]}
+				ring[(head+ringCount)%window] = job
+				ringCount++
+			}
+		}
+		if pipeErr == nil {
+			for ringCount > 0 {
+				if err := writeHead(); err != nil {
+					pipeErr = err
+					break
+				}
+			}
+		}
+		workCancel()
+		close(jobs)
+		wg.Wait()
+		if pipeErr != nil {
+			return count, pipeErr
+		}
+	} else {
+		for i, name := range names {
+			if i > 0 {
+				if err := progress.report("encrypt", i, len(names)); err != nil {
+					return count, err
+				}
+			}
+			if err := ctx.Err(); err != nil {
+				return count, err
+			}
+			entryPath := fmt.Sprintf("Encrypt/Files/%d.dat", i)
+			if isDefaultProvider {
+				rc, openErr := r.openFile(name)
+				if openErr != nil {
+					return count, openErr
+				}
+				dst, createErr := archive.CreateHeader(&zip.FileHeader{Name: entryPath, Method: zip.Store})
+				if createErr != nil {
+					_ = rc.Close()
+					return count, createErr
+				}
+				encErr := streamEncryptSM4CBCBlock(ctx, dst, rc, keyBlock, entryIVs[i])
+				closeErr := rc.Close()
+				if encErr != nil {
+					return count, encErr
+				}
+				if closeErr != nil {
+					return count, closeErr
+				}
+				continue
+			}
+			_, borrowed := r.files[cleanPackagePath(name)]
+			plain, readErr := r.readFileViewContext(ctx, name)
+			if readErr != nil {
+				return count, readErr
+			}
+			cipherData, encErr := provider.EncryptSM4(key, entryIVs[i], plain)
+			if !borrowed {
+				clear(plain)
+			}
 			if encErr != nil {
 				return count, encErr
 			}
-			if closeErr != nil {
-				return count, closeErr
+			if err := writeStoreEntry(entryPath, cipherData); err != nil {
+				return count, err
 			}
-			continue
-		}
-		_, borrowed := r.files[cleanPackagePath(name)]
-		plain, readErr := r.readFileViewContext(ctx, name)
-		if readErr != nil {
-			return count, readErr
-		}
-		cipherData, encErr := provider.EncryptSM4(key, entryIVs[i], plain)
-		if !borrowed {
-			clear(plain)
-		}
-		if encErr != nil {
-			return count, encErr
-		}
-		if err := writeStoreEntry(entryPath, cipherData); err != nil {
-			return count, err
 		}
 	}
 	for i, entryIV := range entryIVs {
@@ -815,7 +1174,13 @@ func encryptPackageToWriter(ctx context.Context, writer io.Writer, r *Reader, op
 			if _, randErr := rand.Read(entryWrapIV); randErr != nil {
 				return count, randErr
 			}
-			wrapped, encErr := provider.EncryptSM4(kek, entryWrapIV, key)
+			var wrapped []byte
+			var encErr error
+			if kekBlock != nil {
+				wrapped, encErr = encryptSM4CBCBytesBlock(kekBlock, entryWrapIV, key)
+			} else {
+				wrapped, encErr = provider.EncryptSM4(kek, entryWrapIV, key)
+			}
 			if encErr != nil {
 				clear(entryWrapIV)
 				return count, encErr
@@ -843,6 +1208,11 @@ func encryptPackageToWriter(ctx context.Context, writer io.Writer, r *Reader, op
 	}
 	if err := archive.Close(); err != nil {
 		return count, err
+	}
+	if bw != nil {
+		if err := bw.Flush(); err != nil {
+			return count, err
+		}
 	}
 	if err := progress.report("encrypt", len(names), len(names)); err != nil {
 		return count, err
@@ -1125,7 +1495,14 @@ func (s *encryptedPackageSource) open(name string) (io.ReadCloser, error) {
 	}
 	clean := cleanPackagePath(name)
 	if f, ok := s.plain[clean]; ok {
-		return f.Open()
+		rc, err := f.Open()
+		if err != nil {
+			return nil, err
+		}
+		if s.entryLimit > 0 {
+			return &limitedEntryReader{ReadCloser: rc, name: clean, remaining: s.entryLimit, limit: s.entryLimit}, nil
+		}
+		return rc, nil
 	}
 	spec, ok := s.entries[clean]
 	if !ok || spec.file == nil {
@@ -1138,6 +1515,10 @@ func (s *encryptedPackageSource) open(name string) (io.ReadCloser, error) {
 			return nil, err
 		}
 		current := rc
+		if s.entryLimit > 0 {
+			readLimit := encryptedEntryReadLimit(s.entryLimit, len(spec.layers))
+			current = &limitedEntryReader{ReadCloser: current, name: clean, remaining: readLimit, limit: readLimit}
+		}
 		for _, layer := range spec.layers {
 			next, err := newSM4CBCDecryptReader(current, layer.key, layer.iv)
 			if err != nil {
@@ -1145,6 +1526,9 @@ func (s *encryptedPackageSource) open(name string) (io.ReadCloser, error) {
 				return nil, err
 			}
 			current = next
+		}
+		if s.entryLimit > 0 {
+			current = &limitedEntryReader{ReadCloser: current, name: clean, remaining: s.entryLimit, limit: s.entryLimit}
 		}
 		return current, nil
 	}
@@ -1332,6 +1716,7 @@ func (r *Reader) openContext(ctx context.Context, options []ReaderOption) (err e
 			r.encHold = nil
 			r.encryption = nil
 			r.encrypted = nil
+			r.releaseZipScratch()
 		}
 	}()
 	if err := r.indexPackageContext(ctx); err != nil {
@@ -1386,10 +1771,13 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 	if len(settings.credentials) == 0 {
 		return ErrCredentialsRequired
 	}
+	if err := r.materializeStdZip(ctx, true); err != nil {
+		return err
+	}
 	limit := r.entryLimit()
 	nodes := make(map[string]decryptNode, len(r.fileIndex)+len(r.files))
-	for name, f := range r.fileIndex {
-		nodes[name] = decryptNode{file: f}
+	for name, idx := range r.fileIndex {
+		nodes[name] = decryptNode{file: r.zip.File[idx]}
 	}
 	for name, raw := range r.files {
 		nodes[name] = decryptNode{raw: raw}
@@ -1425,6 +1813,8 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 	type cachedEntrySeed struct {
 		key        []byte
 		iv         []byte
+		sharedKey  []byte
+		sharedIV   []byte
 		credIndex  int
 		samePolicy bool
 	}
@@ -1476,6 +1866,7 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 		extraSeeds := make(map[string]bool)
 		seedCache := make(map[string]cachedEntrySeed)
 		canInherit := true
+		var sharedLayerKey, sharedLayerIV []byte
 		for _, entry := range entries.Entries {
 			if err := ctx.Err(); err != nil {
 				clear(key)
@@ -1492,7 +1883,7 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 				}
 				return fmt.Errorf("ambiguous encrypted package path: %q", entry.Path)
 			}
-			entryKey, entryIV := key, iv
+			var useKey, useIV []byte
 			entrySeedName := ""
 			if strings.TrimSpace(entry.Seed) != "" {
 				entrySeedName = encryptionPath(mapName, entry.Seed)
@@ -1524,14 +1915,23 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 						}
 						return seedErr
 					}
-					cached = cachedEntrySeed{key: eKey, iv: eIV, credIndex: entryCredIndex, samePolicy: entryCredIndex == credIndex && sameEncryptionSeedPolicy(seed, entrySeed)}
+					sKey := bytes.Clone(eKey)
+					allocatedKeys = append(allocatedKeys, sKey)
+					cached = cachedEntrySeed{key: eKey, iv: eIV, sharedKey: sKey, sharedIV: bytes.Clone(eIV), credIndex: entryCredIndex, samePolicy: entryCredIndex == credIndex && sameEncryptionSeedPolicy(seed, entrySeed)}
 					seedCache[entrySeedName] = cached
 					extraSeeds[extraSeed] = true
 				}
 				if !cached.samePolicy {
 					canInherit = false
 				}
-				entryKey, entryIV = cached.key, cached.iv
+				useKey, useIV = cached.sharedKey, cached.sharedIV
+			} else {
+				if sharedLayerKey == nil {
+					sharedLayerKey = bytes.Clone(key)
+					sharedLayerIV = bytes.Clone(iv)
+					allocatedKeys = append(allocatedKeys, sharedLayerKey)
+				}
+				useKey, useIV = sharedLayerKey, sharedLayerIV
 			}
 			srcNode, actualEncPath, err := encryptionNode(nodes, mapName, entry.EncryptedPath, ignoreCase)
 			if err != nil {
@@ -1553,9 +1953,7 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 			}
 			layers := make([]encryptedEntryLayer, len(srcNode.layers)+1)
 			copy(layers, srcNode.layers)
-			clonedKey := bytes.Clone(entryKey)
-			allocatedKeys = append(allocatedKeys, clonedKey)
-			layers[len(srcNode.layers)] = encryptedEntryLayer{key: clonedKey, iv: bytes.Clone(entryIV)}
+			layers[len(srcNode.layers)] = encryptedEntryLayer{key: useKey, iv: useIV}
 			decrypted[name] = decryptNode{raw: srcNode.raw, file: srcNode.file, layers: layers}
 			used[name] = true
 		}
@@ -1665,7 +2063,7 @@ func (r *Reader) decryptPackageContext(ctx context.Context, settings readerOptio
 			clear(key)
 		}
 	}
-	r.zip, r.files, r.encryption = nil, rawFiles, state
+	r.zip, r.fastZip, r.files, r.encryption = nil, nil, rawFiles, state
 	r.adoptEncryptionHold()
 	delivered = true
 	return nil

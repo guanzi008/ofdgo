@@ -19,7 +19,6 @@ import (
 	"context"
 	"encoding/xml"
 	"fmt"
-	"io"
 	"slices"
 	"strconv"
 	"strings"
@@ -88,112 +87,31 @@ type StructureTarget struct {
 	Error  string `json:"error,omitempty"`
 }
 
+// structureVisitor 按引用收集图元及复合图元成员的原文和页面范围
+type structureVisitor struct {
+	ctx        context.Context
+	renderer   *Renderer
+	targets    map[string]*StructureTarget
+	stack      []*StructureTarget
+	text       map[*StructureTarget]*strings.Builder
+	boundsOnly bool
+}
+
+// structureObjectVisitor 收集页面、复合图元及注释外观标识，绑定校验不解码字体、图片或裁剪
+type structureObjectVisitor struct {
+	objects     map[string]bool
+	targets     []StructureTarget
+	listTargets bool
+}
+
 // parseStructure 解析有界XML结构，按GB/T33476.3的ObjectRef规则识别公文引用
 // 入参: ctx 取消上下文, data 标引XML, tag 标引入口
 // 返回: *StructureNode 根节点, error 解析、限额或取消错误
 func parseStructure(ctx context.Context, data []byte, tag CustomTag) (*StructureNode, error) {
-	data = bytes.TrimPrefix(data, []byte{0xef, 0xbb, 0xbf})
-	d := xml.NewDecoder(imageInput{ReadCloser: io.NopCloser(bytes.NewReader(data)), ctx: ctx})
-	var root *StructureNode
-	var stack []*StructureNode
-	var text []*strings.Builder
-	for {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		token, err := d.Token()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return nil, err
-		}
-		switch token := token.(type) {
-		case xml.StartElement:
-			if len(stack) >= 128 {
-				return nil, fmt.Errorf("custom tag structure limit exceeded")
-			}
-			if len(stack) == len(text) {
-				text = append(text, new(strings.Builder))
-			}
-			node := StructureNode{Name: token.Name.Local, Namespace: token.Name.Space}
-			attributes := make(map[xml.Name]bool, len(token.Attr))
-			for _, attr := range token.Attr {
-				if attributes[attr.Name] {
-					return nil, fmt.Errorf("duplicate custom tag attribute")
-				}
-				attributes[attr.Name] = true
-				if attr.Name.Space != "xmlns" && !(attr.Name.Space == "" && attr.Name.Local == "xmlns") {
-					node.Attributes = append(node.Attributes, StructureAttribute{Name: attr.Name.Local, Namespace: attr.Name.Space, Value: attr.Value})
-				}
-			}
-			if len(stack) == 0 {
-				if root != nil {
-					return nil, fmt.Errorf("multiple custom tag roots")
-				}
-				root = &node
-				stack = append(stack, root)
-			} else {
-				parent := stack[len(stack)-1]
-				parent.Children = append(parent.Children, node)
-				stack = append(stack, &parent.Children[len(parent.Children)-1])
-			}
-		case xml.CharData:
-			if len(stack) > 0 {
-				text[len(stack)-1].Write(token)
-			} else if strings.Trim(string(token), " \t\r\n") != "" {
-				return nil, fmt.Errorf("text outside custom tag root")
-			}
-		case xml.EndElement:
-			node := stack[len(stack)-1]
-			builder := text[len(stack)-1]
-			node.Text = builder.String()
-			builder.Reset()
-			official := structureOfficial(tag, root.Namespace)
-			for _, parent := range stack {
-				official = official && parent.Namespace == root.Namespace
-			}
-			if official && node.Name == "ObjectRef" && len(node.Children) == 0 {
-				var page string
-				for _, attr := range node.Attributes {
-					if attr.Name == "PageRef" && attr.Namespace == "" {
-						page = attr.Value
-					}
-				}
-				ids := structureObjectIDs(node.Text)
-				if editorResourceID(page) == "" || len(ids) == 0 {
-					return nil, fmt.Errorf("custom tag ObjectRef requires PageRef and object identifiers")
-				}
-				for _, id := range ids {
-					if editorResourceID(id) == "" {
-						return nil, fmt.Errorf("invalid custom tag object identifier: %s", id)
-					}
-				}
-				node.References = []StructureReference{{PageID: page, ObjectIDs: ids}}
-			}
-			stack = stack[:len(stack)-1]
-		}
+	if root, ok, err := parseStructureFast(ctx, data, tag); ok || err != nil {
+		return root, err
 	}
-	if root == nil {
-		return nil, fmt.Errorf("empty custom tag document")
-	}
-	if structureInvoiceReferences(root) {
-		var bind func(*StructureNode)
-		bind = func(node *StructureNode) {
-			if node.Name == "ObjectRef" {
-				for _, attr := range node.Attributes {
-					if attr.Name == "PageRef" && attr.Namespace == "" {
-						node.References = []StructureReference{{PageID: attr.Value, ObjectIDs: structureObjectIDs(node.Text)}}
-					}
-				}
-			}
-			for i := range node.Children {
-				bind(&node.Children[i])
-			}
-		}
-		bind(root)
-	}
-	return root, nil
+	return parseStructureStd(ctx, data, tag)
 }
 
 // structureInvoiceReferences 仅识别已核实的root和InvoiceNo发票引用树，不扩展公文类型规则
@@ -278,6 +196,15 @@ func structureOfficial(tag CustomTag, namespace string) bool {
 	if tag.TypeID == richTextTagType && tag.NameSpace == richTextNamespace && namespace == richTextNamespace {
 		return true
 	}
+	if tag.TypeID == tableTagType && tag.NameSpace == tableNamespace && namespace == tableNamespace {
+		return true
+	}
+	if tag.TypeID == headerFooterTagType && tag.NameSpace == headerFooterNamespace && namespace == headerFooterNamespace {
+		return true
+	}
+	if tag.TypeID == barcodeTagType && tag.NameSpace == barcodeNamespace && namespace == barcodeNamespace {
+		return true
+	}
 	if tag.TypeID == pdfStructureTagType && tag.NameSpace == pdfStructureNamespace && namespace == pdfStructureNamespace {
 		return true
 	}
@@ -313,49 +240,7 @@ func encodeStructureNode(node StructureNode) ([]byte, error) {
 // 入参: ctx 取消上下文, node 根节点
 // 返回: []byte XML片段, error 名称、深度、编码或取消错误
 func encodeStructureNodeContext(ctx context.Context, node StructureNode) ([]byte, error) {
-	var output bytes.Buffer
-	encoder := xml.NewEncoder(&output)
-	var write func(StructureNode, int) error
-	write = func(node StructureNode, depth int) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if depth > 128 {
-			return fmt.Errorf("custom tag structure limit exceeded")
-		}
-		if err := validateStructureNode(node); err != nil {
-			return err
-		}
-		start := xml.StartElement{Name: xml.Name{Space: node.Namespace, Local: node.Name}}
-		switch node.Namespace {
-		case "":
-			start.Attr = append(start.Attr, xml.Attr{Name: xml.Name{Local: "xmlns"}, Value: ""})
-		case XMLNamespace:
-			start.Name = xml.Name{Local: "xml:" + node.Name}
-		}
-		for _, attr := range node.Attributes {
-			start.Attr = append(start.Attr, xml.Attr{Name: xml.Name{Space: attr.Namespace, Local: attr.Name}, Value: attr.Value})
-		}
-		if err := encoder.EncodeToken(start); err != nil {
-			return err
-		}
-		if err := encoder.EncodeToken(xml.CharData(node.Text)); err != nil {
-			return err
-		}
-		for _, child := range node.Children {
-			if err := write(child, depth+1); err != nil {
-				return err
-			}
-		}
-		return encoder.EncodeToken(start.End())
-	}
-	if err := write(node, 1); err != nil {
-		return nil, err
-	}
-	if err := encoder.Close(); err != nil {
-		return nil, err
-	}
-	return output.Bytes(), nil
+	return encodeStructureNodeFast(ctx, node)
 }
 
 // validateStructureNode 校验标引节点名称、属性和文本
@@ -626,7 +511,7 @@ func (r *Renderer) StructureTargetsContext(ctx context.Context, index int, path 
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		content, err := r.reader.PageContentByIndexContext(ctx, page-1)
+		content, err := r.reader.readPageContentByIndexReadOnly(ctx, page-1, false)
 		if err != nil {
 			return nil, err
 		}
@@ -661,6 +546,9 @@ func (r *Reader) readStructureContext(ctx context.Context, tag CustomTag) (Struc
 	item.CanBind = structureOfficial(tag, item.Root.Namespace) || structureInvoiceReferences(item.Root)
 	item.Internal = tag.TypeID == textTagType && tag.NameSpace == textNamespace && item.Root.Namespace == textNamespace && item.Root.Name == "Text"
 	item.Internal = item.Internal || tag.TypeID == richTextTagType && tag.NameSpace == richTextNamespace && item.Root.Namespace == richTextNamespace && item.Root.Name == "RichText"
+	item.Internal = item.Internal || tag.TypeID == tableTagType && tag.NameSpace == tableNamespace && item.Root.Namespace == tableNamespace && item.Root.Name == "Table"
+	item.Internal = item.Internal || tag.TypeID == headerFooterTagType && tag.NameSpace == headerFooterNamespace && item.Root.Namespace == headerFooterNamespace && item.Root.Name == "HeaderFooter"
+	item.Internal = item.Internal || tag.TypeID == barcodeTagType && tag.NameSpace == barcodeNamespace && item.Root.Namespace == barcodeNamespace && item.Root.Name == "Barcode"
 	item.Internal = item.Internal || tag.TypeID == invoiceTagType && tag.NameSpace == invoiceNamespace && item.Root.Namespace == invoiceNamespace && item.Root.Name == "Invoice"
 	return item, nil
 }
@@ -673,8 +561,11 @@ func (r *Reader) structureReferenceTags(ctx context.Context, tags []CustomTag) (
 	for i, tag := range tags {
 		known[i] = structureOfficial(tag, tag.NameSpace)
 		if !known[i] {
-			item, err := r.readStructureContext(ctx, tag)
-			known[i] = err == nil && item.CanBind
+			data, err := r.readFileViewContext(ctx, r.ResPath(tag.FileLoc))
+			if err == nil {
+				canBind, verifyErr := verifyStructureStream(ctx, data, tag, structureVerifyCanBind)
+				known[i] = verifyErr == nil && canBind
+			}
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -682,3 +573,181 @@ func (r *Reader) structureReferenceTags(ctx context.Context, tags []CustomTag) (
 	}
 	return known, nil
 }
+
+// StructureObjects 列出指定页可绑定的图元及原文，包含模板、隐藏内容、复合图元成员和注释外观
+// 不解码字体和图片，返回顺序遵循页面遍历顺序，同一标识仅列出一次
+// 入参: page 从0开始的页面索引
+// 返回: []StructureTarget 候选图元，不计算Bounds, error 页面或遍历错误
+func (r *Renderer) StructureObjects(page int) ([]StructureTarget, error) {
+	return r.StructureObjectsContext(context.Background(), page)
+}
+
+// StructureObjectsContext 列出页面绑定候选，读取或遍历取消时不返回部分结果，不改变渲染选项
+// 入参: ctx 取消上下文, page 从0开始的页面索引
+// 返回: []StructureTarget 候选图元，不计算Bounds, error 页面读取、遍历或取消错误
+func (r *Renderer) StructureObjectsContext(ctx context.Context, page int) ([]StructureTarget, error) {
+	content, err := r.reader.readPageContentByIndexReadOnly(ctx, page, false)
+	if err != nil {
+		return nil, err
+	}
+	visitor := &structureObjectVisitor{objects: make(map[string]bool), listTargets: true}
+	prevAnnots, prevPageCtx := r.renderAnnotations, r.pageContext
+	r.renderAnnotations, r.pageContext = true, ctx
+	defer func() { r.renderAnnotations, r.pageContext = prevAnnots, prevPageCtx }()
+	if err := r.WalkPageContext(ctx, content, visitor); err != nil {
+		return nil, err
+	}
+	for i := range visitor.targets {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		visitor.targets[i].Page, visitor.targets[i].PageID = page+1, content.ID
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return visitor.targets, nil
+}
+
+// BeginObject 记录当前图元的标引目标，使复合图元引用覆盖其成员
+// 入参: object 页面图元
+// 返回: bool 是否需要配对结束通知
+func (v *structureVisitor) BeginObject(object *GraphicObject) bool {
+	target := v.targets[editorResourceID(editorObjectID(*object))]
+	if target != nil {
+		target.Error = ""
+	}
+	v.stack = append(v.stack, target)
+	return true
+}
+
+// EndObject 结束当前图元的标引收集
+func (v *structureVisitor) EndObject() {
+	v.stack = v.stack[:len(v.stack)-1]
+}
+
+// BeginAnnotation 不为注解容器建立额外标引层级
+// 入参: id 注解标识
+// 返回: bool 始终为false
+func (v *structureVisitor) BeginAnnotation(id string) bool { return false }
+
+// SkipObjects 不使用渲染对象序号，隐藏成员不占用额外状态
+// 入参: count 跳过的图元数
+func (v *structureVisitor) SkipObjects(count int) {}
+
+// IncludeHidden 读取原文时保留隐藏语义，仅定位时跳过隐藏复合图元及注解
+// 返回: bool 是否需要隐藏内容
+func (v *structureVisitor) IncludeHidden() bool { return !v.boundsOnly }
+
+// SkipClips 保留裁剪语义，以可见范围定位图元
+// 返回: bool 始终为false
+func (v *structureVisitor) SkipClips() bool { return false }
+
+// DrawObject 按继承变换和裁剪度量被引用的图元，按需汇总原文，不解码图片像素
+// 入参: object 页面图元, state 继承状态
+// 返回: error 度量或取消错误
+func (v *structureVisitor) DrawObject(object *GraphicObject, state RenderState) error {
+	if err := v.ctx.Err(); err != nil {
+		return err
+	}
+	wanted := false
+	for _, target := range v.stack {
+		wanted = wanted || target != nil
+	}
+	if !wanted {
+		return nil
+	}
+	var box Box
+	if !state.Hidden {
+		result, err := v.renderer.MeasureObject(*object, MeasureOptions{Defaults: state.Defaults, Parent: state.Parent, BoundaryInCTM: state.BoundaryInCTM, Clip: state.Clip})
+		if err != nil {
+			return err
+		}
+		box = result.Bounds
+	}
+	var text string
+	if !v.boundsOnly && object.Type == "TextObject" {
+		text = object.TextObject.Text()
+	}
+	for _, target := range v.stack {
+		if target == nil {
+			continue
+		}
+		target.Bounds = unionTextBox(target.Bounds, box)
+		if text != "" {
+			if target.Text == "" {
+				target.Text = text
+				continue
+			}
+			if v.text == nil {
+				v.text = make(map[*StructureTarget]*strings.Builder)
+			}
+			builder := v.text[target]
+			if builder == nil {
+				builder = new(strings.Builder)
+				builder.WriteString(target.Text)
+				v.text[target] = builder
+			}
+			builder.WriteByte('\n')
+			builder.WriteString(text)
+			target.Text = builder.String()
+		}
+	}
+	return nil
+}
+
+// DrawStamp 不将签章外观混入正文标引
+// 入参: stamp 签章外观
+// 返回: error 取消错误
+func (v *structureVisitor) DrawStamp(stamp Stamp) error { return v.ctx.Err() }
+
+// BeginObject 登记图元标识，不创建分组状态
+// 入参: object 页面图元
+// 返回: bool 始终为false
+func (v *structureObjectVisitor) BeginObject(object *GraphicObject) bool {
+	id := editorResourceID(editorObjectID(*object))
+	if id != "" && !v.objects[id] {
+		v.objects[id] = true
+		if !v.listTargets {
+			return false
+		}
+		target := StructureTarget{ID: id}
+		if object.Type == "TextObject" {
+			target.Text = object.TextObject.Text()
+		}
+		v.targets = append(v.targets, target)
+	}
+	return false
+}
+
+// EndObject 满足分组访问接口，不维护分组栈
+func (v *structureObjectVisitor) EndObject() {}
+
+// BeginAnnotation 不将注释容器编号作为图元标识
+// 入参: id 注解标识
+// 返回: bool 始终为false
+func (v *structureObjectVisitor) BeginAnnotation(id string) bool { return false }
+
+// SkipObjects 不依赖图元序号
+// 入参: count 跳过数量
+func (v *structureObjectVisitor) SkipObjects(count int) {}
+
+// IncludeHidden 允许绑定隐藏图元
+// 返回: bool 始终为true
+func (v *structureObjectVisitor) IncludeHidden() bool { return true }
+
+// SkipClips 绑定校验不需要裁剪轮廓
+// 返回: bool 始终为true
+func (v *structureObjectVisitor) SkipClips() bool { return true }
+
+// DrawObject 不绘制图元，标识已由BeginObject登记
+// 入参: object 页面图元, state 继承状态
+// 返回: error 始终为nil
+func (v *structureObjectVisitor) DrawObject(object *GraphicObject, state RenderState) error {
+	return nil
+}
+
+// DrawStamp 不将签章外观作为正文绑定目标
+// 入参: stamp 签章外观
+// 返回: error 始终为nil
+func (v *structureObjectVisitor) DrawStamp(stamp Stamp) error { return nil }

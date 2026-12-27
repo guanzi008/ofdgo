@@ -16,6 +16,7 @@ package ofdgo
 
 import (
 	"bytes"
+	"context"
 	"encoding/xml"
 	"fmt"
 	"maps"
@@ -26,16 +27,29 @@ import (
 // 可在当前Editor内粘贴，源对象修改或删除不改变快照，不用于跨文档交换
 // 父路径的祖先成员增删或排序后需重新捕获，避免使用已失效的序号路径
 type CompositeSelection struct {
-	editor     *Editor
-	document   editorDocumentIdentity
-	page       string
-	path       ObjectPath
-	references int
-	containers []int
-	nodes      []*editorCompositeNode
-	source     *editorSourcePage
-	pageScope  []*parsedRes
-	richText   map[int]*richTextSnapshot
+	editor        *Editor
+	document      editorDocumentIdentity
+	page          string
+	path          ObjectPath
+	ownerTemplate string
+	references    int
+	containers    []int
+	nodes         []*editorCompositeNode
+	source        *editorSourcePage
+	pageScope     []*parsedRes
+	richText      map[int]*richTextSnapshot
+}
+
+// templateNodeLayer 查找模板页节点所属的图层节点
+// 入参: node 模板页XML节点
+// 返回: *editorXML 所属图层节点，未找到时返回nil
+func templateNodeLayer(node *editorXML) *editorXML {
+	for cur := node; cur != nil; cur = cur.parent {
+		if cur.matchesOFD("Layer") {
+			return cur
+		}
+	}
+	return nil
 }
 
 // compositeContainers 获取直接内容容器，序号不随绘制成员增删变化
@@ -44,7 +58,7 @@ type CompositeSelection struct {
 func compositeContainers(node *editorXML) []*editorXML {
 	var result []*editorXML
 	for _, child := range node.children {
-		if (child.name.Local == "Content" || child.name.Local == "PageBlock") && classifyOFDNamespace(child.name.Space) != ofdXMLUnknown {
+		if (child.name.Local == "Content" || child.name.Local == "Layer" || child.name.Local == "PageBlock") && classifyOFDNamespace(child.name.Space) != ofdXMLUnknown {
 			result = append(result, child)
 		}
 	}
@@ -77,11 +91,11 @@ func (e *Editor) CaptureCompositeObjects(page int, path ObjectPath, indexes []in
 	if _, err := e.page(page); err != nil {
 		return nil, err
 	}
-	reader, _, root, nodes, err := e.compositeScope(page, path)
+	_, renderer, root, nodes, cleanup, err := e.compositeScopeContext(context.Background(), page, path)
 	if err != nil {
 		return nil, err
 	}
-	defer reader.Close()
+	defer cleanup()
 	if len(indexes) == 0 {
 		return nil, fmt.Errorf("composite selection is empty")
 	}
@@ -89,13 +103,17 @@ func (e *Editor) CaptureCompositeObjects(page int, path ObjectPath, indexes []in
 	slices.Sort(indexes)
 	var owner *editorCompositeNode
 	var container *editorXML
-	selection := &CompositeSelection{richText: make(map[int]*richTextSnapshot), editor: e, document: e.documentIdentity(), page: e.pages[page].ID, pageScope: e.pageLocalScope(page), path: ObjectPath{ID: path.ID, Annotation: path.Annotation, Children: slices.Clone(path.Children)}}
-	if path.Annotation == "" {
+	pageScope := e.pageLocalScope(page)
+	if path.Template != "" && renderer != nil {
+		pageScope = renderer.pageResources
+	}
+	selection := &CompositeSelection{richText: make(map[int]*richTextSnapshot), editor: e, document: e.documentIdentity(), page: e.pages[page].ID, pageScope: pageScope, path: ObjectPath{ID: path.ID, Template: path.Template, Annotation: path.Annotation, Children: slices.Clone(path.Children)}}
+	if path.Annotation == "" && path.Template == "" {
 		if origin := e.objectOrigin(path.ID); origin != nil {
 			selection.source = origin.page
 		}
 	}
-	if selection.source == nil && e.source != nil {
+	if selection.source == nil && path.Template == "" && e.source != nil {
 		selection.source = e.source.pages[e.pages[page].ID]
 	}
 	for j, i := range indexes {
@@ -108,13 +126,22 @@ func (e *Editor) CaptureCompositeObjects(page int, path ObjectPath, indexes []in
 		}
 		if j == 0 {
 			owner, container = node.owner, node.span.parent
+			if owner != nil && owner.object.Type == "Page" && node.templateID != "" {
+				pageScope = owner.pageScope
+				selection.pageScope = pageScope
+			}
 		} else if node.span.parent != container {
 			return nil, fmt.Errorf("copy requires members in the same container")
 		}
 		copy := *node
 		copy.owner, copy.span = nil, nil
 		selection.nodes = append(selection.nodes, &copy)
+		prevScope := e.pageScope
+		if path.Template != "" {
+			e.pageScope = pageScope
+		}
 		snapshot, err := e.captureRichTextSnapshot(page, node.object)
+		e.pageScope = prevScope
 		if err != nil {
 			return nil, err
 		}
@@ -123,9 +150,13 @@ func (e *Editor) CaptureCompositeObjects(page int, path ObjectPath, indexes []in
 		}
 	}
 	scope := root.loadedScope(path.Children)
-	for scope != owner {
-		scope = scope.ref
-		selection.references++
+	if owner != scope && owner != nil && owner.object.Type == "Page" {
+		selection.ownerTemplate = owner.pageID
+	} else {
+		for scope != owner {
+			scope = scope.ref
+			selection.references++
+		}
 	}
 	for node := container; node != owner.node; node = node.parent {
 		containers := compositeContainers(node.parent)
@@ -150,7 +181,9 @@ func (e *Editor) PasteCompositeObjects(page int, path ObjectPath, selection *Com
 	if _, err := e.page(page); err != nil {
 		return nil, err
 	}
-	if e.pages[page].ID != selection.page || path.ID != selection.path.ID || path.Annotation != selection.path.Annotation || !slices.Equal(path.Children, selection.path.Children) {
+	sameTemplate := selection.path.Template != "" && sameResourceID(selection.path.Template, path.Template)
+	sameScope := (sameTemplate || e.pages[page].ID == selection.page && path.Template == "" && selection.path.Template == "") && path.ID == selection.path.ID && path.Annotation == selection.path.Annotation && slices.Equal(path.Children, selection.path.Children)
+	if !sameScope {
 		var result []int
 		err := e.pasteCompositeSelection(selection, func(objects []GraphicObject, _ []map[string]string) error {
 			var err error
@@ -164,10 +197,17 @@ func (e *Editor) PasteCompositeObjects(page int, path ObjectPath, selection *Com
 		err := e.editCompositeScope(page, path, func(renderer *Renderer, root *editorCompositeNode, _ []*editorCompositeNode) error {
 			scope := root.loadedScope(path.Children)
 			owner := scope
-			for i := 0; i < selection.references; i++ {
-				owner = owner.ref
+			if selection.ownerTemplate != "" {
+				owner = scope.findTemplateOwner(selection.ownerTemplate)
 				if owner == nil {
 					return fmt.Errorf("composite resource container no longer exists")
+				}
+			} else {
+				for i := 0; i < selection.references; i++ {
+					owner = owner.ref
+					if owner == nil {
+						return fmt.Errorf("composite resource container no longer exists")
+					}
 				}
 			}
 			container := owner.node
@@ -178,8 +218,11 @@ func (e *Editor) PasteCompositeObjects(page int, path ObjectPath, selection *Com
 				}
 				container = containers[index]
 			}
-			box, _ := ParseBox(owner.object.CompositeObject.Boundary)
-			parent := owner.parent.Multiply(TranslationMatrix(box.X, box.Y)).Multiply(NewMatrix(owner.object.CompositeObject.CTM))
+			parent := owner.parent
+			if owner.object.CompositeObject != nil {
+				box, _ := ParseBox(owner.object.CompositeObject.Boundary)
+				parent = parent.Multiply(TranslationMatrix(box.X, box.Y)).Multiply(NewMatrix(owner.object.CompositeObject.CTM))
+			}
 			nodes := make([]*editorCompositeNode, len(selection.nodes))
 			for i, node := range selection.nodes {
 				copy := *node
@@ -191,23 +234,53 @@ func (e *Editor) PasteCompositeObjects(page int, path ObjectPath, selection *Com
 				return err
 			}
 			maps.Copy(owner.states, states)
-			next, reached := 0, false
-			var count func(*editorCompositeNode)
-			count = func(node *editorCompositeNode) {
-				if node.ref != nil {
-					count(node.ref)
-				}
-				if reached {
-					return
-				}
-				for _, child := range node.children {
-					if node != owner || child.span.start < container.close {
-						next++
+			next := 0
+			if owner.object.Type == "Page" {
+				found := false
+				for _, child := range owner.children {
+					if container.start < child.span.start && child.span.end <= container.close {
+						if !found || child.index+1 > next {
+							next = child.index + 1
+							found = true
+						}
 					}
 				}
-				reached = node == owner
+				if !found {
+					targetLayer := templateNodeLayer(container)
+					targetOrder := 1
+					if targetLayer != nil {
+						targetOrder = layerOrder(targetLayer.attr("Type"))
+					}
+					for _, child := range owner.children {
+						childLayer := templateNodeLayer(child.span)
+						childOrder := 1
+						if childLayer != nil {
+							childOrder = layerOrder(childLayer.attr("Type"))
+						}
+						if childOrder < targetOrder || childOrder == targetOrder && child.span.start < container.close {
+							next++
+						}
+					}
+				}
+			} else {
+				reached := false
+				var count func(*editorCompositeNode)
+				count = func(node *editorCompositeNode) {
+					if node.ref != nil {
+						count(node.ref)
+					}
+					if reached {
+						return
+					}
+					for _, child := range node.children {
+						if node != owner || child.span.start < container.close {
+							next++
+						}
+					}
+					reached = node == owner
+				}
+				count(scope)
 			}
-			count(scope)
 			patch := editorXMLPatch{container.close, container.close, data}
 			if container.open == container.end {
 				patch = editorXMLContent(owner.data, container, data)
@@ -252,15 +325,22 @@ func (e *Editor) pasteCompositeSelection(selection *CompositeSelection, paste fu
 	defer reader.Close()
 	renderer := e.newRenderer(reader)
 	scope := selection.pageScope
-	if len(scope) == 0 && selection.source != nil && selection.source.original != nil {
-		scope = selection.source.original.pageResources
-	}
-	if len(scope) == 0 {
-		scope = e.pageScope
+	if selection.path.Template == "" {
+		if len(scope) == 0 && selection.source != nil && selection.source.original != nil {
+			scope = selection.source.original.pageResources
+		}
+		if len(scope) == 0 {
+			scope = e.pageScope
+		}
 	}
 	restoreEditorScope := func() {}
 	restoreRendererScope := func() {}
-	if len(scope) > 0 {
+	if selection.path.Template != "" {
+		prevScope := e.pageScope
+		e.pageScope = scope
+		restoreEditorScope = func() { e.pageScope = prevScope }
+		restoreRendererScope = renderer.bindParsedResources(scope)
+	} else if len(scope) > 0 {
 		restoreEditorScope = e.bindParsedScope(scope)
 		restoreRendererScope = renderer.bindParsedResources(scope)
 	}
@@ -279,27 +359,31 @@ func (e *Editor) pasteCompositeSelection(selection *CompositeSelection, paste fu
 			return err
 		}
 		style, styleErr := e.compositeMemberStyle(source)
+		wrappedPath := false
 		if styleErr != nil {
-			if source.object.Type != "PathObject" || editReason(styleErr) != EditUnsupportedColor {
+			if editReason(styleErr) != EditUnsupportedColor {
 				return styleErr
 			}
-			copy.setStates(source.states)
-			copy.defaults = source.defaults
-			if !source.boundaryInCTM {
-				if err := copy.convertCoordinates(source.parent, true); err != nil {
+			if source.object.Type == "PathObject" {
+				wrappedPath = true
+				copy.setStates(source.states)
+				copy.defaults = source.defaults
+				if !source.boundaryInCTM {
+					if err := copy.convertCoordinates(source.parent, true); err != nil {
+						return err
+					}
+				}
+				copy, err = e.wrapCompositePath(renderer, copy)
+				if err != nil {
 					return err
 				}
-			}
-			copy, err = e.wrapCompositePath(renderer, copy)
-			if err != nil {
-				return err
 			}
 		}
 		copy.setStates(source.states)
 		copy.defaults = source.defaults
 		copy.drawParams = source.drawParams
 		object := cloneEditorData(copy.object)
-		if styleErr == nil && object.Type != "PathObject" {
+		if !wrappedPath && object.Type != "PathObject" && style.Type != "" {
 			object = style
 		}
 		object = mergeGraphicObjectAlpha(object, source.alpha)
@@ -319,7 +403,7 @@ func (e *Editor) pasteCompositeSelection(selection *CompositeSelection, paste fu
 		if err := copy.update(object); err != nil {
 			return err
 		}
-		if !source.boundaryInCTM && styleErr == nil {
+		if !source.boundaryInCTM && !wrappedPath {
 			if err := copy.convertCoordinates(source.parent, true); err != nil {
 				return err
 			}
@@ -368,16 +452,35 @@ func (e *Editor) pasteCompositeSelection(selection *CompositeSelection, paste fu
 		if err != nil {
 			return err
 		}
-		object.state = copy.states[editorObjectID(copy.object)]
-		if object.state.layout != nil {
-			object.TextObject.layout = object.state.layout
+		state := copy.states[editorObjectID(copy.object)]
+		object.setCompositeState(state)
+		if object.Type == "TextObject" {
+			if state.layout != nil {
+				object.TextObject.layout = state.layout
+			}
+			copy.object.TextObject.layout = object.TextObject.layout
 		}
-		copy.object.TextObject.layout = object.TextObject.layout
 		if object.Type == "CompositeObject" {
 			object.CompositeObject.states = maps.Clone(copy.states)
 			copy.object.CompositeObject.states = object.CompositeObject.states
 		}
-		object.origin = &editorObjectOrigin{editor: e, document: e.documentIdentity(), page: selection.source, data: copy.data, node: copy.node, object: copy.object}
+		originPage := selection.source
+		if len(scope) > 0 {
+			if originPage == nil {
+				originPage = &editorSourcePage{original: &PageContent{pageResources: scope}}
+			} else {
+				copiedPage := *originPage
+				if copiedPage.original != nil {
+					copiedOriginal := *copiedPage.original
+					copiedOriginal.pageResources = scope
+					copiedPage.original = &copiedOriginal
+				} else {
+					copiedPage.original = &PageContent{pageResources: scope}
+				}
+				originPage = &copiedPage
+			}
+		}
+		object.origin = &editorObjectOrigin{editor: e, document: e.documentIdentity(), page: originPage, data: copy.data, node: copy.node, object: copy.object}
 		object.richText = selection.richText[i]
 		objects = append(objects, object)
 		remaps = append(remaps, copy.remaps...)
@@ -531,10 +634,32 @@ func (n *editorCompositeNode) loadedScope(path []int) *editorCompositeNode {
 			if node.ref != nil {
 				collect(node.ref)
 			}
-			nodes = append(nodes, node.children...)
+			if node.orderedChildren != nil {
+				nodes = append(nodes, node.orderedChildren...)
+			} else {
+				nodes = append(nodes, node.children...)
+			}
 		}
 		collect(n)
 		n = nodes[index]
 	}
 	return n
+}
+
+// findTemplateOwner 在模板及其嵌套子模板树中查找指定模板标识对应的根节点
+// 入参: id 模板标识
+// 返回: *editorCompositeNode 命中的模板节点，未命中返回nil
+func (n *editorCompositeNode) findTemplateOwner(id string) *editorCompositeNode {
+	if n == nil {
+		return nil
+	}
+	if n.object.Type == "Page" && sameResourceID(n.pageID, id) {
+		return n
+	}
+	for _, sub := range n.subTemplates {
+		if found := sub.findTemplateOwner(id); found != nil {
+			return found
+		}
+	}
+	return nil
 }

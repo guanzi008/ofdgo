@@ -15,11 +15,12 @@
 package ofdgo
 
 import (
+	"context"
 	"fmt"
 	"image/color"
 	"math"
-	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -38,16 +39,19 @@ type TextSelection struct {
 
 // TextSelectionEdit 指定码点范围替换，空Text表示删除，Font覆盖所有剩余文字
 // Reflow非空时使用完整富文本显式重排并忽略范围和Text，Width为可选页面段落宽度，单位为毫米
+// Origin非空时覆盖重排结果的页面左上角原点，ShiftFollowing为true时重排后防重叠顺延同栏下方内容
 // Size为页面毫米字号，零值保持原字号，Color为空保持原颜色，FontData优先于Font
 type TextSelectionEdit struct {
-	Start, End int
-	Text       string
-	Font       string
-	FontData   []byte
-	Size       float64
-	Color      string
-	Reflow     *RichText
-	Width      float64
+	Start, End     int
+	Text           string
+	Font           string
+	FontData       []byte
+	Size           float64
+	Color          string
+	Reflow         *RichText
+	Width          float64
+	Origin         *Point
+	ShiftFollowing bool
 }
 
 // TextSelectionPart 保存源图元及合并文本码点范围，Matrix将TextObject局部坐标映射至页面
@@ -87,6 +91,30 @@ type TextSelectionPreview struct {
 	Parts     []TextSelectionPart
 	Bounds    Box
 	analysis  TextSelectionAnalysis
+}
+
+// textSelectionContainerKey 唯一标识图层内的直接父容器
+type textSelectionContainerKey struct {
+	layer  *Layer
+	parent *editorXML
+}
+
+// textSelectionPageCache 缓存单页批量选区分析共用的只读索引与标引结果
+type textSelectionPageCache struct {
+	info              map[string]ObjectInfo
+	layers            map[string]*Layer
+	objects           map[string]GraphicObject
+	resolved          map[string]TextObject
+	containers        map[string]*editorXML
+	containerOrder    map[textSelectionContainerKey][]int
+	compositeRoot     *ObjectPath
+	compositeRenderer *Renderer
+	compositeNodes    []*editorCompositeNode
+	compositeMembers  []CompositeMember
+	compositeGroups   map[*editorXML][]int
+	structuresReady   bool
+	structures        []Structure
+	structuresErr     error
 }
 
 // selectionAfterTextEdit 计算删除及重排后的选中位置，不保留旧修订绑定
@@ -141,6 +169,157 @@ func selectionUpdatedText(part TextSelectionPart, edit TextSelectionEdit) TextOb
 	return next
 }
 
+// sameObjectPath 比较两个对象路径是否指向同一目标容器
+// 入参: a 路径一, b 路径二
+// 返回: bool 是否完全相等
+func sameObjectPath(a, b ObjectPath) bool {
+	return a.ID == b.ID && a.Template == b.Template && a.Annotation == b.Annotation && a.Signature == b.Signature && slices.Equal(a.Children, b.Children)
+}
+
+// scaleTextCodeDeltas 在非重排字号缩放时按行分组缩放同行X/DeltaX并按比例同步缩放行间Y偏移
+// 入参: t 文字对象指针, scale 字号缩放因子
+func scaleTextCodeDeltas(t *TextObject, scale float64) {
+	if len(t.TextCode) == 0 || !finite(scale) || scale <= 0 {
+		return
+	}
+	scaleDelta := func(raw string) string {
+		fields := strings.Fields(raw)
+		if len(fields) == 0 {
+			return raw
+		}
+		out := make([]string, 0, len(fields))
+		for i := 0; i < len(fields); i++ {
+			if fields[i] == "g" && i+2 < len(fields) {
+				if v, err := strconv.ParseFloat(fields[i+2], 64); err == nil && finite(v*scale) {
+					out = append(out, "g", fields[i+1], ofdNumber(v*scale))
+					i += 2
+					continue
+				}
+			}
+			if v, err := strconv.ParseFloat(fields[i], 64); err == nil && finite(v*scale) {
+				out = append(out, ofdNumber(v*scale))
+			} else {
+				out = append(out, fields[i])
+			}
+		}
+		return strings.Join(out, " ")
+	}
+	scaleCoords := func(raw string, origin float64) (string, bool) {
+		fields := strings.Fields(raw)
+		if len(fields) == 0 {
+			return raw, false
+		}
+		out := make([]string, 0, len(fields))
+		changed := false
+		for i := 0; i < len(fields); i++ {
+			if fields[i] == "g" && i+2 < len(fields) {
+				if v, err := strconv.ParseFloat(fields[i+2], 64); err == nil {
+					nv := origin + (v-origin)*scale
+					if finite(nv) {
+						if math.Abs(nv-v) > 1e-6 {
+							changed = true
+						}
+						out = append(out, "g", fields[i+1], ofdNumber(nv))
+						i += 2
+						continue
+					}
+				}
+			}
+			if v, err := strconv.ParseFloat(fields[i], 64); err == nil {
+				nv := origin + (v-origin)*scale
+				if finite(nv) {
+					if math.Abs(nv-v) > 1e-6 {
+						changed = true
+					}
+					out = append(out, ofdNumber(nv))
+					continue
+				}
+			}
+			out = append(out, fields[i])
+		}
+		if !changed {
+			return raw, false
+		}
+		return strings.Join(out, " "), true
+	}
+	type textLineGroup struct {
+		origY   float64
+		scaledY float64
+		baseX   float64
+	}
+	resolved := textCodeOrigins(t.TextCode, 0)
+	firstY, firstYOK := firstPositionValue(resolved[0].Y)
+	var lines []textLineGroup
+	var prevWrittenX, prevWrittenY float64
+	hasPrevX, hasPrevY := false, false
+	for i := range t.TextCode {
+		if t.TextCode[i].DeltaX != "" {
+			t.TextCode[i].DeltaX = scaleDelta(t.TextCode[i].DeltaX)
+		}
+		if t.TextCode[i].DeltaY != "" {
+			t.TextCode[i].DeltaY = scaleDelta(t.TextCode[i].DeltaY)
+		}
+		cx, cxOK := firstPositionValue(resolved[i].X)
+		cy, cyOK := firstPositionValue(resolved[i].Y)
+		if !cxOK || !cyOK || !firstYOK {
+			continue
+		}
+		lineIdx := -1
+		for li := range lines {
+			if math.Abs(cy-lines[li].origY) <= 1e-3 {
+				lineIdx = li
+				break
+			}
+		}
+		var group textLineGroup
+		var targetX, targetY float64
+		if lineIdx < 0 {
+			scaledY := firstY + (cy-firstY)*scale
+			if !finite(scaledY) {
+				scaledY = cy
+			}
+			group = textLineGroup{origY: cy, scaledY: scaledY, baseX: cx}
+			lines = append(lines, group)
+			targetX, targetY = cx, scaledY
+		} else {
+			group = lines[lineIdx]
+			targetX = group.baseX + (cx-group.baseX)*scale
+			if !finite(targetX) {
+				targetX = cx
+			}
+			targetY = group.scaledY
+		}
+		if t.TextCode[i].X != "" {
+			if nextX, changed := scaleCoords(t.TextCode[i].X, group.baseX); changed {
+				t.TextCode[i].X = nextX
+			}
+		} else if hasPrevX && math.Abs(prevWrittenX-targetX) > 1e-6 {
+			t.TextCode[i].X = ofdNumber(targetX)
+		}
+		if t.TextCode[i].Y != "" {
+			if nextY, changed := scaleCoords(t.TextCode[i].Y, firstY); changed {
+				t.TextCode[i].Y = nextY
+			}
+		} else if hasPrevY && math.Abs(prevWrittenY-targetY) > 1e-6 {
+			t.TextCode[i].Y = ofdNumber(targetY)
+		}
+		if t.TextCode[i].X != "" {
+			if vx, ok := firstPositionValue(t.TextCode[i].X); ok {
+				prevWrittenX, hasPrevX = vx, true
+			}
+		} else if !hasPrevX {
+			prevWrittenX, hasPrevX = targetX, true
+		}
+		if t.TextCode[i].Y != "" {
+			if vy, ok := firstPositionValue(t.TextCode[i].Y); ok {
+				prevWrittenY, hasPrevY = vy, true
+			}
+		} else if !hasPrevY {
+			prevWrittenY, hasPrevY = targetY, true
+		}
+	}
+}
+
 // AnalyzeTextSelection 分析同一容器内的横排文字，拒绝重叠及无法可靠映射的布局
 // 入参: page 页面索引, selection 文字选区
 // 返回: TextSelectionAnalysis 阅读顺序与能力, error 选择或布局错误
@@ -148,8 +327,8 @@ func (e *Editor) AnalyzeTextSelection(page int, selection TextSelection) (TextSe
 	if selection.editor != nil && (selection.editor != e || selection.page != page || !e.documentIdentity().matches(selection.document) || selection.revision != e.revision) {
 		return TextSelectionAnalysis{}, fmt.Errorf("stale text selection")
 	}
-	copy := e.transactionSnapshot()
-	result, err := copy.analyzeTextSelection(page, selection)
+	copy := e.transactionSnapshotSharedSource()
+	result, err := copy.analyzeTextSelection(page, selection, nil)
 	if err == nil {
 		result.Selection.editor, result.Selection.document, result.Selection.revision = e, e.documentIdentity(), e.revision
 		result.Selection.page = page
@@ -166,7 +345,15 @@ func (e *Editor) PreviewTextSelection(page int, selection TextSelection, edit Te
 		return TextSelectionPreview{}, err
 	}
 	copy := e.transactionSnapshot()
-	defer copy.bindPageIndex(page)()
+	var scopePath ObjectPath
+	if selection.Root != nil {
+		scopePath = *selection.Root
+	}
+	restore, err := copy.bindObjectPathScope(context.Background(), page, scopePath)
+	if err != nil {
+		return TextSelectionPreview{}, err
+	}
+	defer restore()
 	if err := copy.prepareTextSelectionEdit(&edit); err != nil {
 		return TextSelectionPreview{}, err
 	}
@@ -178,22 +365,47 @@ func (e *Editor) PreviewTextSelection(page int, selection TextSelection, edit Te
 // 入参: page 页面索引, selection 文字选区, edit 编辑范围与样式
 // 返回: error 校验或提交错误
 func (e *Editor) UpdateTextSelection(page int, selection TextSelection, edit TextSelectionEdit) error {
+	_, err := e.UpdateTextSelectionWithResult(page, selection, edit)
+	return err
+}
+
+// UpdateTextSelectionWithResult 原子提交联合文字修改并返回更新后的选区，避免调用方二次重排与预演
+// 入参: page 页面索引, selection 文字选区, edit 编辑范围与样式
+// 返回: TextSelection 提交后的选区, error 校验或提交错误
+func (e *Editor) UpdateTextSelectionWithResult(page int, selection TextSelection, edit TextSelectionEdit) (TextSelection, error) {
 	analysis, err := e.AnalyzeTextSelection(page, selection)
 	if err != nil {
-		return err
+		return TextSelection{}, err
 	}
-	return e.Transaction(func(e *Editor) error {
-		defer e.bindPageIndex(page)()
+	var updatedSelection TextSelection
+	err = e.Transaction(func(e *Editor) error {
+		var scopePath ObjectPath
+		if selection.Root != nil {
+			scopePath = *selection.Root
+		}
+		restore, err := e.bindObjectPathScope(context.Background(), page, scopePath)
+		if err != nil {
+			return err
+		}
+		defer restore()
 		if err := e.prepareTextSelectionEdit(&edit); err != nil {
 			return err
+		}
+		if edit.Reflow != nil {
+			if !analysis.Reflow {
+				return fmt.Errorf("selection appearance cannot be safely reflowed")
+			}
+			if err := e.reflowTextSelection(page, selection, edit, analysis); err != nil {
+				return err
+			}
+			updatedSelection = selectionAfterTextEdit(analysis, nil, true)
+			return nil
 		}
 		preview, err := e.previewTextSelection(analysis, edit)
 		if err != nil {
 			return err
 		}
-		if edit.Reflow != nil {
-			return e.reflowTextSelection(page, selection, edit, preview)
-		}
+		updatedSelection = preview.Selection
 		if selection.Root != nil {
 			parts := make(map[int]int, len(preview.Parts))
 			for i, part := range preview.Parts {
@@ -207,6 +419,7 @@ func (e *Editor) UpdateTextSelection(page int, selection TextSelection, edit Tex
 					}
 					part := &preview.Parts[index]
 					if part.Deleted {
+						removeCompositeStates(node.owner.states, node.node)
 						node.owner.patches = append(node.owner.patches, editorXMLPatch{node.span.start, node.span.end, nil})
 						continue
 					}
@@ -221,7 +434,7 @@ func (e *Editor) UpdateTextSelection(page int, selection TextSelection, edit Tex
 					if edit.Color != "" {
 						object.TextObject.FillColor = part.TextObject.FillColor
 					}
-					if reflect.DeepEqual(object, node.object) {
+					if graphicObjectEqual(object, node.object) {
 						continue
 					}
 					if err := node.update(object); err != nil {
@@ -240,8 +453,8 @@ func (e *Editor) UpdateTextSelection(page int, selection TextSelection, edit Tex
 				continue
 			}
 			next := selectionUpdatedText(part, edit)
-			if !reflect.DeepEqual(next, part.raw) {
-				updates = append(updates, GraphicObject{Type: "TextObject", TextObject: next})
+			if !textObjectEqual(next, part.raw) {
+				updates = append(updates, GraphicObject{Type: "TextObject", TextObject: &next})
 			}
 		}
 		if len(updates) > 0 {
@@ -254,86 +467,177 @@ func (e *Editor) UpdateTextSelection(page int, selection TextSelection, edit Tex
 		}
 		return nil
 	})
+	if err != nil {
+		return TextSelection{}, err
+	}
+	return cloneEditorData(updatedSelection), nil
 }
 
 // analyzeTextSelection 在隔离资源视图中计算选区和逐字坐标
-// 入参: page 页面索引, selection 文字选区
+// 入参: page 页面索引, selection 文字选区, cache 可选单页只读缓存
 // 返回: TextSelectionAnalysis 分析快照, error 选择或布局错误
-func (e *Editor) analyzeTextSelection(page int, selection TextSelection) (TextSelectionAnalysis, error) {
-	defer e.bindPageIndex(page)()
+func (e *Editor) analyzeTextSelection(page int, selection TextSelection, cache *textSelectionPageCache) (TextSelectionAnalysis, error) {
+	cachedComposite := selection.Root != nil && cache != nil && cache.compositeRoot != nil && len(cache.compositeNodes) > 0 && len(cache.compositeMembers) == len(cache.compositeNodes) && sameObjectPath(*selection.Root, *cache.compositeRoot)
+	if !cachedComposite {
+		var scopePath ObjectPath
+		if selection.Root != nil {
+			scopePath = *selection.Root
+		}
+		restore, err := e.bindObjectPathScope(context.Background(), page, scopePath)
+		if err != nil {
+			return TextSelectionAnalysis{}, err
+		}
+		defer restore()
+	}
 	result := TextSelectionAnalysis{Selection: selection, Replace: true, Delete: true, Reflow: true}
 	result.Selection.IDs = slices.Clone(selection.IDs)
 	result.Selection.Indexes = slices.Clone(selection.Indexes)
+	var compositeRenderer *Renderer
+	var compositeNodes []*editorCompositeNode
+	var topLayer *Layer
+	memberTplID := ""
 	if selection.Root != nil {
 		root := cloneEditorData(*selection.Root)
 		result.Selection.Root = &root
 		if len(selection.IDs) != 0 || len(selection.Indexes) == 0 {
 			return result, fmt.Errorf("composite selection requires indexes only")
 		}
-		reader, renderer, _, nodes, err := e.compositeScope(page, root)
-		if err != nil {
-			return result, err
-		}
-		defer reader.Close()
-		members, err := e.measureCompositeSelection(renderer, nodes, selection.Indexes)
-		if err != nil {
-			return result, err
-		}
-		for i, member := range members {
-			if member.Object.Type != "TextObject" || !member.Capabilities.RewriteText {
-				return result, fmt.Errorf("selection member is not editable text")
+		if cachedComposite {
+			compositeRenderer, compositeNodes = cache.compositeRenderer, cache.compositeNodes
+			seen := make(map[int]bool, len(selection.Indexes))
+			for _, idx := range selection.Indexes {
+				if idx < 0 || idx >= len(compositeNodes) || seen[idx] {
+					return result, fmt.Errorf("invalid composite member index %d", idx)
+				}
+				seen[idx] = true
+				member := cache.compositeMembers[idx]
+				if member.Object.Type != "TextObject" || !member.Capabilities.RewriteText {
+					return result, fmt.Errorf("selection member is not editable text")
+				}
+				node := compositeNodes[idx]
+				result.Parts = append(result.Parts, TextSelectionPart{ID: member.Object.TextObject.ID, Index: idx, TextObject: *member.Object.TextObject, raw: *node.object.TextObject, Matrix: member.Matrix, position: member.Position, container: node.span.parent})
 			}
-			node := nodes[selection.Indexes[i]]
-			result.Parts = append(result.Parts, TextSelectionPart{ID: member.Object.TextObject.ID, Index: selection.Indexes[i], TextObject: member.Object.TextObject, raw: node.object.TextObject, Matrix: member.Matrix, position: member.Position, container: node.span.parent})
+			first := cache.compositeMembers[selection.Indexes[0]]
+			if first.templateID != "" {
+				memberTplID = editorResourceID(first.templateID)
+			}
+			prevScope := e.pageScope
+			if first.templateID != "" {
+				e.pageScope = first.pageScope
+			} else if compositeRenderer != nil {
+				e.pageScope = compositeRenderer.pageResources
+			}
+			defer func() { e.pageScope = prevScope }()
+		} else {
+			reader, renderer, _, nodes, err := e.compositeScope(page, root)
+			if err != nil {
+				return result, err
+			}
+			defer reader.Close()
+			compositeRenderer, compositeNodes = renderer, nodes
+			members, err := e.measureCompositeSelection(renderer, nodes, selection.Indexes)
+			if err != nil {
+				return result, err
+			}
+			if len(members) > 0 && members[0].templateID != "" {
+				memberTplID = editorResourceID(members[0].templateID)
+				if members[0].pageScope != nil {
+					prevScope := e.pageScope
+					e.pageScope = members[0].pageScope
+					defer func() { e.pageScope = prevScope }()
+				}
+			}
+			for i, member := range members {
+				if member.Object.Type != "TextObject" || !member.Capabilities.RewriteText {
+					return result, fmt.Errorf("selection member is not editable text")
+				}
+				node := nodes[selection.Indexes[i]]
+				result.Parts = append(result.Parts, TextSelectionPart{ID: member.Object.TextObject.ID, Index: selection.Indexes[i], TextObject: *member.Object.TextObject, raw: *node.object.TextObject, Matrix: member.Matrix, position: member.Position, container: node.span.parent})
+			}
 		}
 	} else {
 		if len(selection.Indexes) != 0 || len(selection.IDs) == 0 {
 			return result, fmt.Errorf("page selection requires IDs only")
 		}
-		objects, _, err := e.selectedObjects(page, selection.IDs)
-		if err != nil {
-			return result, err
-		}
-		for _, object := range objects {
-			if object.Type != "TextObject" {
-				return result, fmt.Errorf("selection member is not text")
+		if cache != nil {
+			seen := make(map[string]bool, len(selection.IDs))
+			for _, id := range selection.IDs {
+				if id == "" || seen[id] {
+					return result, fmt.Errorf("invalid selection ID %q", id)
+				}
+				seen[id] = true
+				object, ok := cache.objects[id]
+				if !ok {
+					return result, fmt.Errorf("object %s not found", id)
+				}
+				if object.Type != "TextObject" {
+					return result, fmt.Errorf("selection member is not text")
+				}
+				t := object.TextObject
+				entry, ok := cache.info[t.ID]
+				if !ok {
+					return result, fmt.Errorf("object %s not found", t.ID)
+				}
+				if !entry.Capabilities.RewriteText {
+					return result, entry.Capabilities.editError()
+				}
+				layer := cache.layers[t.ID]
+				if topLayer == nil {
+					topLayer = layer
+				}
+				resolvedText, ok := cache.resolved[t.ID]
+				if !ok {
+					resolved, err := e.resolveEditorStyle(object, layer.DrawParam)
+					if err != nil {
+						return result, err
+					}
+					resolvedText = *resolved.TextObject
+				}
+				box, err := ParseBox(t.Boundary)
+				if err != nil {
+					return result, err
+				}
+				result.Parts = append(result.Parts, TextSelectionPart{ID: t.ID, Index: entry.Position.Index, TextObject: resolvedText, raw: *t, Matrix: TranslationMatrix(box.X, box.Y).Multiply(NewMatrix(t.CTM)), position: entry.Position, container: cache.containers[t.ID]})
 			}
-			t := object.TextObject
-			capability, err := e.ObjectCapabilities(page, t.ID)
+		} else {
+			objects, _, err := e.selectedObjects(page, selection.IDs)
 			if err != nil {
 				return result, err
 			}
-			if !capability.RewriteText {
-				return result, capability.editError()
+			for _, object := range objects {
+				if object.Type != "TextObject" {
+					return result, fmt.Errorf("selection member is not text")
+				}
+				t := object.TextObject
+				capability, err := e.ObjectCapabilities(page, t.ID)
+				if err != nil {
+					return result, err
+				}
+				if !capability.RewriteText {
+					return result, capability.editError()
+				}
+				position, err := e.ObjectPosition(page, t.ID)
+				if err != nil {
+					return result, err
+				}
+				layer, _, err := e.findObject(page, t.ID)
+				if err != nil {
+					return result, err
+				}
+				if topLayer == nil {
+					topLayer = layer
+				}
+				resolved, err := e.resolveEditorStyle(object, layer.DrawParam)
+				if err != nil {
+					return result, err
+				}
+				box, err := ParseBox(t.Boundary)
+				if err != nil {
+					return result, err
+				}
+				container, _ := e.objectOrderIndexes(page, layer, t.ID)
+				result.Parts = append(result.Parts, TextSelectionPart{ID: t.ID, Index: position.Index, TextObject: *resolved.TextObject, raw: *t, Matrix: TranslationMatrix(box.X, box.Y).Multiply(NewMatrix(t.CTM)), position: position, container: container})
 			}
-			position, err := e.ObjectPosition(page, t.ID)
-			if err != nil {
-				return result, err
-			}
-			layer, _, err := e.findObject(page, t.ID)
-			if err != nil {
-				return result, err
-			}
-			resolved, err := e.resolveEditorStyle(object, layer.DrawParam)
-			if err != nil {
-				return result, err
-			}
-			box, err := ParseBox(t.Boundary)
-			if err != nil {
-				return result, err
-			}
-			container, _ := e.objectOrderIndexes(page, layer, t.ID)
-			result.Parts = append(result.Parts, TextSelectionPart{ID: t.ID, Index: position.Index, TextObject: resolved.TextObject, raw: t, Matrix: TranslationMatrix(box.X, box.Y).Multiply(NewMatrix(t.CTM)), position: position, container: container})
-		}
-	}
-	positions := make([]int, len(result.Parts))
-	for i, part := range result.Parts {
-		positions[i] = part.position.Index
-	}
-	slices.Sort(positions)
-	for i := 1; i < len(positions); i++ {
-		if positions[i] != positions[i-1]+1 {
-			return result, fmt.Errorf("text selection skips unselected container members")
 		}
 	}
 	for i := range result.Parts {
@@ -365,6 +669,12 @@ func (e *Editor) analyzeTextSelection(page int, selection TextSelection) (TextSe
 		chars := []rune(t.Text())
 		var previous Point
 		hasPrevious := false
+		descent := t.Size * 0.2
+		if f, fErr := e.editorFont(t.Font); fErr == nil && f.UnitsPerEm() > 0 {
+			if _, desc, _ := f.VerticalMetrics(); desc > 0 {
+				descent = float64(desc) * t.Size / float64(f.UnitsPerEm())
+			}
+		}
 		for j, point := range points {
 			if chars[j] == '\n' {
 				continue
@@ -375,7 +685,7 @@ func (e *Editor) analyzeTextSelection(page int, selection TextSelection) (TextSe
 				return result, fmt.Errorf("ambiguous text reading order")
 			}
 			previous, hasPrevious = point, true
-			result.Bounds = unionTextBox(result.Bounds, m.TransformBox(Box{X: point.X, Y: point.Y - t.Size, W: t.Size, H: t.Size}))
+			result.Bounds = unionTextBox(result.Bounds, m.TransformBox(Box{X: point.X, Y: point.Y - t.Size, W: t.Size, H: t.Size + descent}))
 		}
 		if len(p.Points) == 0 {
 			return result, fmt.Errorf("text selection has no visible characters")
@@ -383,6 +693,9 @@ func (e *Editor) analyzeTextSelection(page int, selection TextSelection) (TextSe
 		if t.Clips != nil || len(t.Actions) != 0 || t.DrawParam != "" || t.Alpha != nil && *t.Alpha != 255 || t.Visible != nil && !*t.Visible || t.Stroke != nil && *t.Stroke || t.Fill != nil && !*t.Fill || t.HScale != 0 && t.HScale != 1 || t.Weight != 0 && t.Weight != 400 && t.Weight != 700 {
 			result.Reflow = false
 		}
+	}
+	if err := e.validateSelectionOrder(page, selection, result.Parts, result.Bounds, topLayer, compositeRenderer, compositeNodes, cache); err != nil {
+		return result, err
 	}
 	slices.SortFunc(result.Parts, func(a, b TextSelectionPart) int {
 		ax, ay := a.Matrix.Transform(a.points[0].X, a.points[0].Y)
@@ -403,15 +716,23 @@ func (e *Editor) analyzeTextSelection(page int, selection TextSelection) (TextSe
 	})
 	for start := 0; start < len(result.Parts); {
 		first := result.Parts[start]
-		_, anchor := first.Matrix.Transform(first.points[0].X, first.points[0].Y)
 		end := start + 1
-		for end < len(result.Parts) {
-			part := result.Parts[end]
-			_, y := part.Matrix.Transform(part.points[0].X, part.points[0].Y)
-			if y-anchor > 1e-6 {
-				break
+		if !strings.Contains(first.TextObject.Text(), "\n") {
+			_, prevY := first.Matrix.Transform(first.points[0].X, first.points[0].Y)
+			prevSize := first.TextObject.Size * first.Matrix.d
+			for end < len(result.Parts) {
+				part := result.Parts[end]
+				if strings.Contains(part.TextObject.Text(), "\n") {
+					break
+				}
+				_, y := part.Matrix.Transform(part.points[0].X, part.points[0].Y)
+				partSize := part.TextObject.Size * part.Matrix.d
+				if y-prevY > selectionLineTolerance(prevSize, partSize) {
+					break
+				}
+				prevY, prevSize = y, partSize
+				end++
 			}
-			end++
 		}
 		slices.SortStableFunc(result.Parts[start:end], func(a, b TextSelectionPart) int {
 			ax, _ := a.Matrix.Transform(a.points[0].X, a.points[0].Y)
@@ -426,31 +747,18 @@ func (e *Editor) analyzeTextSelection(page int, selection TextSelection) (TextSe
 		})
 		start = end
 	}
-	var baseline, lastEnd, lastOrigin, previousSize, rowStart float64
+	var baseline, rowBaseline, lastEnd, lastOrigin, previousSize, rowStart, rowEnd float64
+	var prevMultiLine bool
 	var text strings.Builder
 	offset := 0
 	for i := range result.Parts {
 		p := &result.Parts[i]
 		x, y := p.Matrix.Transform(p.points[0].X, p.points[0].Y)
-		if i > 0 && (y < baseline-1e-6 || math.Abs(y-baseline) < 1e-6 && (x <= lastOrigin+1e-7 || x < lastEnd-1e-7)) {
-			return result, fmt.Errorf("text objects overlap or interleave")
-		}
 		size := p.TextObject.Size * p.Matrix.d
-		if i > 0 {
-			limit := math.Max(size, previousSize)
-			if math.Abs(y-baseline) < 1e-6 && x-lastEnd > limit*8 || y > baseline+1e-6 && (y-baseline > limit*3 || math.Abs(x-rowStart) > limit*2) {
-				return result, fmt.Errorf("text selection has ambiguous column or paragraph gaps")
-			}
-		}
-		if i == 0 || y > baseline+1e-6 {
-			rowStart = x
-		}
-		if i > 0 && y > baseline+1e-6 {
-			text.WriteByte('\n')
-			offset++
-			result.RichText.Runs[len(result.RichText.Runs)-1].Text += "\n"
-		}
-		lastOrigin, baseline = p.Matrix.Transform(p.points[len(p.points)-1].X, p.points[len(p.points)-1].Y)
+		limit := math.Max(size, previousSize)
+		rowTol := selectionLineTolerance(size, previousSize)
+		currMultiLine := strings.Contains(p.TextObject.Text(), "\n")
+		sameLine := i > 0 && !prevMultiLine && !currMultiLine && math.Abs(y-rowBaseline) <= rowTol
 		font, err := e.editorFont(p.TextObject.Font)
 		if err != nil {
 			return result, err
@@ -469,8 +777,36 @@ func (e *Editor) analyzeTextSelection(page int, selection TextSelection) (TextSe
 		if scale == 0 {
 			scale = 1
 		}
-		lastEnd = lastOrigin + float64(font.GlyphAdvance(glyph))*p.TextObject.Size/float64(font.UnitsPerEm())*scale*p.Matrix.a
+		endX, endY := p.Matrix.Transform(p.points[len(p.points)-1].X, p.points[len(p.points)-1].Y)
+		partEnd := endX + float64(font.GlyphAdvance(glyph))*p.TextObject.Size/float64(font.UnitsPerEm())*scale*p.Matrix.a
+		if i > 0 {
+			if !sameLine && y < baseline-rowTol || sameLine && (x <= lastOrigin+1e-7 || x < lastEnd-limit*0.18) {
+				return result, fmt.Errorf("text objects overlap or interleave")
+			}
+			if sameLine && x-lastEnd > limit*8 {
+				return result, fmt.Errorf("text selection has ambiguous column or paragraph gaps")
+			}
+			if !sameLine && (y-baseline > limit*3 || math.Abs(x-rowStart) > limit*3.5 && (x >= rowEnd || partEnd <= rowStart)) {
+				return result, fmt.Errorf("text selection has ambiguous column or paragraph gaps")
+			}
+		}
+		if i == 0 || !sameLine {
+			rowStart = x
+			rowEnd = partEnd
+			rowBaseline = y
+		}
+		if i > 0 && !sameLine {
+			text.WriteByte('\n')
+			offset++
+			result.RichText.Runs[len(result.RichText.Runs)-1].Text += "\n"
+		}
+		lastOrigin, baseline = endX, endY
+		lastEnd = partEnd
+		if lastEnd > rowEnd {
+			rowEnd = lastEnd
+		}
 		previousSize = size
+		prevMultiLine = currMultiLine
 		value := p.TextObject.Text()
 		p.Start = offset
 		text.WriteString(value)
@@ -481,20 +817,21 @@ func (e *Editor) analyzeTextSelection(page int, selection TextSelection) (TextSe
 			c := p.TextObject.FillColor
 			if c.Pattern != nil || c.AxialShd != nil || c.RadialShd != nil || c.GouraudShd != nil || c.LaGouraudShd != nil || c.unsupported {
 				result.Reflow = false
-			}
-			color, err := e.Color(p.TextObject.FillColor)
-			if err != nil {
-				return result, err
-			}
-			r, g, b, a := color.RGBA()
-			if a > 0 && a < 65535 {
-				r = r * 65535 / a
-				g = g * 65535 / a
-				b = b * 65535 / a
-			}
-			format.Color = fmt.Sprintf("%d %d %d", r>>8, g>>8, b>>8)
-			if a != 65535 {
-				result.Reflow = false
+			} else {
+				color, err := e.Color(p.TextObject.FillColor)
+				if err != nil {
+					return result, err
+				}
+				r, g, b, a := color.RGBA()
+				if a > 0 && a < 65535 {
+					r = r * 65535 / a
+					g = g * 65535 / a
+					b = b * 65535 / a
+				}
+				format.Color = fmt.Sprintf("%d %d %d", r>>8, g>>8, b>>8)
+				if a != 65535 {
+					result.Reflow = false
+				}
 			}
 		}
 		result.RichText.Runs = append(result.RichText.Runs, RichTextRun{Text: value, Format: format})
@@ -502,7 +839,17 @@ func (e *Editor) analyzeTextSelection(page int, selection TextSelection) (TextSe
 	}
 	result.Text = text.String()
 	if result.Reflow && e.source != nil && (e.source.document.CustomTags.Path != "" || len(e.source.document.CustomTags.CustomTag) != 0) {
-		structures, err := e.Structure()
+		var structures []Structure
+		var err error
+		if cache != nil {
+			if !cache.structuresReady {
+				cache.structures, cache.structuresErr = e.Structure()
+				cache.structuresReady = true
+			}
+			structures, err = cache.structures, cache.structuresErr
+		} else {
+			structures, err = e.Structure()
+		}
 		if err != nil {
 			result.Reflow = false
 		} else {
@@ -524,6 +871,10 @@ func (e *Editor) analyzeTextSelection(page int, selection TextSelection) (TextSe
 				}
 			}
 			pageID := editorResourceID(e.pages[page].ID)
+			tplID := ""
+			if selection.Root != nil && selection.Root.Template != "" {
+				tplID = editorResourceID(selection.Root.Template)
+			}
 			for _, structure := range structures {
 				if structure.Error != "" || structure.Root == nil || !structure.CanBind {
 					result.Reflow = false
@@ -534,7 +885,8 @@ func (e *Editor) analyzeTextSelection(page int, selection TextSelection) (TextSe
 					node := pending[len(pending)-1]
 					pending = pending[:len(pending)-1]
 					for _, ref := range node.References {
-						if editorResourceID(ref.PageID) != pageID {
+						refPage := editorResourceID(ref.PageID)
+						if refPage != pageID && (tplID == "" || refPage != tplID) && (memberTplID == "" || refPage != memberTplID) {
 							continue
 						}
 						for _, id := range ref.ObjectIDs {
@@ -634,6 +986,17 @@ func (e *Editor) previewTextSelection(analysis TextSelectionAnalysis, edit TextS
 		if err != nil {
 			return result, err
 		}
+		originX, originY := analysis.Bounds.X, analysis.Bounds.Y
+		if edit.Origin != nil && finite(edit.Origin.X) && finite(edit.Origin.Y) {
+			originX, originY = edit.Origin.X, edit.Origin.Y
+		}
+		result.Bounds = Box{X: originX, Y: originY, W: math.Max(analysis.Bounds.W, layout.bounds.W), H: math.Max(layout.bounds.H, 0)}
+		if layout.bounds.W > 0 {
+			result.Bounds.W = layout.bounds.W
+		}
+		if result.Bounds.H <= 0 {
+			result.Bounds.H = analysis.Bounds.H
+		}
 		result.Text = value.Text()
 		for _, object := range layout.objects {
 			if object.Type != "TextObject" {
@@ -643,12 +1006,12 @@ func (e *Editor) previewTextSelection(analysis TextSelectionAnalysis, edit TextS
 			if err != nil {
 				return result, err
 			}
-			part := TextSelectionPart{Index: -1, TextObject: object.TextObject, Matrix: TranslationMatrix(analysis.Bounds.X+box.X, analysis.Bounds.Y+box.Y).Multiply(NewMatrix(object.TextObject.CTM))}
+			part := TextSelectionPart{Index: -1, TextObject: *object.TextObject, Matrix: TranslationMatrix(originX+box.X, originY+box.Y).Multiply(NewMatrix(object.TextObject.CTM))}
 			part.Color = "0 0 0"
 			if object.TextObject.FillColor != nil {
 				part.Color = object.TextObject.FillColor.Value
 			}
-			points, err := e.selectionTextPoints(object.TextObject)
+			points, err := e.selectionTextPoints(*object.TextObject)
 			if err != nil {
 				return result, err
 			}
@@ -733,7 +1096,11 @@ func (e *Editor) previewTextSelection(analysis TextSelectionAnalysis, edit TextS
 				}
 			}
 			if edit.Size != 0 {
+				oldSize := t.Size
 				t.Size = edit.Size / source.Matrix.d
+				if oldSize > 0 && t.Size > 0 && math.Abs(t.Size-oldSize) > 1e-9 {
+					scaleTextCodeDeltas(&t, t.Size/oldSize)
+				}
 			}
 			if edit.Color != "" {
 				p.Color = edit.Color
@@ -745,7 +1112,7 @@ func (e *Editor) previewTextSelection(analysis TextSelectionAnalysis, edit TextS
 				}
 				t.FillColor = editorStyleColor(fill, t.FillColor)
 			}
-			if err := validateEditorGeometry(GraphicObject{Type: "TextObject", TextObject: t}); err != nil {
+			if err := validateEditorGeometry(GraphicObject{Type: "TextObject", TextObject: &t}); err != nil {
 				return result, err
 			}
 			if result.Text != "" && source.Start > 0 && []rune(analysis.Text)[source.Start-1] == '\n' {
@@ -770,6 +1137,9 @@ func (e *Editor) prepareTextSelectionEdit(edit *TextSelectionEdit) error {
 	if !finite(edit.Size) || edit.Size < 0 || !finite(edit.Width) || edit.Width < 0 {
 		return fmt.Errorf("invalid text selection dimensions")
 	}
+	if edit.Origin != nil && (!finite(edit.Origin.X) || !finite(edit.Origin.Y)) {
+		return fmt.Errorf("invalid text selection origin")
+	}
 	if edit.Color != "" {
 		if err := creationColor(&FillColor{Value: edit.Color}); err != nil {
 			return err
@@ -786,9 +1156,9 @@ func (e *Editor) prepareTextSelectionEdit(edit *TextSelectionEdit) error {
 }
 
 // reflowTextSelection 将富文本排版结果替换至首个源位置，其他源成员一并删除
-// 入参: page 页面索引, selection 原选择, edit 编辑参数, preview 布局预览
+// 入参: page 页面索引, selection 原选择, edit 编辑参数, analysis 选区分析快照
 // 返回: error 排版或提交错误
-func (e *Editor) reflowTextSelection(page int, selection TextSelection, edit TextSelectionEdit, preview TextSelectionPreview) error {
+func (e *Editor) reflowTextSelection(page int, selection TextSelection, edit TextSelectionEdit, analysis TextSelectionAnalysis) error {
 	value := cloneEditorData(*edit.Reflow)
 	for i := range value.Runs {
 		if edit.Font != "" {
@@ -801,22 +1171,34 @@ func (e *Editor) reflowTextSelection(page int, selection TextSelection, edit Tex
 			value.Runs[i].Format.Color = edit.Color
 		}
 	}
-	box := preview.Bounds
+	box := analysis.Bounds
+	if edit.Origin != nil {
+		box.X, box.Y = edit.Origin.X, edit.Origin.Y
+	}
 	if edit.Width != 0 {
 		box.W = edit.Width
+	}
+	oldBox := analysis.Bounds
+	if edit.Origin != nil && edit.Origin.X < oldBox.X {
+		oldBox.W += oldBox.X - edit.Origin.X
+		oldBox.X = edit.Origin.X
+	}
+	if box.W > oldBox.W {
+		oldBox.W = box.W
 	}
 	object, meta, err := e.prepareRichText(box, value)
 	if err != nil {
 		return err
 	}
-	first := preview.analysis.Parts[0]
+	newBox, _ := ParseBox(object.CompositeObject.Boundary)
+	first := analysis.Parts[0]
 	if selection.Root == nil {
 		object.CompositeObject.ID = first.ID
 		if err := e.updateObjects(page, []GraphicObject{object}, true); err != nil {
 			return err
 		}
 		var deleted []string
-		for _, part := range preview.analysis.Parts[1:] {
+		for _, part := range analysis.Parts[1:] {
 			deleted = append(deleted, part.ID)
 		}
 		if len(deleted) > 0 {
@@ -824,7 +1206,13 @@ func (e *Editor) reflowTextSelection(page int, selection TextSelection, edit Tex
 				return err
 			}
 		}
-		return e.putRichTextMetadata(page, first.ID, meta, -1)
+		if err := e.putRichTextMetadata(page, first.ID, meta, -1); err != nil {
+			return err
+		}
+		if edit.ShiftFollowing {
+			return e.shiftFollowingParagraphs(page, nil, first.ID, -1, oldBox, newBox, value.Layout.LineHeight)
+		}
+		return nil
 	}
 	if err := e.editCompositeObjects(page, *selection.Root, selection.Indexes, func(_ *Renderer, nodes []*editorCompositeNode, _ []CompositeMember) error {
 		for i, node := range nodes {
@@ -851,7 +1239,7 @@ func (e *Editor) reflowTextSelection(page int, selection TextSelection, edit Tex
 		return err
 	}
 	index := first.Index
-	for _, part := range preview.analysis.Parts[1:] {
+	for _, part := range analysis.Parts[1:] {
 		if part.Index < first.Index {
 			index--
 		}
@@ -860,5 +1248,11 @@ func (e *Editor) reflowTextSelection(page int, selection TextSelection, edit Tex
 	if err != nil {
 		return err
 	}
-	return e.putCompositeRichTextMetadata(page, member.Object, meta, -1)
+	if err := e.putCompositeRichTextMetadata(page, e.richTextScopePageID(page, memberTemplateID(member, *selection.Root)), member.Object, meta, -1); err != nil {
+		return err
+	}
+	if edit.ShiftFollowing {
+		return e.shiftFollowingParagraphs(page, selection.Root, "", index, oldBox, newBox, value.Layout.LineHeight)
+	}
+	return nil
 }

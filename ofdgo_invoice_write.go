@@ -22,6 +22,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"reflect"
 	"slices"
@@ -30,6 +31,115 @@ import (
 	"time"
 	"unicode/utf8"
 )
+
+// invoiceFactLabels 常见国标发票原始字段4字中文名称映射
+var invoiceFactLabels = map[string]string{
+	"PassengerName":   "旅客姓名",
+	"ValidIdNumber":   "证件号码",
+	"Endorsement":     "签注信息",
+	"NumberOfGpOrder": "采购单号",
+	"ElectronicInvoiceAirTransportReceiptNumber": "发票号码",
+	"QrCode":                             "二维条码",
+	"DepartureStation":                   "出发站点",
+	"DestinationStation":                 "到达站点",
+	"FlightSegment":                      "航段序号",
+	"Carrier":                            "承运单位",
+	"Flight":                             "航班号码",
+	"Class":                              "座位等级",
+	"CarrierDate":                        "乘机日期",
+	"DepartureTime":                      "起飞时间",
+	"FareBasis":                          "客票级别",
+	"EffectiveDate":                      "生效日期",
+	"ExpirationDate":                     "截止日期",
+	"FreeBaggageAllowance":               "免费行李",
+	"Fare":                               "票价金额",
+	"FuelSurcharge":                      "燃油附加",
+	"VatRate":                            "税率数值",
+	"VatTaxAmount":                       "税额数值",
+	"CivilAviationDevelopmentFund":       "民航基金",
+	"OtherTaxes":                         "其他税费",
+	"TotalAmount":                        "合计金额",
+	"ETicketNumber":                      "客票号码",
+	"VerificationCode":                   "验真代码",
+	"Insurance":                          "保险费用",
+	"AgentCode":                          "网点代号",
+	"IssueParty":                         "填开单位",
+	"IssueDate":                          "填开日期",
+	"IssuingStatus":                      "开票状态",
+	"MarkingOfDomesticOrInternational":   "航线标识",
+	"NameOfPurchaser":                    "购方名称",
+	"NameOfSeller":                       "销方名称",
+	"UnifiedSocialCreditCodeOfPurchaser": "购方税号",
+	"TaxpayerIdentificationNumberUnifiedSocialCreditCodeOfPurchaser": "购方税号",
+	"TaxpayerIdentificationNumberUnifiedSocialCreditCodeOfSeller":    "销方税号",
+	"AddressAndTelephoneOfPurchaser":                                 "购方电话",
+	"AddressAndTelephoneOfSeller":                                    "销方电话",
+	"BankAccountOfPurchaser":                                         "购方账号",
+	"BankAccountOfSeller":                                            "销方账号",
+	"CodeOfInvoice":                                                  "发票代码",
+	"NumberOfInvoice":                                                "发票号码",
+	"IdentifyingCode":                                                "校验代码",
+	"NumberOfInvoiceMachine":                                         "机器编号",
+	"TaxControlCode":                                                 "密码区码",
+	"InvoiceCode":                                                    "发票代码",
+	"InvoiceNo":                                                      "发票号码",
+	"InvoiceCheckCode":                                               "校验代码",
+	"MachineNo":                                                      "机器编号",
+	"BuyerName":                                                      "购方名称",
+	"BuyerTaxID":                                                     "购方税号",
+	"BuyerAddrTel":                                                   "购方电话",
+	"BuyerFinancialAccount":                                          "购方账号",
+	"SellerName":                                                     "销方名称",
+	"SellerTaxID":                                                    "销方税号",
+	"SellerAddrTel":                                                  "销方电话",
+	"SellerFinancialAccount":                                         "销方账号",
+	"TaxExclusiveTotalAmount":                                        "不含税额",
+	"TaxTotalAmount":                                                 "合计税额",
+	"TaxInclusiveTotalAmount":                                        "价税合计",
+	"InvoiceClerk":                                                   "开票人员",
+	"Payee":                                                          "收款人员",
+	"Checker":                                                        "复核人员",
+	"Note":                                                           "备注说明",
+	"Remarks":                                                        "备注说明",
+	"Item":                                                           "项目名称",
+	"Specification":                                                  "规格型号",
+	"MeasurementDimension":                                           "计量单位",
+	"Quantity":                                                       "项目数量",
+	"Price":                                                          "项目单价",
+	"Amount":                                                         "项目金额",
+	"TaxScheme":                                                      "项目税率",
+	"TaxAmount":                                                      "项目税额",
+	"ElectronicInvoiceRailTicketNumber":                              "发票号码",
+	"TrainNumber":                                                    "列车车次",
+	"SeatClass":                                                      "席别等级",
+	"SeatNumber":                                                     "座位号码",
+	"CarriageNumber":                                                 "车厢号码",
+	"ElectronicTicketNumber":                                         "电子客票",
+	"TicketPrice":                                                    "票面金额",
+	"DateOfDeparture":                                                "乘车日期",
+	"TimeOfDeparture":                                                "开车时间",
+	"IdNumber":                                                       "证件号码",
+	"InvoiceNumber":                                                  "发票号码",
+	"IssueTime":                                                      "开票时间",
+	"RequestTime":                                                    "请求时间",
+	"BuyerIdNum":                                                     "购方税号",
+	"SellerIdNum":                                                    "销方税号",
+	"TotalAmWithoutTax":                                              "不含税额",
+	"TotalTaxAm":                                                     "合计税额",
+	"TotalTax-includedAmount":                                        "价税合计",
+	"Drawer":                                                         "开票人员",
+	"Remark":                                                         "备注说明",
+	"ItemName":                                                       "项目名称",
+	"SpecMod":                                                        "规格型号",
+	"MeaUnits":                                                       "计量单位",
+	"UnPrice":                                                        "项目单价",
+	"TaxRate":                                                        "项目税率",
+	"ComTaxAm":                                                       "项目税额",
+	"TypeCode":                                                       "发票类型",
+	"TypeName":                                                       "票种名称",
+	"DocID":                                                          "文档标识",
+	"Version":                                                        "版本编号",
+}
 
 // InvoiceFormat 描述已适配格式，校验不代表完整XSD验证或发票验真
 type InvoiceFormat struct {
@@ -48,6 +158,7 @@ type InvoiceFormat struct {
 type InvoiceFieldDescriptor struct {
 	Field    string `json:"field"`
 	Label    string `json:"label"`
+	Code     string `json:"code,omitempty"`
 	Group    string `json:"group"`
 	Type     string `json:"type"`
 	Item     int    `json:"item"`
@@ -207,7 +318,11 @@ func InvoiceFields(value Invoice) []InvoiceFieldDescriptor {
 		result = append(result, d)
 	}
 	appendFact := func(fact InvoiceFact, field string, item, index int) {
-		d := InvoiceFieldDescriptor{Field: field, Label: fact.Name, Group: "facts", Type: "text", Item: item, Value: fact.Value, Bindable: value.Standard != ofdNamespace2016}
+		label := invoiceFactLabels[fact.Name]
+		if label == "" {
+			label = fact.Name
+		}
+		d := InvoiceFieldDescriptor{Field: field, Label: label, Code: fact.Name, Group: "facts", Type: "text", Item: item, Value: fact.Value, Bindable: value.Standard != ofdNamespace2016}
 		if item >= 0 {
 			d.Group = "items"
 		}
@@ -268,9 +383,6 @@ func ValidateInvoice(ctx context.Context, value Invoice) ([]InvoiceIssue, error)
 	}
 	if err := invoiceWriteLimits(ctx, value, InvoiceEncodingOptions{}); err != nil {
 		return nil, err
-	}
-	if len(value.Items) > 100000 || len(value.Facts) > 100000 {
-		return nil, fmt.Errorf("invoice exceeds structural limit")
 	}
 	var issues []InvoiceIssue
 	add := func(code, field, message string) {
@@ -345,12 +457,12 @@ func ValidateInvoice(ctx context.Context, value Invoice) ([]InvoiceIssue, error)
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		total += len(field.value)
-		if total > invoiceXMLLimit {
-			return nil, fmt.Errorf("invoice exceeds size limit")
+		if len(field.value) > math.MaxInt-total {
+			return nil, fmt.Errorf("invoice size overflow")
 		}
+		total += len(field.value)
 		if !invoiceWriteText(field.value) {
-			add("invalid-value", field.name, "invalid XML character or oversized field")
+			add("invalid-value", field.name, "invalid XML character")
 		}
 	}
 	return issues, nil
@@ -863,7 +975,7 @@ func invoiceWriteAllValues(value Invoice) []invoiceWriteField {
 // 入参: value 原始文本
 // 返回: 文本是否合法
 func invoiceWriteText(value string) bool {
-	if len(value) > invoiceXMLLimit || !utf8.ValidString(value) {
+	if !utf8.ValidString(value) {
 		return false
 	}
 	for _, r := range value {
@@ -920,28 +1032,25 @@ func invoiceWriteEscape(value string) string {
 	return b.String()
 }
 
-// invoiceWriteLimits 在构造字段列表和XML前限制节点数及转义后的保守空间上界
-// 入参: ctx 上下文，value 发票，options 显式定义和XML片段
-// 返回: 取消或限额错误
+// invoiceWriteLimits 在构造字段列表和XML前校验取消状态及转义后的整数溢出防护
+// 入参: ctx 取消上下文, value 发票, options 显式定义和XML片段
+// 返回: error 取消或溢出错误
 func invoiceWriteLimits(ctx context.Context, value Invoice, options InvoiceEncodingOptions) error {
 	if err := ctx.Err(); err != nil {
 		return err
-	}
-	if len(value.Items) > 100000 || len(value.Facts) > 100000 || len(options.Units) > 256 || len(options.SchemaRef) > 4096 || len(options.Context.Scheme) > 4096 || len(options.Context.Identifier) > 64<<10 {
-		return fmt.Errorf("invoice exceeds structural limit")
 	}
 	total := 0
 	charge := func(values ...string) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if total > invoiceXMLLimit-512 {
-			return fmt.Errorf("invoice exceeds encoded size limit")
+		if total > math.MaxInt-512 {
+			return fmt.Errorf("invoice encoded size overflow")
 		}
 		total += 512
 		for _, s := range values {
-			if len(s) > (invoiceXMLLimit-total)/6 {
-				return fmt.Errorf("invoice exceeds encoded size limit")
+			if len(s) > (math.MaxInt-total)/6 {
+				return fmt.Errorf("invoice encoded size overflow")
 			}
 			total += 6 * len(s)
 		}
@@ -958,15 +1067,9 @@ func invoiceWriteLimits(ctx context.Context, value Invoice, options InvoiceEncod
 		}
 	}
 	facts := func(fields []InvoiceFact) error {
-		if len(fields) > 100000 {
-			return fmt.Errorf("invoice exceeds structural limit")
-		}
 		for _, f := range fields {
 			if err := charge(f.Name, f.Namespace, f.Value, f.Context, f.Unit, f.Decimals, f.Precision); err != nil {
 				return err
-			}
-			if len(f.Dimensions) > 128 {
-				return fmt.Errorf("invoice exceeds structural limit")
 			}
 			for _, d := range f.Dimensions {
 				if err := charge(d.Name, d.Namespace, d.Value); err != nil {
@@ -993,16 +1096,13 @@ func invoiceWriteLimits(ctx context.Context, value Invoice, options InvoiceEncod
 		return err
 	}
 	for _, unit := range options.Units {
-		if len(unit.Namespace) > 4096 {
-			return fmt.Errorf("invoice unit namespace exceeds limit")
-		}
 		if err := charge(unit.ID, unit.Namespace, unit.Name); err != nil {
 			return err
 		}
 	}
 	for _, raw := range [][]byte{options.HeaderXML, options.SellerAuthenticationXML, options.TaxSupervisionXML, options.TaxBureauSignatureXML} {
-		if len(raw) > invoiceXMLLimit-total {
-			return fmt.Errorf("invoice sections exceed size limit")
+		if len(raw) > math.MaxInt-total {
+			return fmt.Errorf("invoice sections size overflow")
 		}
 		total += len(raw)
 	}
@@ -1338,15 +1438,16 @@ func invoiceApplyXMLPatches(ctx context.Context, data []byte, patches []invoiceX
 		if p.begin < offset || p.end < p.begin || p.end > len(data) {
 			return nil, fmt.Errorf("overlapping invoice XML changes")
 		}
-		if b.Len()+p.begin-offset+len(p.data) > invoiceXMLLimit {
-			return nil, fmt.Errorf("invoice XML exceeds size limit")
+		gap := p.begin - offset
+		if gap > math.MaxInt-b.Len() || len(p.data) > math.MaxInt-b.Len()-gap {
+			return nil, fmt.Errorf("invoice XML size overflow")
 		}
 		b.Write(data[offset:p.begin])
 		b.Write(p.data)
 		offset = p.end
 	}
-	if b.Len()+len(data)-offset > invoiceXMLLimit {
-		return nil, fmt.Errorf("invoice XML exceeds size limit")
+	if len(data)-offset > math.MaxInt-b.Len() {
+		return nil, fmt.Errorf("invoice XML size overflow")
 	}
 	b.Write(data[offset:])
 	return b.Bytes(), nil

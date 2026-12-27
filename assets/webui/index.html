@@ -5,11 +5,17 @@
 	<meta name="viewport" content="width=device-width, initial-scale=1">
 	<meta name="theme-color" content="#fafbfc">
 	<title>OFDGo WebUI - OFD编辑器</title>
-	<link rel="manifest" href="./ofdgo.json">
 	<link rel="icon" type="image/x-icon" sizes="16x16 32x32 48x48 64x64 128x128 256x256" href="./ofdgo.ico">
 	<link rel="icon" type="image/svg+xml" href="./ofdgo.svg">
+	<link rel="manifest" href="./ofdgo.json">
 	<script src="./ofdgo_theme.js"></script>
 	<link rel="stylesheet" href="./ofdgo.css">
+	<link rel="modulepreload" href="./ofdgo.js">
+	<link rel="modulepreload" href="./ofdgo_font.js">
+	<link rel="modulepreload" href="./ofdgo_host.js">
+	<link rel="modulepreload" href="./ofdgo_util.js">
+	<link rel="modulepreload" href="./ofdgo_view.js">
+	<link rel="preload" href="./ofdgo.wasm" as="fetch" crossorigin>
 </head>
 <body>
 	<div class="app">
@@ -22,7 +28,7 @@
 		</div>
 		<header class="toolbar-frame">
 			<div class="toolbar app-bar">
-				<input id="ofdInput" class="file-input" type="file" accept=".ofd,.pdf,.xps,.oxps" multiple>
+				<input id="ofdInput" class="file-input" type="file" accept=".ofd,.pdf,.xps,.oxps,.docx,.docm,.dotx,.dotm,.xlsx,.xlsm,.xltx,.xltm,.pptx,.pptm,.potx,.potm,.ppsx,.ppsm" multiple>
 				<input id="fontInput" class="file-input" type="file" accept=".ttf,.otf,.ttc,.otc,font/*" multiple>
 				<input id="fontDirectoryInput" class="file-input" type="file" accept=".ttf,.otf,.ttc,.otc" webkitdirectory multiple>
 				<div class="tool-group">
@@ -34,8 +40,8 @@
 					<button id="editButton" class="icon-button" type="button" title="编辑" data-pressed="false" disabled><span class="edit-icon"></span></button>
 					<button id="convertButton" class="icon-button" type="button" title="转换"><span class="convert-icon"></span></button>
 					<button id="printButton" class="icon-button" type="button" title="打印" disabled><span class="print-icon"></span></button>
-					<button id="togglePagesButton" class="icon-button" type="button" title="页面栏" data-pressed="true"><span class="pages-icon"></span></button>
-					<button id="toggleMetaButton" class="icon-button" type="button" title="信息栏" data-pressed="true"><span class="info-icon"></span></button>
+					<button id="togglePagesButton" class="icon-button" type="button" title="左侧" data-pressed="true"><span class="left-sidebar-icon"></span></button>
+					<button id="toggleMetaButton" class="icon-button" type="button" title="右侧" data-pressed="true"><span class="right-sidebar-icon"></span></button>
 				</div>
 				<div class="toolbar-space"></div>
 				<div class="tool-group">
@@ -62,25 +68,23 @@
 					<button id="annotationButton" class="button" type="button" data-short="注" data-pressed="true">注解</button>
 					<button id="renderVectorButton" class="button" type="button" data-short="矢" data-pressed="true" disabled>矢量</button>
 					<button id="renderRasterButton" class="button" type="button" data-short="位" data-pressed="false" disabled>位图</button>
-				</div>
-				<div class="tool-group">
-					<label class="toolbar-select"><select id="exportFormat" class="format-select" title="导出格式" disabled></select><span id="formatValue"></span></label>
-					<label class="toolbar-select"><select id="imageDPI" class="format-select" title="输出精度：300 DPI" disabled>
+					<label class="toolbar-select"><select id="imageDPI" class="format-select" title="位图精度：300 DPI" disabled>
 						<option value="96">96 DPI</option>
 						<option value="150">150 DPI</option>
 						<option value="300" selected>300 DPI</option>
 						<option value="600">600 DPI</option>
 					</select><span id="dpiValue">300</span></label>
+				</div>
+				<div class="tool-group">
 					<label class="toolbar-select"><select id="outputCompression" class="format-select" title="压缩模式：原始" disabled><option value="0">原始</option><option value="1">无损</option><option value="2">轻压</option><option value="3">均衡</option><option value="4">强压</option></select><span id="compressionValue" data-short="原">原始</span></label>
-					<button id="exportPageButton" class="button" type="button" data-short="单" disabled>单页</button>
-					<button id="exportButton" class="button" type="button" data-short="多" disabled>文档</button>
+					<button id="exportButton" class="button" type="button" data-short="导" title="导出" disabled>导出</button>
 				</div>
 			</div>
 		</header>
 		<div id="editorTools" class="editor-toolbar" hidden>
 			<div class="editor-group editor-actions">
-				<button id="undoButton" class="button" type="button" disabled>撤销</button>
-				<button id="redoButton" class="button" type="button" disabled>重做</button>
+				<button id="undoButton" class="button" type="button" title="撤销" disabled><span class="undo-icon"></span></button>
+				<button id="redoButton" class="button" type="button" title="重做" disabled><span class="redo-icon"></span></button>
 				<span>操作</span>
 			</div>
 			<div class="editor-group editor-objects">
@@ -114,48 +118,56 @@
 			</div>
 			<div class="editor-group">
 				<button id="insertTextButton" class="button" type="button" data-pressed="false">文字</button>
+				<button id="insertTableButton" class="button" type="button" data-pressed="false">表格</button>
 				<button id="insertImageButton" class="button" type="button">图片</button>
-				<button id="drawLineButton" class="button" type="button" data-pressed="false">直线</button>
-				<button id="drawRectangleButton" class="button" type="button" data-pressed="false">矩形</button>
-				<button id="drawEllipseButton" class="button" type="button" data-pressed="false">椭圆</button>
-				<select id="arrowTool" title="箭头"><option value="" hidden>箭头</option><option value="line">直线</option><option value="arrow">单向</option><option value="double-arrow">双向</option></select>
-				<select id="penTool" title="画笔"><option value="" hidden>画笔</option><option value="pen-round">圆笔</option><option value="pen-pressure">钢笔</option></select>
-				<select id="annotationTool" title="注解"><option value="" hidden>注解</option><option value="note">批注</option><option value="watermark">水印</option><option value="stamp">印章</option><option value="link">链接</option><option value="details">说明</option><option value="replace">替换</option><option value="objects">选取</option></select>
+				<div class="tool-split"><button id="shapeButton" class="button" type="button" data-pressed="false">形状</button><select id="shapeTool"><option value="" hidden>形状</option><optgroup label="图形"><option value="rectangle">矩形</option><option value="rounded-rectangle">圆角</option><option value="ellipse">椭圆</option><option value="triangle">三角</option><option value="diamond">菱形</option><option value="hexagon">六边</option><option value="star">星形</option><option value="callout">气泡</option></optgroup><optgroup label="标记"><option value="check">勾选</option><option value="cross">叉选</option><option value="checkbox">勾框</option><option value="crossbox">叉框</option></optgroup></select></div>
+				<div class="tool-split"><button id="lineButton" class="button" type="button" data-pressed="false">线条</button><select id="lineTool"><option value="" hidden>线条</option><option value="line">直线</option><option value="arrow">单向</option><option value="double-arrow">双向</option></select></div>
+				<div class="tool-split"><button id="barcodeButton" class="button" type="button">条码</button><select id="barcodeTool"><option value="" hidden>条码</option><option value="qr">二维</option><option value="code128">条码</option><option value="ean13">商品</option><option value="pdf417">公文</option></select></div>
+				<div class="tool-split"><button id="penButton" class="button" type="button" data-pressed="false">画笔</button><select id="penTool"><option value="" hidden>画笔</option><option value="pen-round">圆笔</option><option value="pen-pressure">钢笔</option></select></div>
+				<select id="annotationTool"><option value="" hidden>注解</option><optgroup label="新增"><option value="note">批注</option><option value="highlight">高亮</option><option value="stamp">印章</option><option value="seal">制章</option><option value="watermark">水印</option><option value="link">链接</option></optgroup><optgroup label="操作"><option value="objects">选取</option><option value="details">说明</option><option value="replace">替换</option></optgroup></select>
 				<span>插入</span>
 			</div>
+			<div id="tableGridPopover" class="table-grid-popover" popover="manual">
+				<div class="table-grid-header"><span>表格</span><strong id="tableGridSize"></strong></div>
+				<div id="tableGridMatrix" class="table-grid-matrix"></div>
+				<div class="table-grid-footer"><button id="tableGridCustom" class="button" type="button">自定</button></div>
+			</div>
 			<div class="editor-group">
-				<div class="text-font"><div class="font-picker"><input id="textFont" type="text" title="字体" autocomplete="off" spellcheck="false" disabled><button id="textFontToggle" type="button" title="选择字体" tabindex="-1" disabled></button></div><span class="editor-number"><input id="textSize" type="number" title="字号（pt）" min="1" step="any" required disabled></span><button id="textFontAdd" class="icon-button" type="button" title="添加字体">+</button></div>
+				<div class="text-font"><div class="font-picker"><input id="textFont" type="text" autocomplete="off" spellcheck="false" disabled><button id="textFontToggle" type="button" tabindex="-1" disabled></button></div><div class="size-picker"><input id="textSize" type="text" autocomplete="off" spellcheck="false" disabled><button id="textSizeToggle" type="button" tabindex="-1" disabled></button></div></div>
 				<div id="textFontList" class="font-listbox" popover="manual"></div>
+				<div id="textSizeList" class="size-listbox" popover="manual"></div>
 				<button id="textBold" class="button text-format-bold" data-text-format="bold" type="button" title="粗体" data-pressed="false" disabled>B</button>
 				<button id="textItalic" class="button text-format-italic" data-text-format="italic" type="button" title="斜体" data-pressed="false" disabled>I</button>
-				<button id="textUnderline" class="button text-format-underline" data-text-format="underline" type="button" title="下划线" data-pressed="false" disabled>U</button>
-				<button id="textStrikeout" class="button text-format-strikeout" data-text-format="strikeout" type="button" title="删除线" data-pressed="false" disabled>S</button>
+				<button id="textUnderline" class="button text-format-underline" data-text-format="underline" type="button" title="下划" data-pressed="false" disabled>U</button>
+				<button id="textStrikeout" class="button text-format-strikeout" data-text-format="strikeout" type="button" title="删除" data-pressed="false" disabled>S</button>
 				<button id="textShadow" class="button text-format-shadow" data-text-format="shadow" type="button" title="阴影" data-pressed="false" disabled>A</button>
-				<div class="text-highlight"><button id="textHighlight" class="button" data-text-format="background" type="button" title="底色" data-pressed="false" disabled><span>A</span></button><input id="textBackground" class="color-input" type="color" value="#ffff00" title="选择底色" disabled></div>
-				<input id="textColor" class="color-input" type="color" value="#000000" title="文字颜色" disabled>
+				<div class="text-highlight"><button id="textHighlight" class="button" data-text-format="background" type="button" title="底色" data-pressed="false" disabled><span></span></button><input id="textBackground" class="color-input" type="color" value="#facc15" disabled></div>
+				<div class="text-color"><button id="textColorButton" class="button" type="button" title="字色" disabled><span>A</span></button><input id="textColor" class="color-input" type="color" value="#000000" disabled></div>
 				<span>文字</span>
 			</div>
 			<div class="editor-group editor-paragraph">
-				<select id="textAlign" title="段落对齐" disabled>
-					<option value="" hidden>原文</option>
-					<option value="left">左齐</option>
-					<option value="center">居中</option>
-					<option value="right">右齐</option>
-					<option value="justify">两端</option><option value="distributed">分散</option>
-				</select>
-				<label class="editor-field"><span>行距</span><span class="editor-number"><input id="textLineHeight" type="number" min="0" step="any" placeholder="自动" title="行距，0为自动" disabled><span>pt</span></span></label>
-				<button id="textWrap" class="button" type="button" data-pressed="false" disabled>折行</button>
-				<button id="textReflow" class="button" type="button" hidden>重排</button>
-				<label class="editor-field"><span>字距</span><span class="editor-number"><input id="textSpacing" type="number" step="any" placeholder="0" title="字距" disabled><span>pt</span></span></label>
+				<div class="text-align-group">
+					<button class="button" data-text-align="left" type="button" title="左齐" data-pressed="false" disabled><span class="align-left-icon"></span></button>
+					<button class="button" data-text-align="center" type="button" title="居中" data-pressed="false" disabled><span class="align-center-icon"></span></button>
+					<button class="button" data-text-align="right" type="button" title="右齐" data-pressed="false" disabled><span class="align-right-icon"></span></button>
+					<button class="button" data-text-align="justify" type="button" title="两端" data-pressed="false" disabled><span class="align-justify-icon"></span></button>
+					<button class="button" data-text-align="distributed" type="button" title="分散" data-pressed="false" disabled><span class="align-distributed-icon"></span></button>
+				</div>
+				<button id="textWrap" class="button" type="button" title="折行" data-pressed="false" disabled><span class="text-wrap-icon"></span></button>
+				<button id="textReflow" class="button" type="button" title="重排" hidden><span class="text-reflow-icon"></span></button>
+				<div class="paragraph-metrics">
+					<label class="editor-field"><span>行距</span><span class="editor-number"><input id="textLineHeight" type="number" min="0" step="any" placeholder="自动" disabled><span>pt</span></span></label>
+					<label class="editor-field"><span>字距</span><span class="editor-number"><input id="textSpacing" type="number" step="any" placeholder="0" disabled><span>pt</span></span></label>
+				</div>
 				<button id="paragraphButton" class="editor-group-action" type="button" disabled>段落</button>
 			</div>
 			<div class="editor-group">
-				<div class="shape-paint"><label><input id="shapeFill" type="checkbox">填充</label><input id="shapeFillColor" class="color-input" type="color" value="#dcefeb" title="填充颜色"></div>
-				<div class="shape-paint"><label><input id="shapeStroke" type="checkbox" checked>描边</label><input id="shapeStrokeColor" class="color-input" type="color" value="#000000" title="描边颜色"></div>
-				<label class="editor-field"><span>线宽</span><span class="editor-number"><input id="shapeWidth" type="number" value="1" min="0" step="any" required title="线宽"><span>pt</span></span></label>
-				<span>图形</span>
+				<div class="shape-paint"><button id="shapeFill" class="button" type="button" data-pressed="false"><span id="shapeFillLabel">填充</span></button><input id="shapeFillColor" class="color-input" type="color" value="#dcefeb"></div>
+				<div class="shape-paint"><button id="shapeStroke" class="button" type="button" data-pressed="true"><span id="shapeStrokeLabel">描边</span></button><input id="shapeStrokeColor" class="color-input" type="color" value="#000000"></div>
+				<label class="editor-field"><span>线宽</span><span class="editor-number"><input id="shapeWidth" type="number" value="1" min="0" step="any" required><span>pt</span></span></label>
+				<span id="shapeGroupTitle">图形</span>
 			</div>
-			<div class="editor-group editor-image">
+			<div id="editorImageGroup" class="editor-group editor-image">
 				<select id="imageFit" disabled>
 					<option value="" hidden>缩放</option>
 					<option value="contain">适应</option>
@@ -166,11 +178,86 @@
 				<button id="resetCropButton" class="button" type="button" disabled>还原</button>
 				<span>图片</span>
 			</div>
+			<div id="editorTableGroup" class="editor-group editor-table" hidden>
+				<select id="tableRowCol">
+					<option value="" hidden>行列</option>
+					<optgroup label="插入">
+						<option value="row-above">上行</option>
+						<option value="row-below">下行</option>
+						<option value="col-left">左列</option>
+						<option value="col-right">右列</option>
+					</optgroup>
+					<optgroup label="删除">
+						<option value="del-row">删行</option>
+						<option value="del-col">删列</option>
+						<option value="del-table">删表</option>
+					</optgroup>
+					<optgroup label="均分">
+						<option value="dist-rows">行高</option>
+						<option value="dist-cols">列宽</option>
+					</optgroup>
+				</select>
+				<button id="tableMergeButton" class="button" type="button" disabled>合并</button>
+				<select id="tableBorder">
+					<option value="" hidden>边框</option>
+					<optgroup label="范围">
+						<option value="all">全部</option>
+						<option value="outer">外框</option>
+						<option value="inner">内框</option>
+						<option value="top">上框</option>
+						<option value="bottom">下框</option>
+						<option value="left">左框</option>
+						<option value="right">右框</option>
+						<option value="none">无框</option>
+					</optgroup>
+					<optgroup label="线型">
+						<option value="solid">实线</option>
+						<option value="dashed">虚线</option>
+						<option value="dotted">点线</option>
+						<option value="three-line">三线</option>
+					</optgroup>
+					<optgroup label="设置">
+						<option value="custom">自定</option>
+					</optgroup>
+				</select>
+				<select id="tableAlign">
+					<option value="" hidden>对齐</option>
+					<option value="top">顶齐</option>
+					<option value="middle">居中</option>
+					<option value="bottom">底齐</option>
+				</select>
+				<button id="tableSettingsButton" class="editor-group-action" type="button">表格</button>
+			</div>
+			<div id="editorHeaderFooterGroup" class="editor-group editor-hf" hidden>
+				<select id="hfTokenSelect" data-reselect="true">
+					<option value="" hidden>变量</option>
+					<option value="{page}">页码</option>
+					<option value="{total}">总页</option>
+					<option value="{date}">日期</option>
+					<option value="{bates}">贝茨</option>
+					<option value="{title}">标题</option>
+					<option value="{filename}">文件</option>
+				</select>
+				<select id="hfLineStyle" title="边线">
+					<option value="none">无线</option>
+					<option value="solid">实线</option>
+					<option value="dashed">虚线</option>
+					<option value="double">双线</option>
+				</select>
+				<select id="hfRangeMode" title="范围">
+					<option value="all">全部</option>
+					<option value="current">当前</option>
+					<option value="custom">指定</option>
+				</select>
+				<button id="hfRemoveRule" class="button" type="button">清除</button>
+				<button id="hfLayoutAction" class="editor-group-action" type="button">眉脚</button>
+			</div>
 			<div class="editor-group editor-transform">
 				<select id="objectRotate" class="order-select" disabled>
 					<option value="" hidden>旋转</option>
 					<option value="90">右转90°</option>
 					<option value="-90">左转90°</option>
+					<option value="180">旋转180°</option>
 				</select>
 				<select id="objectFlip" class="order-select" disabled>
 					<option value="" hidden>翻转</option>
@@ -181,20 +268,20 @@
 			</div>
 			<div class="editor-group editor-erase">
 				<button id="eraseButton" class="button" type="button" data-pressed="false">擦除</button>
-				<select id="eraseMode" title="擦除方式，矩形和套索为视觉裁剪"><option value="erase-object">对象</option><option value="erase-region">矩形</option><option value="erase-path">套索</option></select>
+				<select id="eraseMode" data-reselect="true"><option value="erase-object">对象</option><option value="erase-region">矩形</option><option value="erase-path">套索</option><option value="erase-redact">脱敏</option></select>
 				<span>擦除</span>
 			</div>
 			<div class="editor-group">
-				<select id="addPageButton" title="新增页面"><option value="" hidden>新增</option><option value="blank">空白</option><option value="import">插页</option><option value="images">图片</option></select>
+				<select id="addPageButton"><option value="" hidden>新增</option><option value="blank">空白</option><option value="import">插页</option><option value="images">图片</option></select>
 				<button id="copyPageButton" class="button" type="button">复制</button>
 				<button id="deletePageButton" class="button" type="button">删除</button>
 				<button id="movePagePrevButton" class="button" type="button">前移</button>
 				<button id="movePageNextButton" class="button" type="button">后移</button>
-				<button id="pageSettingsButton" class="button" type="button">设置</button>
+				<select id="pageSettingsButton"><option value="" hidden>设置</option><option value="size">尺寸</option><option value="header-footer">眉脚</option></select>
 				<button id="batchPagesButton" class="editor-group-action" type="button">页面</button>
 			</div>
 		</div>
-<dialog id="aboutPanel" class="form-dialog about-dialog">
+		<dialog id="aboutPanel" class="form-dialog about-dialog">
 			<form method="dialog">
 				<h2 id="aboutTitle" class="form-title">软件信息</h2>
 				<div class="about-row"><span>构建版本</span><span id="aboutVersion">develop</span></div>
@@ -220,17 +307,43 @@
 		<dialog id="convertPanel" class="form-dialog convert-dialog">
 			<form id="convertForm">
 				<h2 id="convertTitle" class="form-title">批量转换<span id="convertCount"></span></h2>
-				<input id="convertInput" class="file-input" type="file" accept=".ofd,.pdf,.xps,.oxps" multiple>
+				<input id="convertInput" class="file-input" type="file" accept=".ofd,.pdf,.xps,.oxps,.docx,.docm,.dotx,.dotm,.xlsx,.xlsm,.xltx,.xltm,.pptx,.pptm,.potx,.potm,.ppsx,.ppsm" multiple>
 				<div class="convert-table"><table><thead><tr><th scope="col">文件</th><th scope="col">页码</th><th scope="col">格式</th><th scope="col">状态</th><th scope="col">操作</th></tr></thead><tbody id="convertList"></tbody></table><div id="convertEmpty" class="convert-empty">暂无文件</div></div>
-				<div class="convert-progress"><div id="convertProgress" class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="1" aria-valuenow="0"><div id="convertProgressBar" class="progress-bar"></div></div><div id="convertStatus"></div></div>
+				<div class="convert-progress"><div id="convertProgress" class="progress-track"><div id="convertProgressBar" class="progress-bar"></div></div><div id="convertStatus"></div></div>
 				<div class="form-actions">
 					<button id="convertAdd" class="button" type="button">添加</button><button id="convertClear" class="button" type="button">清空</button>
 					<div class="convert-options">
 						<div class="form-row"><label for="convertFormat">格式</label><select id="convertFormat" required></select></div>
 						<div class="form-row"><label for="convertCompression">压缩</label><select id="convertCompression"><option value="0">原始</option><option value="1">无损</option><option value="2">轻压</option><option value="3">均衡</option><option value="4">强压</option></select></div>
 						<div id="convertFontRow" class="form-row" hidden><label for="convertFontMode">字体</label><select id="convertFontMode"><option value="0">保持</option><option value="1">内嵌</option><option value="2">外部</option></select></div>
+						<div id="convertOOXLayoutRow" class="form-row" hidden><label for="convertOOXLayout">版式</label><select id="convertOOXLayout"><option value="auto" selected>自动</option><option value="flow">流式</option><option value="exact">保真</option></select></div>
+						<div id="convertHTMLModeRow" class="form-row" hidden><label for="convertHTMLMode">版式</label><select id="convertHTMLMode"><option value="auto" selected>自动</option><option value="fixed">保真</option><option value="flow">流式</option><option value="slides">演示</option></select></div>
+						<div id="convertHTMLOutlineRow" class="form-row" hidden><label for="convertHTMLOutline">目录</label><select id="convertHTMLOutline"><option value="auto" selected>自动</option><option value="true">显示</option><option value="false">隐藏</option></select></div>
 						<div id="convertDPIRow" class="form-row" hidden><label for="convertDPI">精度</label><div class="form-select"><select id="convertDPI"><option value="96">96 DPI</option><option value="150">150 DPI</option><option value="300" selected>300 DPI</option><option value="600">600 DPI</option></select><span id="convertDPIValue">300</span></div></div>
 						<div class="form-row"><label for="convertDestination">输出</label><select id="convertDestination"><option value="directory">目录</option><option value="archive">打包</option></select></div>
+					</div>
+					<div class="convert-oox-options">
+						<div id="convertOOXExportRow" class="form-row" hidden>
+							<span>选项</span>
+							<div class="form-options">
+								<label><input id="convertOOXEmbedFonts" type="checkbox"><span>嵌入字体</span></label>
+								<label><input id="convertOOXPreserveVectors" type="checkbox" checked><span>保留矢量</span></label>
+							</div>
+						</div>
+						<div id="convertOOXExcelRow" class="form-row" hidden>
+							<span>表格</span>
+							<div class="form-options">
+								<label><input id="convertOOXExcelFitToWidth" type="checkbox"><span>适应页宽</span></label>
+								<label><input id="convertOOXExcelAutoLandscape" type="checkbox"><span>自动横向</span></label>
+							</div>
+						</div>
+						<div id="convertOOXPPTXRow" class="form-row" hidden>
+							<span>演示</span>
+							<div class="form-options">
+								<label><input id="convertSkipHiddenSlides" type="checkbox"><span>跳过隐藏</span></label>
+								<label><input id="convertOOXIncludeNotesSlides" type="checkbox"><span>包含备注</span></label>
+							</div>
+						</div>
 					</div>
 					<button id="convertClose" class="button" type="button">关闭</button><button id="convertCancel" class="button" type="button" hidden>取消</button><button id="convertStart" class="button" type="submit" disabled>转换</button>
 				</div>
@@ -239,9 +352,20 @@
 		<dialog id="batchPagesPanel" class="form-dialog">
 			<form id="batchPagesForm">
 				<h2 id="batchPagesTitle" class="form-title">复制页面</h2>
-				<div class="form-row"><label for="batchPageAction">操作</label><select id="batchPageAction"><option value="copy">复制</option><option value="move">移动</option><option value="delete">删除</option><option value="save">另存</option></select></div>
+				<div class="form-row"><label for="batchPageAction">操作</label><select id="batchPageAction"><option value="copy">复制</option><option value="move">移动</option><option value="rotate">旋转</option><option value="crop">裁剪</option><option value="header-footer">眉脚</option><option value="delete">删除</option><option value="save">另存</option></select></div>
 				<div class="form-row"><label for="batchPageRange">页码</label><input id="batchPageRange" type="text" required autocomplete="off" spellcheck="false" autofocus></div>
 				<div id="batchPagePositionRow" class="form-row" hidden><label for="batchPagePosition">位置</label><select id="batchPagePosition"><option value="before">页前</option><option value="after">页后</option><option value="first">开头</option><option value="last">末尾</option></select></div>
+				<div id="batchPageRotateRow" class="form-row" hidden><label for="batchPageAngle">角度</label><select id="batchPageAngle"><option value="90">右转90°</option><option value="-90">左转90°</option><option value="180">旋转180°</option></select></div>
+				<div id="batchPageCropRows" hidden>
+					<div class="form-pair">
+						<div class="form-row"><label for="batchCropTop">上裁</label><div class="form-unit"><input id="batchCropTop" type="number" min="0" step="any" value="0"><span>mm</span></div></div>
+						<div class="form-row"><label for="batchCropBottom">下裁</label><div class="form-unit"><input id="batchCropBottom" type="number" min="0" step="any" value="0"><span>mm</span></div></div>
+					</div>
+					<div class="form-pair">
+						<div class="form-row"><label for="batchCropLeft">左裁</label><div class="form-unit"><input id="batchCropLeft" type="number" min="0" step="any" value="0"><span>mm</span></div></div>
+						<div class="form-row"><label for="batchCropRight">右裁</label><div class="form-unit"><input id="batchCropRight" type="number" min="0" step="any" value="0"><span>mm</span></div></div>
+					</div>
+				</div>
 				<div class="form-actions"><div id="batchPagesStatus" class="form-status"></div><button id="batchPagesCancel" class="button" type="button">取消</button><button id="batchPagesSubmit" class="button" type="submit">复制</button></div>
 			</form>
 		</dialog>
@@ -250,6 +374,7 @@
 				<h2 id="objectStyleTitle" class="form-title">对象样式</h2>
 				<div class="form-row"><span>组合</span><div class="form-format"><button id="groupObjectsButton" class="button" type="button">组合</button><button id="ungroupObjectButton" class="button" type="button">解组</button></div></div>
 				<div class="form-row"><span>格式</span><div class="form-format"><button id="copyStyleButton" class="button" type="button">复制</button><button id="pasteStyleButton" class="button" type="button">粘贴</button></div></div>
+				<div class="form-row"><span>选区</span><div class="form-format"><button id="exportSelectionButton" class="button" type="button">导出</button><button id="pasteIntoButton" class="button" type="button">粘贴</button></div></div>
 				<details id="objectLinkFields" hidden>
 					<summary>链接</summary>
 					<div class="form-row"><label for="objectLinkKind">目标</label><div class="form-unit object-link-target"><select id="objectLinkKind"><option value="none">不设</option><option value="uri">网址</option><option value="page">页面</option><option value="keep">原有</option></select><button id="objectActionsButton" class="button" type="button">动作</button></div></div>
@@ -273,7 +398,7 @@
 					<summary>渐变</summary>
 					<div class="form-pair">
 						<div class="form-row"><label for="gradientTarget">应用</label><select id="gradientTarget"><option value="fill">填充</option><option value="stroke">描边</option></select></div>
-						<div class="form-row"><label for="gradientKind">类型</label><select id="gradientKind"><option value="keep">保持</option><option value="linear">线性</option><option value="radial">径向</option></select></div>
+						<div class="form-row"><label for="gradientKind">类型</label><select id="gradientKind"><option value="keep">保持</option><option value="none">清除</option><option value="linear">线性</option><option value="radial">径向</option></select></div>
 					</div>
 					<div id="gradientControls" hidden>
 						<div class="form-row"><label for="gradientAngle">角度</label><div class="form-unit"><input id="gradientAngle" type="number" step="any" value="0"><span>°</span></div></div>
@@ -356,6 +481,11 @@
 					<div class="form-row"><label for="objectHeight">高度</label><div class="form-unit"><input id="objectHeight" type="number" min="0" step="any" required><span>mm</span></div></div>
 				</div>
 				<div class="form-row"><span>比例</span><label class="form-check"><input id="objectAspect" type="checkbox" checked>锁定</label></div>
+				<div class="form-row"><label for="objectAngle">旋转</label><div class="form-unit"><input id="objectAngle" type="number" step="any" value="0"><span>°</span></div></div>
+				<div class="form-pair">
+					<div class="form-row"><label for="objectSkewX">横斜</label><div class="form-unit"><input id="objectSkewX" type="number" min="-80" max="80" step="any" value="0"><span>°</span></div></div>
+					<div class="form-row"><label for="objectSkewY">纵斜</label><div class="form-unit"><input id="objectSkewY" type="number" min="-80" max="80" step="any" value="0"><span>°</span></div></div>
+				</div>
 				<div class="form-actions"><div id="objectBoundsStatus" class="form-status"></div><button id="objectBoundsCancel" class="button" type="button">取消</button><button class="button" type="submit">确定</button></div>
 			</form>
 		</dialog>
@@ -370,15 +500,13 @@
 				<div id="createImagesRow" class="form-row" hidden>
 					<span>图片</span>
 					<div class="create-image-actions"><button id="createImageAdd" class="button" type="button">添加图片</button><div id="createImageOrder" class="form-options"><label><input type="radio" name="imageOrder" value="name-asc" checked><span>名称升序</span></label><label><input type="radio" name="imageOrder" value="name-desc"><span>名称降序</span></label><label><input type="radio" name="imageOrder" value="time-asc"><span>时间升序</span></label><label><input type="radio" name="imageOrder" value="time-desc"><span>时间降序</span></label><label><input type="radio" name="imageOrder" value="added"><span>添加顺序</span></label></div></div>
-					<input id="createImages" type="file" accept=".png,.jpg,.jpeg,.bmp,.tif,.tiff,.jb2,.jbig2,.wdp,.hdp,.jxr" multiple hidden disabled>
+					<input id="createImages" type="file" accept=".png,.jpg,.jpeg,.bmp,.tif,.tiff,.jb2,.jbig2,.jp2,.j2k,.wdp,.hdp,.jxr,.jxl" multiple hidden disabled>
 				</div>
 				<div id="createImageQueue" hidden>
 					<div id="createImageList" class="create-image-list"></div>
 				</div>
-				<div class="create-paper-options">
-					<div id="createSizeRow" class="form-row"><label for="createSize">纸张</label><select id="createSize"><option value="image" hidden disabled>随图</option><option value="a4" selected>A4</option><option value="a3">A3</option><option value="a5">A5</option><option value="custom">自定</option></select></div>
-					<div id="createMarginRow" class="form-row" hidden><label for="createMargin">边距</label><div class="form-unit"><input id="createMargin" type="number" value="0" min="0" step="any" required disabled><span>mm</span></div></div>
-				</div>
+				<div id="createSizeRow" class="form-row"><label for="createSize">纸张</label><select id="createSize"><option value="image" hidden disabled>随图</option><option value="a4" selected>A4</option><option value="a3">A3</option><option value="a5">A5</option><option value="custom">自定</option></select></div>
+				<div id="createMarginRow" class="form-row" hidden><label for="createMargin">边距</label><div class="form-unit"><input id="createMargin" type="number" value="0" min="0" step="any" required disabled><span>mm</span></div></div>
 				<div id="createDirectionRow" class="form-row"><span>方向</span><div class="form-options"><label><input id="createPortrait" type="radio" name="direction" value="portrait" checked><span>竖向</span></label><label><input id="createLandscape" type="radio" name="direction" value="landscape"><span>横向</span></label></div></div>
 				<div id="createDimensions" class="form-pair">
 					<div class="form-row">
@@ -401,12 +529,12 @@
 		<dialog id="importPanel" class="form-dialog">
 			<form id="importForm">
 				<h2 id="importTitle" class="form-title">插入页面</h2>
-				<div class="form-row"><label for="importFile">文档</label><input id="importFile" type="file" accept=".ofd,.pdf,.xps,.oxps" required autofocus></div>
+				<div class="form-row"><label for="importFile">文档</label><input id="importFile" type="file" accept=".ofd,.pdf,.xps,.oxps,.docx,.docm,.dotx,.dotm,.xlsx,.xlsm,.xltx,.xltm,.pptx,.pptm,.potx,.potm,.ppsx,.ppsm" required autofocus></div>
 				<div class="form-row"><label for="importRange">范围</label><select id="importRange"><option value="all">全部</option><option value="custom">指定</option></select></div>
 				<div id="importDocuments" class="document-list" hidden></div>
 				<div id="importPagesRow" class="form-row" hidden><label id="importPagesLabel" for="importPages">页码</label><input id="importPages" type="text" autocomplete="off" spellcheck="false" disabled></div>
 				<div id="importPositionRow" class="form-row"><label for="importPosition">位置</label><select id="importPosition"><option value="before">页前</option><option value="after" selected>页后</option><option value="first">开头</option><option value="last">末尾</option></select></div>
-				<div id="importOutlinesRow" class="form-row"><label for="importOutlines">目录</label><input id="importOutlines" type="checkbox" title="导入对应目录"></div>
+				<div id="importOutlinesRow" class="form-row"><label for="importOutlines">目录</label><input id="importOutlines" type="checkbox"></div>
 				<div class="form-actions"><div id="importStatus" class="form-status"></div><button id="importCancel" class="button" type="button">取消</button><button id="importSubmit" class="button" type="submit" disabled>插入</button></div>
 			</form>
 		</dialog>
@@ -421,6 +549,111 @@
 				<div class="form-actions"><div id="paragraphStatus" class="form-status"></div><button id="paragraphCancel" class="button" type="button">取消</button><button class="button" type="submit">确定</button></div>
 			</form>
 		</dialog>
+		<dialog id="tablePanel" class="form-dialog">
+			<form id="tableForm">
+				<h2 id="tablePanelTitle" class="form-title">表格设置</h2>
+				<div class="form-pair">
+					<div class="form-row"><label for="tableRowsInput">行数</label><input id="tableRowsInput" type="number" min="1" step="1" value="3" required autofocus></div>
+					<div class="form-row"><label for="tableColsInput">列数</label><input id="tableColsInput" type="number" min="1" step="1" value="4" required></div>
+				</div>
+				<div class="form-row"><label for="tableHeightMode">行高</label><select id="tableHeightMode"><option value="auto">自动</option><option value="fixed">固定</option></select></div>
+				<div class="form-pair">
+					<div class="form-row"><label for="tablePadV">纵距</label><div class="form-unit"><input id="tablePadV" type="number" min="0" step="any" value="1.8" required><span>mm</span></div></div>
+					<div class="form-row"><label for="tablePadH">横距</label><div class="form-unit"><input id="tablePadH" type="number" min="0" step="any" value="2.4" required><span>mm</span></div></div>
+				</div>
+				<div class="form-row"><span>表头</span><label class="form-check"><input id="tableHeaderCheck" type="checkbox" checked>首行</label></div>
+				<div class="form-row"><label for="tablePresetSelect">样式</label><select id="tablePresetSelect"><option value="grid">网格</option><option value="three-line">三线</option><option value="zebra">斑马</option><option value="plain">无框</option></select></div>
+				<div class="form-actions"><div id="tableStatus" class="form-status"></div><button id="tableCancel" class="button" type="button">取消</button><button id="tableSubmit" class="button" type="submit">确定</button></div>
+			</form>
+		</dialog>
+		<dialog id="tableBorderPanel" class="form-dialog table-border-dialog">
+			<form id="tableBorderForm" novalidate>
+				<h2 class="form-title">边框设置</h2>
+				<div class="form-row"><label for="tableBorderStyle">线型</label><select id="tableBorderStyle"><option value="solid">实线</option><option value="dashed">虚线</option><option value="dotted">点线</option><option value="none">无框</option></select></div>
+				<div class="form-pair">
+					<div class="form-row"><label for="tableBorderWidth">线宽</label><div class="form-unit"><input id="tableBorderWidth" type="number" min="0.1" step="any" value="1" required><span>pt</span></div></div>
+					<div class="form-row"><label for="tableBorderColor">颜色</label><input id="tableBorderColor" class="color-input" type="color" value="#8b9aa2"></div>
+				</div>
+				<div class="form-row"><span>快捷</span><div class="table-border-presets"><button class="button" type="button" data-border-preset="all">全部</button><button class="button" type="button" data-border-preset="outer">外框</button><button class="button" type="button" data-border-preset="inner">内框</button><button class="button" type="button" data-border-preset="none">无框</button></div></div>
+				<div class="form-row table-border-row"><span>应用</span><div class="table-border-editor"><svg id="tableBorderPreview" class="table-border-preview" viewBox="0 0 120 120"></svg><div class="table-border-sides"><button class="button" type="button" data-border-side="top">上框</button><button class="button" type="button" data-border-side="bottom">下框</button><button class="button" type="button" data-border-side="left">左框</button><button class="button" type="button" data-border-side="right">右框</button><button class="button" type="button" data-border-side="innerH">内横</button><button class="button" type="button" data-border-side="innerV">内竖</button></div></div></div>
+				<div class="form-actions"><div id="tableBorderStatus" class="form-status"></div><button id="tableBorderCancel" class="button" type="button">取消</button><button id="tableBorderSubmit" class="button" type="submit">确定</button></div>
+			</form>
+		</dialog>
+		<dialog id="headerFooterPanel" class="form-dialog hf-options-dialog">
+			<form id="headerFooterForm" novalidate>
+				<h2 class="form-title">眉脚设置</h2>
+				<div id="hfOptRuleRow" class="form-row hf-opt-rule-row" hidden>
+					<label for="hfRuleSelect">规则</label>
+					<div class="hf-rule-bar">
+						<select id="hfRuleSelect"></select>
+						<button id="hfRuleAdd" class="button" type="button">新增</button>
+						<button id="hfRemoveAll" class="button" type="button" hidden>清空</button>
+					</div>
+				</div>
+				<div class="panel-tabs hf-opt-tabs">
+					<button class="button" type="button" data-hf-opt-tab="numbering" data-selected="true">编号</button>
+					<button class="button" type="button" data-hf-opt-tab="layout" data-selected="false">版式</button>
+				</div>
+				<div id="hfOptNumbering" class="hf-opt-pane">
+					<div class="form-pair">
+						<div class="form-row"><label for="hfPageStart">起页</label><input id="hfPageStart" type="number" min="1" step="1" value="1" required></div>
+						<div class="form-row"><label for="hfPageStyle">样式</label><select id="hfPageStyle"><option value="arabic">数字</option><option value="padded">补零</option><option value="chinese">中文</option><option value="chineseUpper">大写</option><option value="romanUpper">罗马</option><option value="romanLower">小罗</option><option value="alphaUpper">字母</option><option value="alphaLower">小字</option></select></div>
+					</div>
+					<div class="form-row"><label for="hfDateFormat">日期</label><select id="hfDateFormat"><option value="2006-01-02">YYYY-MM-DD</option><option value="2006/01/02">YYYY/MM/DD</option><option value="2006年01月02日">YYYY年MM月DD日</option><option value="01/02/2006">MM/DD/YYYY</option></select></div>
+					<div class="form-pair">
+						<div class="form-row"><label for="hfBatesPrefix">前缀</label><input id="hfBatesPrefix" type="text" autocomplete="off" spellcheck="false"></div>
+						<div class="form-row"><label for="hfBatesSuffix">后缀</label><input id="hfBatesSuffix" type="text" autocomplete="off" spellcheck="false"></div>
+					</div>
+					<div class="form-pair">
+						<div class="form-row"><label for="hfBatesDigits">位数</label><input id="hfBatesDigits" type="number" min="1" step="1" value="6" required></div>
+						<div class="form-row"><label for="hfBatesStart">起号</label><input id="hfBatesStart" type="number" min="1" step="1" value="1" required></div>
+					</div>
+					<div class="form-pair">
+						<div class="form-row"><label for="hfBatesStep">步长</label><input id="hfBatesStep" type="number" min="1" step="1" value="1" required></div>
+						<div class="form-row"><label for="hfBatesSample">示例</label><input id="hfBatesSample" type="text" readonly tabindex="-1"></div>
+					</div>
+				</div>
+				<div id="hfOptLayout" class="hf-opt-pane" hidden>
+					<div class="form-row">
+						<span>对象</span>
+						<div class="hf-scope-seg">
+							<button class="button" type="button" data-hf-scope="both" data-selected="true">共用</button>
+							<button class="button" type="button" data-hf-scope="header" data-selected="false">页眉</button>
+							<button class="button" type="button" data-hf-scope="footer" data-selected="false">页脚</button>
+						</div>
+					</div>
+					<div class="form-pair">
+						<div class="form-row"><label for="hfOptRangeMode">范围</label><select id="hfOptRangeMode"><option value="all">全部</option><option value="current">当前</option><option value="custom">指定</option></select></div>
+						<div class="form-row"><label for="hfOptPages">页码</label><input id="hfOptPages" type="text" autocomplete="off" spellcheck="false" placeholder="1-3,5" disabled></div>
+					</div>
+					<div class="form-pair">
+						<div class="form-row"><label for="hfOptOverlap">方式</label><select id="hfOptOverlap"><option value="overlay">叠加</option><option value="shrink">避让</option><option value="overwrite">覆盖</option></select></div>
+						<div class="form-row"><label for="hfParity">奇偶</label><select id="hfParity"><option value="all">全部</option><option value="odd">仅奇</option><option value="even">仅偶</option></select></div>
+					</div>
+					<div class="form-row">
+						<span>页型</span>
+						<div class="form-options">
+							<label><input id="hfOptDiffFirst" type="checkbox"><span>首页不同</span></label>
+							<label><input id="hfOptDiffOddEven" type="checkbox"><span>奇偶不同</span></label>
+						</div>
+					</div>
+					<div class="form-pair">
+						<div class="form-row"><label for="hfHeaderOffset">顶距</label><div class="form-unit"><input id="hfHeaderOffset" type="number" min="0" step="0.5" value="12.5" required><span>mm</span></div></div>
+						<div class="form-row"><label for="hfFooterOffset">底距</label><div class="form-unit"><input id="hfFooterOffset" type="number" min="0" step="0.5" value="12.5" required><span>mm</span></div></div>
+					</div>
+					<div class="form-pair">
+						<div class="form-row"><label for="hfMarginLeft">左距</label><div class="form-unit"><input id="hfMarginLeft" type="number" min="0" step="0.5" value="25" required><span>mm</span></div></div>
+						<div class="form-row"><label for="hfMarginRight">右距</label><div class="form-unit"><input id="hfMarginRight" type="number" min="0" step="0.5" value="25" required><span>mm</span></div></div>
+					</div>
+					<div class="form-row"><label for="hfOpacity">透明</label><div class="form-unit"><input id="hfOpacity" type="number" min="1" max="100" step="1" value="100" required><span>%</span></div></div>
+				</div>
+				<div class="form-actions">
+					<div id="hfOptStatus" class="form-status"></div>
+					<button id="hfOptCancel" class="button" type="button">取消</button>
+					<button class="button" type="submit">确定</button>
+				</div>
+			</form>
+		</dialog>
 		<dialog id="resourcePanel" class="form-dialog resource-dialog">
 			<form id="resourceForm">
 				<h2 id="resourceTitle" class="form-title">资源管理</h2>
@@ -432,7 +665,7 @@
 						<div id="resourceEmpty" class="resource-empty" hidden>暂无资源</div>
 					</div>
 				</div>
-				<div class="form-row"><label for="resourceReference">引用</label><div class="resource-target"><select id="resourceReference"></select><select id="resourceReferenceGroup" title="引用分组" hidden></select><button id="resourceLocate" class="button" type="button">定位</button></div></div>
+				<div class="form-row"><label for="resourceReference">引用</label><div class="resource-target"><select id="resourceReference"></select><select id="resourceReferenceGroup" hidden></select><button id="resourceLocate" class="button" type="button">定位</button></div></div>
 				<div id="resourceActions" class="resource-actions">
 					<button id="resourceAdd" class="button" type="button">添加</button>
 					<button id="resourcePreview" class="button" type="button">预览</button>
@@ -470,11 +703,12 @@
 		</dialog>
 		<dialog id="appearancePanel" class="form-dialog appearance-dialog">
 			<form method="dialog" novalidate>
-				<div class="appearance-heading"><h2 id="appearanceTitle" class="form-title">系统设置</h2><button class="appearance-close" type="submit" title="关闭"><span class="close-icon"></span></button></div>
+				<div class="appearance-heading"><h2 id="appearanceTitle" class="form-title">系统设置</h2><button class="appearance-close" type="button" title="关闭"><span class="close-icon"></span></button></div>
 				<div class="appearance-body">
 					<nav class="appearance-navigation">
 						<button type="button" data-appearance-category="theme" data-selected="true" autofocus>外观主题</button>
 						<button type="button" data-appearance-category="compatibility" data-selected="false">非标兼容</button>
+						<button type="button" data-appearance-category="assistant" data-selected="false">人工智能</button>
 						<button id="associationCategory" type="button" data-appearance-category="association" data-selected="false" hidden>文件关联</button>
 						<button id="printerCategory" type="button" data-appearance-category="printer" data-selected="false" hidden>虚拟打印</button>
 					</nav>
@@ -523,6 +757,71 @@
 										<span>%</span>
 									</div>
 								</div>
+							</section>
+							<section id="assistantSection" data-appearance-page="assistant" hidden>
+								<div class="printer-row printer-toggle-row">
+									<span class="printer-name">人工智能</span>
+									<span id="assistantState" class="association-state">已关闭</span>
+									<div class="form-options compatibility-options">
+										<label><input type="radio" name="assistantEnabled" value="false" checked><span>关闭</span></label>
+										<label><input type="radio" name="assistantEnabled" value="true"><span>开启</span></label>
+									</div>
+								</div>
+								<div class="printer-row">
+									<label class="printer-name" for="assistantProviderName">接口配置</label>
+									<div class="printer-field">
+										<div class="assistant-model-combo">
+											<input id="assistantProviderName" class="printer-input assistant-model-input" type="text" autocomplete="off" spellcheck="false" placeholder="暂无配置">
+											<button id="assistantProviderToggle" class="assistant-model-toggle" type="button" tabindex="-1" title="切换配置" hidden></button>
+										</div>
+										<div class="printer-actions">
+											<button id="assistantAddButton" class="button printer-action" type="button">新增</button>
+											<button id="assistantDeleteButton" class="button printer-action" type="button">删除</button>
+										</div>
+									</div>
+								</div>
+								<div class="printer-row">
+									<label class="printer-name" for="assistantProtocol">接口协议</label>
+									<div class="printer-field">
+										<select id="assistantProtocol" class="printer-input">
+											<option value="gemini">Gemini Interactions</option>
+											<option value="openai">OpenAI Responses</option>
+											<option value="anthropic">Anthropic Messages</option>
+										</select>
+									</div>
+								</div>
+								<div class="printer-row">
+									<label class="printer-name" for="assistantEndpoint">接口地址</label>
+									<div class="printer-field">
+										<input id="assistantEndpoint" class="printer-input" type="text" autocomplete="off" spellcheck="false" placeholder="接口地址">
+									</div>
+								</div>
+								<div class="printer-row">
+									<label class="printer-name" for="assistantKey">访问密钥</label>
+									<div class="printer-field">
+										<input id="assistantKey" class="printer-input" type="password" autocomplete="off" spellcheck="false" placeholder="访问密钥">
+										<div class="printer-actions">
+											<button id="assistantKeyToggle" class="button printer-action" type="button">显示</button>
+											<button id="assistantKeyClear" class="button printer-action" type="button">清空</button>
+										</div>
+									</div>
+								</div>
+								<div class="printer-row">
+									<label class="printer-name" for="assistantModel">使用模型</label>
+									<div class="printer-field">
+										<div class="assistant-model-combo">
+											<input id="assistantModel" class="printer-input assistant-model-input" type="text" autocomplete="off" spellcheck="false" placeholder="模型名称">
+											<button id="assistantModelToggle" class="assistant-model-toggle" type="button" tabindex="-1" title="切换模型" hidden></button>
+										</div>
+										<div class="printer-actions">
+											<button id="assistantModelsButton" class="button printer-action" type="button">拉取</button>
+											<button id="assistantTestButton" class="button printer-action" type="button">测试</button>
+										</div>
+									</div>
+								</div>
+								<div id="assistantProviderMenu" class="assistant-preset-menu assistant-model-menu" popover="auto"></div>
+								<div id="assistantPresetMenu" class="assistant-preset-menu" popover="auto"></div>
+								<div id="assistantModelMenu" class="assistant-preset-menu assistant-model-menu" popover="auto"></div>
 							</section>
 							<section id="associationSection" data-appearance-page="association" hidden>
 								<div class="association-row" data-scope="user"><span>当前用户</span><span class="association-state"></span><div class="association-actions"><button class="button" type="button" data-action="register">注册</button><button class="button" type="button" data-action="remove">撤销</button></div></div>
@@ -634,28 +933,29 @@
 				<label class="form-row" data-annotation="replace"><span>原文</span><select id="annotationOld"></select></label>
 				<label class="form-row" data-annotation="replace"><span>字体</span><select id="annotationFont"><option value="keep">原有</option><option value="current">当前</option></select></label>
 				<label class="form-row" id="annotationTextRow"><span>内容</span><textarea id="annotationText" rows="2" required></textarea></label>
-				<label class="form-row" id="annotationImageRow" hidden><span>图片</span><input id="annotationImage" type="file" accept=".png,.jpg,.jpeg,.bmp,.tif,.tiff,.gif,.webp,.jb2,.jbig2,.wdp,.hdp,.jxr,image/png,image/jpeg,image/bmp,image/tiff,image/gif,image/webp"></label>
-				<label class="form-row" data-annotation="note watermark stamp link"><span>作者</span><input id="annotationAuthor" type="text"></label>
+				<label class="form-row" id="annotationImageRow" hidden><span>图片</span><input id="annotationImage" type="file" accept=".png,.jpg,.jpeg,.bmp,.tif,.tiff,.gif,.webp,.jb2,.jbig2,.jp2,.j2k,.wdp,.hdp,.jxr,.jxl,image/png,image/jpeg,image/bmp,image/tiff,image/gif,image/webp,image/jxl"></label>
+				<label class="form-row" data-annotation="note highlight watermark stamp link"><span>作者</span><input id="annotationAuthor" type="text"></label>
 				<label class="form-row" data-annotation="link"><span>目标</span><select id="annotationLinkKind"><option value="uri">网址</option><option value="page">页面</option><option value="keep" hidden>原有</option></select></label>
 				<label class="form-row" data-annotation="link" id="annotationAddressRow"><span>网址</span><input id="annotationAddress" type="text"></label>
 				<label class="form-row" data-annotation="link" id="annotationTargetRow"><span>页码</span><input id="annotationTarget" type="number" min="1" value="1"></label>
-				<div class="form-pair" data-annotation="note watermark stamp link">
+				<div class="form-pair" data-annotation="note highlight watermark stamp link">
 					<label class="form-row"><span>横向</span><span class="form-unit"><input id="annotationX" type="number" step="any" value="10" required><span>mm</span></span></label>
 					<label class="form-row"><span>纵向</span><span class="form-unit"><input id="annotationY" type="number" step="any" value="10" required><span>mm</span></span></label>
 				</div>
-				<div class="form-pair" data-annotation="watermark stamp link">
+				<div class="form-pair" data-annotation="highlight watermark stamp link">
 					<label class="form-row"><span>宽度</span><span class="form-unit"><input id="annotationWidth" type="number" min="1" step="any" value="60" required><span>mm</span></span></label>
 					<label class="form-row"><span>高度</span><span class="form-unit"><input id="annotationHeight" type="number" min="1" step="any" value="12" required><span>mm</span></span></label>
 				</div>
-				<div class="form-pair" data-annotation="watermark stamp">
-					<label class="form-row"><span>角度</span><span class="form-unit"><input id="annotationAngle" type="number" min="-180" max="180" step="any" value="-30" required><span>°</span></span></label>
+				<div class="form-pair" data-annotation="highlight watermark stamp">
+					<label class="form-row" data-annotation="highlight"><span>颜色</span><input id="annotationColor" class="color-input" type="color" value="#ffeb3b"></label>
+					<label class="form-row" data-annotation="watermark stamp"><span>角度</span><span class="form-unit"><input id="annotationAngle" type="number" min="-180" max="180" step="any" value="-30" required><span>°</span></span></label>
 					<label class="form-row"><span>透明</span><span class="form-unit"><input id="annotationOpacity" type="number" min="0" max="100" step="any" value="80" required><span>%</span></span></label>
 				</div>
 				<label class="form-row" data-annotation="watermark"><span>排列</span><select id="annotationTile"><option value="single">单个</option><option value="tile">平铺</option></select></label>
 				<label class="form-row" id="annotationGapRow" data-annotation="watermark" hidden><span>间距</span><span class="form-unit"><input id="annotationGap" type="number" min="0" step="any" value="10" required><span>mm</span></span></label>
 				<div class="form-row" data-annotation="watermark"><label id="annotationPlacementLabel" for="annotationPlacement">位置</label><div class="annotation-placement"><select id="annotationPlacement"><option value="page">居中</option><option value="custom">指定</option></select><button id="annotationPick" class="button" type="button">定位</button></div></div>
 				<label class="form-row" data-annotation="watermark"><span>应用</span><select id="annotationScope"><option value="current">本页</option><option value="all">全部</option><option value="custom">指定</option></select></label>
-				<label class="form-row" data-annotation="note watermark stamp link"><span>页码</span><input id="annotationPages" type="text" required></label>
+				<label class="form-row" data-annotation="note highlight watermark stamp link"><span>页码</span><input id="annotationPages" type="text" required></label>
 				<div class="form-actions"><div id="annotationCreateStatus" class="form-status"></div><button id="annotationCreateCancel" class="button" type="button">取消</button><button class="button" type="submit">确定</button></div>
 			</form>
 		</dialog>
@@ -675,6 +975,72 @@
 					<div class="form-row"><label for="annotationCreator">作者</label><input id="annotationCreator" type="text"></div>
 				</div>
 				<div class="form-actions"><div id="annotationStatus" class="form-status"></div><button id="annotationClose" class="button" type="button" autofocus>关闭</button><button id="annotationSubmit" class="button" type="submit" hidden>确定</button></div>
+			</form>
+		</dialog>
+		<dialog id="redactPanel" class="form-dialog">
+			<form id="redactForm">
+				<h2 id="redactTitle" class="form-title">永久脱敏</h2>
+				<div class="form-row"><label for="redactOverlayText">覆盖</label><input id="redactOverlayText" type="text" autocomplete="off"></div>
+				<div class="form-pair">
+					<div class="form-row"><label for="redactFillColor">遮罩</label><input id="redactFillColor" class="color-input" type="color" value="#000000"></div>
+					<div class="form-row"><label for="redactOverlayColor">字色</label><input id="redactOverlayColor" class="color-input" type="color" value="#ffffff"></div>
+				</div>
+				<div class="form-row">
+					<span>注解</span>
+					<div class="form-options">
+						<label><input type="radio" name="redactCleanRemarks" value="false"><span>保留</span></label>
+						<label><input id="redactCleanRemarks" type="radio" name="redactCleanRemarks" value="true" checked><span>清理</span></label>
+					</div>
+				</div>
+				<div class="form-actions"><div id="redactStatus" class="form-status"></div><button id="redactCancel" class="button" type="button">取消</button><button id="redactSubmit" class="button" type="submit">确定</button></div>
+			</form>
+		</dialog>
+		<dialog id="stampLibraryPanel" class="form-dialog stamp-dialog">
+			<form id="stampLibraryForm">
+				<header class="settings-header">
+					<h2 class="form-title">制章签名</h2>
+				</header>
+				<div class="panel-tabs">
+					<button id="stampTabGenerator" class="button" type="button" data-selected="true">可视制章</button>
+					<button id="stampTabSignature" class="button" type="button" data-selected="false">手写签名</button>
+				</div>
+				<div class="settings-body stamp-body">
+					<div id="stampGeneratorView" class="stamp-pane stamp-generator-pane">
+						<div class="stamp-generator-fields">
+							<div class="form-row"><label for="sealStyle">样式</label><select id="sealStyle"><option value="round">圆形公章</option><option value="oval">椭圆财务章</option><option value="square">方形私章</option><option value="business">业务审批章</option></select></div>
+							<div class="form-row"><label for="sealTitle">主标</label><input id="sealTitle" type="text" autocomplete="off"></div>
+							<div class="form-row"><label for="sealSubTitle">副标</label><input id="sealSubTitle" type="text" autocomplete="off"></div>
+							<div class="form-row"><label for="sealCode">编码</label><input id="sealCode" type="text" autocomplete="off"></div>
+							<div class="form-pair">
+								<div class="form-row"><label for="sealWidthMM">宽度</label><div class="form-unit"><input id="sealWidthMM" type="number" min="8" max="120" step="any" value="42"><span>mm</span></div></div>
+								<div class="form-row"><label for="sealColor">颜色</label><input id="sealColor" class="color-input" type="color" value="#d61d24"></div>
+							</div>
+							<div class="form-row"><span>印文</span><div class="form-options"><label><input id="sealNormal" type="radio" name="sealInverted" value="false" checked><span>朱文</span></label><label><input id="sealInverted" type="radio" name="sealInverted" value="true"><span>白文</span></label></div></div>
+						</div>
+						<div class="stamp-preview-box"><img id="sealPreviewImage" alt="印章预览" hidden><span id="sealPreviewPlaceholder">暂无预览</span></div>
+					</div>
+					<div id="stampSignatureView" class="stamp-pane" hidden>
+						<div class="signature-pad-wrap"><canvas id="signaturePad" class="signature-pad" width="576" height="188"></canvas></div>
+						<div class="form-pair stamp-last-row">
+							<div class="form-row"><label for="signatureColor">墨色</label><input id="signatureColor" class="color-input" type="color" value="#111827"></div>
+							<div class="form-row"><label for="signatureWidth">笔粗</label><input id="signatureWidth" type="range" min="1.5" max="8" step="0.5" value="3"></div>
+						</div>
+						<input id="signaturePhotoFile" type="file" accept=".jxl,image/png,image/jpeg,image/webp,image/bmp,image/jxl" hidden>
+					</div>
+				</div>
+				<div class="settings-footer stamp-footer">
+					<div id="stampGeneratorActions" class="stamp-action-group">
+						<button id="sealDownloadButton" class="button" type="button" disabled>下载</button>
+					</div>
+					<div id="stampSignatureActions" class="stamp-action-group" hidden>
+						<button id="signatureClearButton" class="button" type="button" disabled>清空</button>
+						<button id="signaturePhotoButton" class="button" type="button">抠图</button>
+						<button id="signatureDownloadButton" class="button" type="button" disabled>下载</button>
+					</div>
+					<div id="stampLibraryStatus" class="form-status"></div>
+					<button id="stampLibraryClose" class="button" type="button">取消</button>
+					<button id="stampInsertButton" class="button" type="submit" disabled>插入</button>
+				</div>
 			</form>
 		</dialog>
 		<dialog id="pagePanel" class="form-dialog">
@@ -698,6 +1064,26 @@
 						<div class="form-unit"><input id="pageHeight" type="number" min="1" step="any" required><span>mm</span></div>
 					</div>
 				</div>
+				<div class="form-row">
+					<span>旋转</span>
+					<div class="form-options">
+						<label><input id="pageRotateNone" type="radio" name="pageRotate" value="0" checked><span>不转</span></label>
+						<label><input id="pageRotateCW" type="radio" name="pageRotate" value="90"><span>右90°</span></label>
+						<label><input id="pageRotateCCW" type="radio" name="pageRotate" value="-90"><span>左90°</span></label>
+						<label><input id="pageRotate180" type="radio" name="pageRotate" value="180"><span>180°</span></label>
+					</div>
+				</div>
+				<details id="pageCropFields">
+					<summary>页面裁剪</summary>
+					<div class="form-pair">
+						<div class="form-row"><label for="pageCropTop">上裁</label><div class="form-unit"><input id="pageCropTop" type="number" min="0" step="any" value="0"><span>mm</span></div></div>
+						<div class="form-row"><label for="pageCropBottom">下裁</label><div class="form-unit"><input id="pageCropBottom" type="number" min="0" step="any" value="0"><span>mm</span></div></div>
+					</div>
+					<div class="form-pair">
+						<div class="form-row"><label for="pageCropLeft">左裁</label><div class="form-unit"><input id="pageCropLeft" type="number" min="0" step="any" value="0"><span>mm</span></div></div>
+						<div class="form-row"><label for="pageCropRight">右裁</label><div class="form-unit"><input id="pageCropRight" type="number" min="0" step="any" value="0"><span>mm</span></div></div>
+					</div>
+				</details>
 				<div class="form-actions">
 					<div id="pageStatus" class="form-status"></div>
 					<button id="pageCancel" class="button" type="button">取消</button>
@@ -720,7 +1106,7 @@
 				<h2 id="insertTitle" class="form-title">添加图片</h2>
 				<div class="form-row">
 					<label for="insertImage">图片</label>
-					<input id="insertImage" type="file" accept=".png,.jpg,.jpeg,.bmp,.tif,.tiff,.gif,.webp,.jb2,.jbig2,.wdp,.hdp,.jxr,image/png,image/jpeg,image/bmp,image/tiff,image/gif,image/webp" required autofocus>
+					<input id="insertImage" type="file" accept=".png,.jpg,.jpeg,.bmp,.tif,.tiff,.gif,.webp,.jb2,.jbig2,.jp2,.j2k,.wdp,.hdp,.jxr,.jxl,image/png,image/jpeg,image/bmp,image/tiff,image/gif,image/webp,image/jxl" required autofocus>
 				</div>
 				<div id="insertFitRow" class="form-row" hidden>
 					<label for="insertFit">缩放</label>
@@ -731,6 +1117,39 @@
 					<button id="insertCancel" class="button" type="button">取消</button>
 					<button id="insertSubmit" class="button" type="submit">添加</button>
 				</div>
+			</form>
+		</dialog>
+		<dialog id="barcodePanel" class="form-dialog barcode-dialog">
+			<form id="barcodeForm" novalidate>
+				<h2 id="barcodeTitle" class="form-title">插入条码</h2>
+				<div class="form-row"><label for="barcodeKind">类型</label><select id="barcodeKind"><option value="qr">二维</option><option value="code128">条码</option><option value="ean13">商品</option><option value="pdf417">公文</option></select></div>
+				<div class="form-row"><label for="barcodeContent">内容</label><textarea id="barcodeContent" rows="2" spellcheck="false" autocomplete="off" autofocus></textarea></div>
+				<div class="form-row">
+					<span>位置</span>
+					<div class="barcode-pair">
+						<label class="barcode-field"><span>X</span><span class="editor-number"><input id="barcodeX" type="number" step="any" required><span>mm</span></span></label>
+						<label class="barcode-field"><span>Y</span><span class="editor-number"><input id="barcodeY" type="number" step="any" required><span>mm</span></span></label>
+					</div>
+				</div>
+				<div class="form-row">
+					<span>尺寸</span>
+					<div class="barcode-pair">
+						<label class="barcode-field"><span>宽</span><span class="editor-number"><input id="barcodeWidth" type="number" min="1" step="any" required><span>mm</span></span></label>
+						<label class="barcode-field"><span>高</span><span class="editor-number"><input id="barcodeHeight" type="number" min="1" step="any" required><span>mm</span></span></label>
+					</div>
+				</div>
+				<div class="form-row">
+					<span>配色</span>
+					<div class="barcode-colors">
+						<label class="barcode-color"><span>前景</span><input id="barcodeForeground" class="color-input" type="color" value="#000000"></label>
+						<label class="barcode-color"><span>背景</span><input id="barcodeBackground" class="color-input" type="color" value="#ffffff"></label>
+						<label class="form-check barcode-transparent"><input id="barcodeTransparent" type="checkbox"><span>透明</span></label>
+					</div>
+				</div>
+				<div id="barcodeErrorRow" class="form-row"><label for="barcodeErrorLevel">容错</label><select id="barcodeErrorLevel"><option value="L">低(L)</option><option value="M" selected>中(M)</option><option value="Q">高(Q)</option><option value="H">极(H)</option></select></div>
+				<div id="barcodeShowTextRow" class="form-row" hidden><span>明文</span><label class="form-check"><input id="barcodeShowText" type="checkbox" checked><span>显示</span></label></div>
+				<div id="barcodePreview" class="barcode-preview"><div id="barcodePreviewStage" class="barcode-preview-stage"></div><span id="barcodePreviewHint" class="barcode-preview-hint">输入内容预览</span></div>
+				<div class="form-actions"><div id="barcodeStatus" class="form-status"></div><button id="barcodeCancel" class="button" type="button">取消</button><button id="barcodeSubmit" class="button" type="submit">确定</button></div>
 			</form>
 		</dialog>
 		<dialog id="signPanel" class="form-dialog security-dialog">
@@ -753,7 +1172,7 @@
 				</div>
 				<div class="form-row"><label for="signMode">方式</label><select id="signMode"><option value="append">追加</option><option value="replace">替换</option></select></div>
 				<div class="form-row"><label for="signLock">禁止追加</label><input id="signLock" type="checkbox"></div>
-				<div id="signPrepareAllRow" class="form-row" hidden><span>多文档</span><label class="form-check" title="为其他文档预先声明签名入口"><input id="signPrepareAll" type="checkbox" checked>预置签名入口</label></div>
+				<div id="signPrepareAllRow" class="form-row" hidden><span>多文档</span><label class="form-check"><input id="signPrepareAll" type="checkbox" checked>预置签名入口</label></div>
 				<div id="signEncryptionFields" hidden>
 					<div class="form-row"><label for="signEncryptionType">加密</label><select id="signEncryptionType"><option value="none">明文</option><option value="password">口令</option><option value="certificate">证书</option></select></div>
 					<div id="signEncryptionUserRow" class="form-row" hidden><label for="signEncryptionUser">用户</label><input id="signEncryptionUser" type="text" placeholder="可选" autocomplete="off" spellcheck="false"></div>
@@ -827,14 +1246,15 @@
 					<div class="print-settings-panel">
 						<fieldset id="printSettings" class="print-settings">
 							<div class="form-row"><label for="printPrinter">打印设备</label><div class="print-field"><select id="printPrinter"><option value="browser">系统打印</option><option value="pdf">另存输出</option></select><button id="printProperties" class="small-button" type="button" hidden>设备属性</button></div></div>
-							<div class="form-row" data-print-row="export" hidden><label for="printFormat">输出格式</label><select id="printFormat"><option value="pdf">PDF</option><option value="xps">XPS</option><option value="oxps">OpenXPS</option></select></div>
+							<div class="form-row" data-print-row="export" hidden><label for="printFormat">输出格式</label><select id="printFormat"><option value="pdf">PDF</option><option value="xps">XPS</option><option value="oxps">OXPS</option></select></div>
 							<div class="form-row" data-print-row="device" hidden><label for="printCopies">打印份数</label><div class="print-field"><input id="printCopies" type="number" min="1" max="999" value="1"><label class="print-check"><input id="printCollation" type="checkbox" checked>逐份打印</label></div></div>
 							<div class="form-row"><label for="printScope">打印范围</label><select id="printScope"><option value="all">全部页面</option><option value="current">当前页面</option><option value="selected">所选页面</option><option value="range">指定页码</option></select></div>
 							<div class="form-row" data-print-row="range" hidden><label for="printRange">指定页码</label><input id="printRange" type="text" placeholder="1-3,5" autocomplete="off" spellcheck="false"></div>
 							<div class="form-row"><label for="printParity">奇偶筛选</label><div class="print-field"><select id="printParity"><option value="all">全部页面</option><option value="odd">奇数页面</option><option value="even">偶数页面</option></select><label class="print-check"><input id="printReverse" type="checkbox">逆序打印</label></div></div>
+							<div class="form-row" data-print-row="xlsx" hidden><label for="printExcelLayout">表格排版</label><div class="print-field"><select id="printExcelLayout"><option value="fitWidth">适应页宽</option><option value="paged">原始分页</option><option value="sheet">当前整表</option></select><label class="print-check"><input id="printExcelAutoLandscape" type="checkbox">自动横向</label></div></div>
 							<div class="form-row"><label for="printMode">页面排版</label><select id="printMode"><option value="single">单页打印</option><option value="multiple">多页合印</option><option value="booklet">小册打印</option><option value="poster">海报拼接</option></select></div>
 							<div class="form-row"><label for="printPaper">纸张大小</label><select id="printPaper"><option value="210,297">A4</option><option value="297,420">A3</option><option value="148,210">A5</option><option value="176,250">B5</option><option value="215.9,279.4">Letter</option><option value="215.9,355.6">Legal</option><option value="source">原页尺寸</option><option value="custom">自定尺寸</option></select></div>
-							<div class="form-row" data-print-row="paper" hidden><label for="printWidth">纸张尺寸</label><div class="print-field"><input id="printWidth" type="number" value="210" min="1" max="5000" step="any" title="纸张宽度"><span>×</span><input id="printHeight" type="number" value="297" min="1" max="5000" step="any" title="纸张高度"><span>mm</span></div></div>
+							<div class="form-row" data-print-row="paper" hidden><label for="printWidth">纸张尺寸</label><div class="print-field"><input id="printWidth" type="number" value="210" min="1" max="5000" step="any"><span>×</span><input id="printHeight" type="number" value="297" min="1" max="5000" step="any"><span>mm</span></div></div>
 							<div class="form-row"><label for="printOrientation">纸张方向</label><select id="printOrientation"><option value="portrait">纵向纸张</option><option value="landscape">横向纸张</option></select></div>
 							<div class="form-row"><label for="printScaling">页面缩放</label><select id="printScaling"><option value="shrink">缩小大页</option><option value="fit">适合纸张</option><option value="actual">实际大小</option><option value="custom">自定比例</option></select></div>
 							<div class="form-row" data-print-row="scale" hidden><label for="printScale">缩放比例</label><div class="print-field"><input id="printScale" type="number" min="1" max="10000" value="100" step="1"><span>%</span></div></div>
@@ -843,18 +1263,18 @@
 							<div class="form-row" data-print-row="multiple" hidden><label for="printPageOrder">排列顺序</label><select id="printPageOrder"><option value="horizontal">横向顺序</option><option value="horizontalReverse">横向逆序</option><option value="vertical">纵向顺序</option><option value="verticalReverse">纵向逆序</option></select></div>
 							<div class="form-row" data-print-row="gap" hidden><label for="printGap">页面间距</label><div class="print-field"><input id="printGap" type="number" min="0" value="4" step="0.1"><span>mm</span></div></div>
 							<div class="form-row" data-print-row="booklet" hidden><label for="printBinding">装订方向</label><select id="printBinding"><option value="left">左侧装订</option><option value="right">右侧装订</option></select></div>
-							<div class="form-row" data-print-row="booklet" hidden><label for="printBookletSheets">每册纸数</label><input id="printBookletSheets" type="number" min="0" max="2500" placeholder="不分册" title="0表示不分册"></div>
-							<div class="form-row" data-print-row="booklet" hidden><label for="printSheetFrom">纸张范围</label><div class="print-field"><input id="printSheetFrom" type="number" min="1" placeholder="起始" title="起始纸张编号"><span>至</span><input id="printSheetTo" type="number" min="1" placeholder="结束" title="结束纸张编号"></div></div>
+							<div class="form-row" data-print-row="booklet" hidden><label for="printBookletSheets">每册纸数</label><input id="printBookletSheets" type="number" min="0" max="2500" placeholder="不分册"></div>
+							<div class="form-row" data-print-row="booklet" hidden><label for="printSheetFrom">纸张范围</label><div class="print-field"><input id="printSheetFrom" type="number" min="1" placeholder="起始"><span>至</span><input id="printSheetTo" type="number" min="1" placeholder="结束"></div></div>
 							<div class="form-row" data-print-row="poster" hidden><label for="printOverlap">重叠宽度</label><div class="print-field"><input id="printOverlap" type="number" min="0" value="5" step="0.1"><span>mm</span></div></div>
 							<div class="form-row"><label for="printDuplex">双面方式</label><select id="printDuplex"><option value="simplex">单面打印</option><option value="longEdge">自动长边</option><option value="shortEdge">自动短边</option><option value="manualLongEdge">手动长边</option><option value="manualShortEdge">手动短边</option></select></div>
 							<div class="form-row" data-print-row="sides" hidden><label for="printSides">打印纸面</label><select id="printSides"><option value="all">正反两面</option><option value="front">只印正面</option><option value="back">只印背面</option></select></div>
-							<div class="form-row" data-print-row="manual" hidden><span>背面处理</span><div class="print-field"><label class="print-check"><input id="printBackReverse" type="checkbox">倒序送纸</label><label class="print-check" title="背面旋转180°"><input id="printBackRotate" type="checkbox">背面旋转</label></div></div>
+							<div class="form-row" data-print-row="manual" hidden><span>背面处理</span><div class="print-field"><label class="print-check"><input id="printBackReverse" type="checkbox">倒序送纸</label><label class="print-check"><input id="printBackRotate" type="checkbox">背面旋转</label></div></div>
 							<div class="form-row"><label for="printContents">打印内容</label><select id="printContents"><option value="documentAndAnnotations">文档注解</option><option value="document">文档表单</option><option value="annotations">仅限注解</option><option value="forms">仅限表单</option></select></div>
-							<div class="print-options"><label><input id="printRotate" type="checkbox" checked>自动旋转</label><label><input id="printGrayscale" type="checkbox">灰度打印</label><label><input id="printBorders" type="checkbox">页面边框</label><label><input id="printCropMarks" type="checkbox">裁切标记</label><label><input id="printRaster" type="checkbox">图像打印</label><div class="form-select"><select id="printDPI" title="图像精度"><option value="96">96 DPI</option><option value="150">150 DPI</option><option value="300" selected>300 DPI</option><option value="600">600 DPI</option></select><span id="printDPIValue">300</span></div><label data-print-row="poster" title="仅拼接超出纸面的页面" hidden><input id="printTileOnlyLarge" type="checkbox" checked>仅拼大页</label><label data-print-row="poster" hidden><input id="printLabels" type="checkbox" checked>拼接标签</label></div>
+							<div class="print-options"><label><input id="printRotate" type="checkbox" checked>自动旋转</label><label><input id="printGrayscale" type="checkbox">灰度打印</label><label><input id="printBorders" type="checkbox">页面边框</label><label><input id="printCropMarks" type="checkbox">裁切标记</label><label><input id="printRaster" type="checkbox">图像打印</label><div class="form-select"><select id="printDPI"><option value="96">96 DPI</option><option value="150">150 DPI</option><option value="300" selected>300 DPI</option><option value="600">600 DPI</option></select><span id="printDPIValue">300</span></div><label data-print-row="poster" hidden><input id="printTileOnlyLarge" type="checkbox" checked>仅拼大页</label><label data-print-row="poster" hidden><input id="printLabels" type="checkbox" checked>拼接标签</label></div>
 						</fieldset>
 						<div class="form-actions"><button id="printCancel" class="button" type="button">关闭</button><button id="printSubmit" class="button" type="submit" disabled>打印</button></div>
 					</div>
-					<div class="print-preview"><div class="print-preview-stage"><div id="printPreview" class="print-preview-page"></div><div id="printProgress" class="progress-panel print-progress"><div id="printSpinner" class="progress-spinner" hidden></div><div id="printStatus" class="progress-label"></div><div id="printProgressTrack" class="progress-track" hidden><div id="printProgressBar" class="progress-bar"></div></div></div></div><div class="print-preview-tools"><button id="printPrevious" class="icon-button arrow-prev" type="button" title="上一页"></button><label id="printPageControl" class="page-control"><input id="printPreviewNumber" type="number" min="1" value="1" title="预览纸面"><span>/</span><span id="printPageCount">0</span></label><button id="printNext" class="icon-button arrow-next" type="button" title="下一页"></button></div></div>
+					<div class="print-preview"><div class="print-preview-stage"><div id="printPreview" class="print-preview-page"></div><div id="printProgress" class="progress-panel print-progress"><div id="printSpinner" class="progress-spinner" hidden></div><div id="printStatus" class="progress-label"></div><div id="printProgressTrack" class="progress-track" hidden><div id="printProgressBar" class="progress-bar"></div></div></div></div><div class="print-preview-tools"><button id="printPrevious" class="icon-button arrow-prev" type="button" title="上一页"></button><label id="printPageControl" class="page-control"><input id="printPreviewNumber" type="number" min="1" value="1"><span>/</span><span id="printPageCount">0</span></label><button id="printNext" class="icon-button arrow-next" type="button" title="下一页"></button></div></div>
 				</div>
 			</form>
 		</dialog>
@@ -862,15 +1282,94 @@
 			<form id="exportForm">
 				<h2 id="exportTitle" class="form-title">导出文档</h2>
 				<div class="form-row">
+					<label for="exportFormat">格式</label>
+					<select id="exportFormat" autofocus></select>
+				</div>
+				<div id="exportDPIRow" class="form-row" hidden>
+					<label for="exportDPI">精度</label>
+					<select id="exportDPI" disabled>
+						<option value="96">96 DPI</option>
+						<option value="150">150 DPI</option>
+						<option value="300" selected>300 DPI</option>
+						<option value="600">600 DPI</option>
+					</select>
+				</div>
+				<div id="exportOOXLayoutRow" class="form-row" hidden>
+					<label for="exportOOXLayout">版式</label>
+					<select id="exportOOXLayout">
+						<option value="auto" selected>自动</option>
+						<option value="flow">流式</option>
+						<option value="exact">保真</option>
+					</select>
+				</div>
+				<div id="exportHTMLModeRow" class="form-row" hidden>
+					<label for="exportHTMLMode">版式</label>
+					<select id="exportHTMLMode">
+						<option value="auto" selected>自动</option>
+						<option value="fixed">保真</option>
+						<option value="flow">流式</option>
+						<option value="slides">演示</option>
+					</select>
+				</div>
+				<div id="exportHTMLOutlineRow" class="form-row" hidden>
+					<label for="exportHTMLOutline">目录</label>
+					<select id="exportHTMLOutline">
+						<option value="auto" selected>自动</option>
+						<option value="true">显示</option>
+						<option value="false">隐藏</option>
+					</select>
+				</div>
+				<div id="exportOOXOptionsRow" class="form-row" hidden>
+					<span>选项</span>
+					<div class="form-options">
+						<label><input id="exportOOXEmbedFonts" type="checkbox"><span>嵌入字体</span></label>
+						<label><input id="exportOOXPreserveVectors" type="checkbox" checked><span>保留矢量</span></label>
+					</div>
+				</div>
+				<div id="exportOOXDOCXRow" class="form-row" hidden>
+					<label for="exportOOXRevisionMode">修订</label>
+					<select id="exportOOXRevisionMode">
+						<option value="" selected>默认</option>
+						<option value="final">最终</option>
+						<option value="all">全部</option>
+						<option value="simple">简明</option>
+						<option value="original">原始</option>
+						<option value="none">无痕</option>
+					</select>
+				</div>
+				<div id="exportOOXCommentsRow" class="form-row" hidden>
+					<span>批注</span>
+					<div class="form-options">
+						<label><input id="exportOOXShowCommentsDefault" type="radio" name="exportOOXShowComments" value="default" checked><span>默认</span></label>
+						<label><input id="exportOOXShowCommentsOn" type="radio" name="exportOOXShowComments" value="true"><span>显示</span></label>
+						<label><input id="exportOOXShowCommentsOff" type="radio" name="exportOOXShowComments" value="false"><span>隐藏</span></label>
+					</div>
+				</div>
+				<div id="exportOOXExcelRow" class="form-row" hidden>
+					<span>表格</span>
+					<div class="form-options">
+						<label><input id="exportOOXExcelFitToWidth" type="checkbox"><span>适应页宽</span></label>
+						<label><input id="exportOOXExcelAutoLandscape" type="checkbox"><span>自动横向</span></label>
+					</div>
+				</div>
+				<div id="exportOOXPPTXRow" class="form-row" hidden>
+					<span>演示</span>
+					<div class="form-options">
+						<label><input id="exportSkipHiddenSlides" type="checkbox"><span>跳过隐藏</span></label>
+						<label><input id="exportOOXIncludeNotesSlides" type="checkbox"><span>包含备注</span></label>
+					</div>
+				</div>
+				<div class="form-row">
 					<span id="exportScopeLabel">范围</span>
 					<div class="form-options">
-						<label><input id="exportAll" type="radio" name="scope" value="all" checked autofocus><span>全部</span></label>
+						<label><input id="exportAll" type="radio" name="scope" value="all" checked><span>全部</span></label>
+						<label><input id="exportCurrent" type="radio" name="scope" value="current"><span>当前</span></label>
 						<label><input id="exportSpecified" type="radio" name="scope" value="specified"><span>指定</span></label>
 					</div>
 				</div>
 				<div id="exportRangeRow" class="form-row" hidden>
 					<label for="exportRange">页码</label>
-					<input id="exportRange" type="text" autocomplete="off" spellcheck="false">
+					<input id="exportRange" type="text" placeholder="1-3,5" autocomplete="off" spellcheck="false" disabled>
 				</div>
 				<div class="form-actions">
 					<div id="exportRangeStatus" class="form-status"></div>
@@ -904,9 +1403,25 @@
 					</div>
 					<div id="searchPanel" hidden>
 						<form id="searchForm" class="search-form">
-							<input id="searchInput" type="search" placeholder="搜索文字" autocomplete="off">
+							<input id="searchInput" type="search" placeholder="搜索" autocomplete="off">
 							<button type="submit" class="button">搜索</button>
 						</form>
+						<div id="searchReplacePanel" class="search-replace" hidden>
+							<div class="search-form">
+								<input id="replaceInput" type="text" placeholder="替换" autocomplete="off">
+								<button id="replaceOneButton" type="button" class="button" disabled>替换</button>
+							</div>
+							<div class="search-replace-actions">
+								<button id="replaceAllButton" type="button" class="button" disabled>全部替换</button>
+								<button id="redactSearchButton" type="button" class="button" disabled>匹配脱敏</button>
+							</div>
+						</div>
+						<div class="search-options">
+							<button id="searchCase" type="button" class="button" data-pressed="false">Aa</button>
+							<button id="searchWord" type="button" class="button" data-pressed="false">全词</button>
+							<button id="searchRegex" type="button" class="button" data-pressed="false">正则</button>
+							<button id="searchCrossLine" type="button" class="button" data-pressed="false">跨行</button>
+						</div>
 						<div class="search-tools">
 							<span id="searchStatus"></span>
 							<span id="searchCount">0 / 0</span>
@@ -923,125 +1438,154 @@
 				</div>
 			</aside>
 
-			<section class="viewer-panel" tabindex="0">
-				<div id="emptyState" class="empty-state">选择 OFD、PDF、XPS 文件</div>
-				<div id="progressPanel" class="progress-panel" hidden>
-					<div class="progress-spinner"></div>
-					<div id="progressLabel" class="progress-label">加载中</div>
-					<button id="cancelExportButton" class="small-button" type="button" hidden>取消</button>
-					<div class="progress-track">
-						<div id="progressBar" class="progress-bar"></div>
+			<div class="viewer-stage">
+				<section class="viewer-panel" tabindex="0">
+					<div id="emptyState" class="empty-state">选择 OFD、PDF、XPS 文件</div>
+					<div id="progressPanel" class="progress-panel" hidden>
+						<div class="progress-spinner"></div>
+						<div id="progressLabel" class="progress-label">加载中</div>
+						<button id="cancelExportButton" class="small-button" type="button" hidden>取消</button>
+						<div class="progress-track">
+							<div id="progressBar" class="progress-bar"></div>
+						</div>
 					</div>
-				</div>
-				<div id="pageFrame" class="page-frame" hidden>
-					<div id="svgHost" class="svg-host"></div>
-				</div>
-			</section>
+					<div id="pageFrame" class="page-frame" hidden>
+						<div id="svgHost" class="svg-host"></div>
+					</div>
+				</section>
+				<div id="xlsxSheetBar" class="xlsx-sheet-bar" hidden></div>
+			</div>
 
 			<aside class="meta-panel">
-				<div class="panel-row">
-					<div class="panel-title compact">文档</div>
-					<div class="panel-actions">
-						<button id="resourceManageButton" class="small-button" type="button" disabled>资源</button>
-						<button id="settingsButton" class="small-button" type="button" disabled>配置</button>
-						<button id="invoiceButton" class="small-button" type="button" hidden disabled>发票</button>
-						<button id="documentManageButton" class="small-button" type="button" hidden>管理</button>
-						<button id="versionManageButton" class="small-button" type="button" hidden>版本</button>
+				<div id="metaTabs" class="navigation-tabs meta-tabs" hidden>
+					<button id="metaInfoTab" type="button" data-selected="true">文档</button>
+					<button id="metaAssistantTab" type="button" data-selected="false" tabindex="-1">智能</button>
+					<div id="assistantTabActions" class="meta-tab-actions" hidden>
+						<button id="assistantClearButton" type="button">清空</button>
 					</div>
 				</div>
-				<div id="editNotice" class="font-permission-hint" hidden></div>
-				<div id="documentRow" class="document-row" hidden>
-					<select id="documentSelect" class="document-select" title="切换文档"></select>
-				</div>
-				<dl class="meta-list">
-					<div>
-						<dt>文件</dt>
-						<dd id="metaFile">-</dd>
-					</div>
-					<div>
-						<dt>标题</dt>
-						<dd id="metaTitle">-</dd>
-					</div>
-					<div hidden>
-						<dt>主题</dt>
-						<dd id="metaSubject"></dd>
-					</div>
-					<div>
-						<dt>作者</dt>
-						<dd id="metaAuthor">-</dd>
-					</div>
-					<div hidden>
-						<dt>创建</dt>
-						<dd id="metaCreationDate"></dd>
-					</div>
-					<div hidden>
-						<dt>修改</dt>
-						<dd id="metaModDate"></dd>
-					</div>
-					<div hidden>
-						<dt>软件</dt>
-						<dd id="metaCreator"></dd>
-					</div>
-					<div>
-						<dt>类型</dt>
-						<dd id="metaType">-</dd>
-					</div>
-					<div>
-						<dt>版本</dt>
-						<dd id="metaVersion">-</dd>
-					</div>
-					<div>
-						<dt>签名</dt>
-						<dd id="metaSignatures">0</dd>
-					</div>
-					<div>
-						<dt>字体</dt>
-						<dd id="metaFonts">0</dd>
-					</div>
-				</dl>
-				<details id="conversionNotice" class="conversion-notice" hidden>
-					<summary>提示</summary>
-					<div id="conversionWarnings" class="panel-detail"></div>
-				</details>
-				<section id="securityPanel" class="security-panel" hidden>
-					<div class="panel-row"><div id="securityPanelTitle" class="panel-title compact">安全</div><div class="panel-actions"><button id="encryptSaveButton" class="small-button" type="button" disabled>加密</button><button id="signButton" class="small-button" type="button" disabled>签章</button><button id="verifyButton" class="small-button" type="button" disabled>验签</button></div></div>
-					<dl class="meta-list"><div><dt>加密</dt><dd id="securityEncryption">未加密</dd></div><div id="securitySchemeRow" hidden><dt>方式</dt><dd id="securityScheme"></dd></div><div id="securityMethodRow" hidden><dt>算法</dt><dd id="securityMethod"></dd></div></dl>
-				</section>
-				<section id="structurePanel" class="structure-panel" hidden>
-					<div class="panel-row"><div id="structurePanelTitle" class="panel-title compact">结构</div><div class="panel-actions"><span id="structureSummary" class="count-pill">0</span><button id="structureManage" class="small-button" type="button" hidden>管理</button></div></div>
-					<div id="structureList" class="structure-list"></div>
-				</section>
-				<section id="signaturePanel" class="signature-panel" hidden>
+				<div id="metaInfoContent" class="meta-content">
 					<div class="panel-row">
-						<div id="signaturePanelTitle" class="panel-title compact">签名</div>
-						<div class="panel-actions"><span id="signatureSummary" class="count-pill">0</span><button id="signatureClear" class="small-button" type="button" hidden>清空</button></div>
-					</div>
-					<div id="signatureList" class="signature-list"></div>
-				</section>
-				<section class="doc-font-panel">
-					<div class="panel-row">
-						<div id="docFontPanelTitle" class="panel-title compact">文档字体</div>
+						<div class="panel-title compact">文档</div>
 						<div class="panel-actions">
-							<span id="docFontSummary" class="count-pill">0</span>
-							<button id="embedAllFontsButton" class="small-button" type="button" hidden>全嵌</button>
-							<button id="externalizeAllFontsButton" class="small-button" type="button" hidden>全外</button>
+							<button id="resourceManageButton" class="small-button" type="button" disabled>资源</button>
+							<button id="settingsButton" class="small-button" type="button" disabled>配置</button>
+							<button id="invoiceButton" class="small-button" type="button" hidden disabled>发票</button>
+							<button id="documentManageButton" class="small-button" type="button" hidden>管理</button>
+							<button id="versionManageButton" class="small-button" type="button" hidden>版本</button>
 						</div>
 					</div>
-					<div id="docFontList" class="doc-font-list"></div>
-				</section>
-				<section class="font-panel">
-					<div class="panel-row">
-						<div id="fontPanelTitle" class="panel-title compact">可用字体</div>
-						<div class="panel-actions">
-							<span id="availableFontSummary" class="count-pill">0</span>
-							<button id="localFontButton" class="small-button" type="button">系统</button>
-							<button id="fontAddButton" class="small-button" type="button">添加</button>
-							<button id="fontDirectoryButton" class="small-button" type="button">目录</button>
-						</div>
+					<div id="editNotice" class="font-permission-hint" hidden></div>
+					<div id="documentRow" class="document-row" hidden>
+						<select id="documentSelect" class="document-select" title="切换文档"></select>
 					</div>
+					<dl class="meta-list">
+						<div>
+							<dt>文件</dt>
+							<dd id="metaFile">-</dd>
+						</div>
+						<div>
+							<dt>标题</dt>
+							<dd id="metaTitle">-</dd>
+						</div>
+						<div hidden>
+							<dt>主题</dt>
+							<dd id="metaSubject"></dd>
+						</div>
+						<div>
+							<dt>作者</dt>
+							<dd id="metaAuthor">-</dd>
+						</div>
+						<div hidden>
+							<dt>创建</dt>
+							<dd id="metaCreationDate"></dd>
+						</div>
+						<div hidden>
+							<dt>修改</dt>
+							<dd id="metaModDate"></dd>
+						</div>
+						<div hidden>
+							<dt>软件</dt>
+							<dd id="metaCreator"></dd>
+						</div>
+						<div>
+							<dt>类型</dt>
+							<dd id="metaType">-</dd>
+						</div>
+						<div>
+							<dt>版本</dt>
+							<dd id="metaVersion">-</dd>
+						</div>
+						<div>
+							<dt>签名</dt>
+							<dd id="metaSignatures">0</dd>
+						</div>
+						<div>
+							<dt>字体</dt>
+							<dd id="metaFonts">0</dd>
+						</div>
+					</dl>
+					<details id="conversionNotice" class="conversion-notice" hidden>
+						<summary>提示</summary>
+						<div id="conversionWarnings" class="panel-detail"></div>
+					</details>
+					<section id="securityPanel" class="security-panel" hidden>
+						<div class="panel-row"><div id="securityPanelTitle" class="panel-title compact">安全</div><div class="panel-actions"><button id="encryptSaveButton" class="small-button" type="button" disabled>加密</button><button id="signButton" class="small-button" type="button" disabled>签章</button><button id="verifyButton" class="small-button" type="button" disabled>验签</button></div></div>
+						<dl class="meta-list"><div><dt>加密</dt><dd id="securityEncryption">未加密</dd></div><div id="securitySchemeRow" hidden><dt>方式</dt><dd id="securityScheme"></dd></div><div id="securityMethodRow" hidden><dt>算法</dt><dd id="securityMethod"></dd></div></dl>
+					</section>
+					<section id="structurePanel" class="structure-panel" hidden>
+						<div class="panel-row"><div id="structurePanelTitle" class="panel-title compact">结构</div><div class="panel-actions"><span id="structureSummary" class="count-pill">0</span><button id="structureManage" class="small-button" type="button" hidden>管理</button></div></div>
+						<div id="structureList" class="structure-list"></div>
+					</section>
+					<section id="signaturePanel" class="signature-panel" hidden>
+						<div class="panel-row">
+							<div id="signaturePanelTitle" class="panel-title compact">签名</div>
+							<div class="panel-actions"><span id="signatureSummary" class="count-pill">0</span><button id="signatureClear" class="small-button" type="button" hidden>清空</button></div>
+						</div>
+						<div id="signatureList" class="signature-list"></div>
+					</section>
+					<section class="doc-font-panel">
+						<div class="panel-row">
+							<div id="docFontPanelTitle" class="panel-title compact">文档字体</div>
+							<div class="panel-actions">
+								<span id="docFontSummary" class="count-pill">0</span>
+								<button id="embedAllFontsButton" class="small-button" type="button" hidden>全嵌</button>
+								<button id="externalizeAllFontsButton" class="small-button" type="button" hidden>全外</button>
+							</div>
+						</div>
+						<div id="docFontList" class="doc-font-list"></div>
+					</section>
+					<section class="font-panel">
+						<div class="panel-row">
+							<div id="fontPanelTitle" class="panel-title compact">可用字体</div>
+							<div class="panel-actions">
+								<span id="availableFontSummary" class="count-pill">0</span>
+								<button id="localFontButton" class="small-button" type="button">系统</button>
+								<button id="fontAddButton" class="small-button" type="button">添加</button>
+								<button id="fontDirectoryButton" class="small-button" type="button">目录</button>
+							</div>
+						</div>
 						<div id="fontPermissionHint" class="font-permission-hint" hidden>系统字体未授权</div>
-					<div id="fontList" class="font-list"></div>
-				</section>
+						<div id="fontList" class="font-list"></div>
+					</section>
+				</div>
+				<div id="assistantPanel" class="assistant-pane" hidden>
+					<div id="assistantMessages" class="assistant-messages"></div>
+					<form id="assistantForm" class="assistant-composer">
+						<div class="assistant-box">
+							<div id="assistantAttachments" class="assistant-attachments" hidden></div>
+							<textarea id="assistantInput" class="assistant-input" rows="1"></textarea>
+							<div class="assistant-composer-bar">
+								<button id="assistantQuickModel" class="assistant-model-chip" type="button" title="切换模型"><span id="assistantQuickModelLabel">未选模型</span></button>
+								<div class="assistant-composer-right">
+									<span id="assistantMetrics" class="assistant-metrics" hidden></span>
+									<button id="assistantSendButton" class="assistant-send" type="submit" disabled>发送</button>
+								</div>
+							</div>
+						</div>
+						<div id="assistantQuickModelMenu" class="assistant-preset-menu assistant-model-menu" popover="auto"></div>
+					</form>
+				</div>
 			</aside>
 		</main>
 
@@ -1051,7 +1595,6 @@
 			<div class="footer-side footer-side-right"><button id="aboutButton" class="footer-action" type="button">软件信息</button></div>
 		</footer>
 	</div>
-
 	<div id="ofdgoPrintDocument">请先在OFDGo中打开打印预览，准备完整文档后打印。</div>
 	<script type="module" src="./ofdgo.js"></script>
 </body>

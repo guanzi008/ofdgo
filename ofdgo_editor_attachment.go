@@ -70,6 +70,11 @@ func (e *Editor) AttachmentsContext(ctx context.Context) ([]Attachment, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if !e.materializingPending {
+		if err := e.ensurePendingNavigationContext(ctx); err != nil {
+			return nil, err
+		}
+	}
 	if e.source == nil {
 		return nil, nil
 	}
@@ -89,6 +94,11 @@ func (e *Editor) AddAttachment(name string, data []byte) (string, error) {
 func (e *Editor) AddAttachmentContext(ctx context.Context, name string, data []byte) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
+	}
+	if !e.materializingPending {
+		if err := e.ensurePendingNavigationContext(ctx); err != nil {
+			return "", err
+		}
 	}
 	if err := validateAttachmentName(name); err != nil {
 		return "", err
@@ -127,7 +137,7 @@ func (e *Editor) AddAttachmentContext(ctx context.Context, name string, data []b
 	if maximum > maxUnitID {
 		return "", fmt.Errorf("MaxUnitID %d exceeds uint32 range", maximum)
 	}
-	file := e.packageName("Attachments/Attachment_" + id)
+	file := packageAvailableName(base.reader, nil, e.packageName("Attachments/Attachment_"+id))
 	attrs := ofdAttrs{}
 	attrs.add("ID", id)
 	attrs.add("Name", name)
@@ -188,7 +198,7 @@ func (e *Editor) AddAttachmentContext(ctx context.Context, name string, data []b
 			if err != nil {
 				return "", err
 			}
-			attName := e.packageName("Attachments.xml")
+			attName := packageAvailableName(base.reader, parts, e.packageName("Attachments.xml"))
 			parts[attName] = container
 			position := doc.close
 			if next := doc.child("Extensions"); next != nil {
@@ -280,7 +290,7 @@ func (e *Editor) ReplaceAttachmentContext(ctx context.Context, id string, data [
 		if maximum+1 > maxUnitID {
 			return nil, fmt.Errorf("MaxUnitID %d exceeds uint32 range", maximum+1)
 		}
-		file := e.packageName("Attachments/Attachment_" + formatUnitID(maximum+1))
+		file := packageAvailableName(e.source.reader, parts, e.packageName("Attachments/Attachment_"+formatUnitID(maximum+1)))
 		var location bytes.Buffer
 		if err := xml.EscapeText(&location, []byte("/"+file)); err != nil {
 			return nil, err
@@ -329,6 +339,11 @@ func (e *Editor) DeleteAttachment(id string) error {
 // 入参: ctx 取消上下文, id 附件标识
 // 返回: error 结构或取消错误
 func (e *Editor) DeleteAttachmentContext(ctx context.Context, id string) error {
+	if !e.materializingPending {
+		if err := e.ensurePendingNavigationContext(ctx); err != nil {
+			return err
+		}
+	}
 	return e.editAttachment(ctx, id, func([]byte, *editorXML, map[string][]byte) ([]byte, error) {
 		return nil, nil
 	})
@@ -340,6 +355,11 @@ func (e *Editor) DeleteAttachmentContext(ctx context.Context, id string) error {
 func (e *Editor) editAttachment(ctx context.Context, id string, change func([]byte, *editorXML, map[string][]byte) ([]byte, error)) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if e.pendingImport != nil && !e.materializingPending {
+		if err := e.ensurePendingNavigationContext(ctx); err != nil {
+			return err
+		}
 	}
 	base := e.source
 	if base == nil {

@@ -19,7 +19,6 @@ import (
 	"context"
 	"fmt"
 	"image"
-	"image/color"
 
 	"github.com/xiaoqidun/jxrgo"
 )
@@ -111,7 +110,7 @@ func DecodeJXRWithInfoContext(ctx context.Context, data []byte, workers int, war
 	if err := ctx.Err(); err != nil {
 		return nil, jxrgo.Info{}, err
 	}
-	dec, err := jxrgo.NewDecoderAt(ctx, bytes.NewReader(data), int64(len(data)), jxrDecodeOptions(workers, warning))
+	dec, err := jxrgo.NewDecoderBytes(ctx, data, jxrDecodeOptions(workers, warning))
 	if err != nil {
 		return nil, jxrgo.Info{}, err
 	}
@@ -123,11 +122,7 @@ func DecodeJXRWithInfoContext(ctx context.Context, data []byte, workers int, war
 	if owned {
 		defer func() { _ = target.Close() }()
 	}
-	raster, err := target.Decode(ctx)
-	if err != nil {
-		return nil, jxrgo.Info{}, err
-	}
-	img, err := raster.Display(ctx, &jxrgo.DisplayOptions{ApplyICC: true, Limits: jxrLimits()})
+	img, err := target.DecodeDisplay(ctx)
 	if err != nil {
 		return nil, jxrgo.Info{}, err
 	}
@@ -138,15 +133,22 @@ func DecodeJXRWithInfoContext(ctx context.Context, data []byte, workers int, war
 // 入参: ctx 取消Context, data JPEG XR图片数据
 // 返回: image.Config 图片配置, error 读取或取消错误
 func DecodeJXRConfigContext(ctx context.Context, data []byte) (image.Config, error) {
-	info, err := DecodeJXRInfoContext(ctx, data)
+	if err := ctx.Err(); err != nil {
+		return image.Config{}, err
+	}
+	dec, err := jxrgo.NewDecoderBytes(ctx, data, jxrDecodeOptions(0, ignoreJXRWarning))
 	if err != nil {
 		return image.Config{}, err
 	}
-	return image.Config{
-		ColorModel: color.NRGBA64Model,
-		Width:      info.Bounds.Dx(),
-		Height:     info.Bounds.Dy(),
-	}, nil
+	defer func() { _ = dec.Close() }()
+	target, owned, _, err := selectPrimaryJXR(ctx, dec)
+	if err != nil {
+		return image.Config{}, err
+	}
+	if owned {
+		defer func() { _ = target.Close() }()
+	}
+	return target.Config(), nil
 }
 
 // DecodeJXRInfoContext 按取消Context读取JPEG XR容器与码流元数据，自动恢复可确定的非标准结构
@@ -156,7 +158,7 @@ func DecodeJXRInfoContext(ctx context.Context, data []byte) (jxrgo.Info, error) 
 	if err := ctx.Err(); err != nil {
 		return jxrgo.Info{}, err
 	}
-	dec, err := jxrgo.NewDecoderAt(ctx, bytes.NewReader(data), int64(len(data)), jxrDecodeOptions(0, ignoreJXRWarning))
+	dec, err := jxrgo.NewDecoderBytes(ctx, data, jxrDecodeOptions(0, ignoreJXRWarning))
 	if err != nil {
 		return jxrgo.Info{}, err
 	}

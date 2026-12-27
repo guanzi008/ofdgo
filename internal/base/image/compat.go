@@ -16,8 +16,55 @@ package image
 
 import (
 	"context"
+	"encoding/binary"
 	"image"
+	"image/color"
+	"sync/atomic"
 )
+
+// div255Mul16 为16位通道除以255的40位定点乘法魔数，在[0, 65535*255+254]内与整数除法精确等价
+const div255Mul16 = 4311810306
+
+// div255Mul8 为8位通道除以255的23位定点乘法魔数，在[0, 65279]内与整数除法精确等价
+const div255Mul8 = 0x8081
+
+// unmultiplyWhiteMul 预建256项白底反预乘定点数乘法右移表，与整数除法逐bit等价
+var unmultiplyWhiteMul [256]uint32
+
+// init 预计算白底反预乘20位定点乘法系数表
+func init() {
+	for a := 1; a <= 254; a++ {
+		unmultiplyWhiteMul[a] = (uint32(255)<<20 + uint32(a) - 1) / uint32(a)
+	}
+}
+
+// ycbcrToRGBExact 按与标准库color.YCbCrToRGB逐bit等价的整数公式转换YCbCr像素
+// 入参: y 亮度, cb 蓝色色度, cr 红色色度
+// 返回: uint8 红色, uint8 绿色, uint8 蓝色
+func ycbcrToRGBExact(y, cb, cr uint8) (uint8, uint8, uint8) {
+	yy1 := int32(y) * 0x10101
+	cb1 := int32(cb) - 128
+	cr1 := int32(cr) - 128
+	r := yy1 + 91881*cr1
+	if uint32(r)&0xff000000 == 0 {
+		r >>= 16
+	} else {
+		r = ^(r >> 31)
+	}
+	g := yy1 - 22554*cb1 - 46802*cr1
+	if uint32(g)&0xff000000 == 0 {
+		g >>= 16
+	} else {
+		g = ^(g >> 31)
+	}
+	b := yy1 + 116130*cb1
+	if uint32(b)&0xff000000 == 0 {
+		b >>= 16
+	} else {
+		b = ^(b >> 31)
+	}
+	return uint8(r), uint8(g), uint8(b)
+}
 
 // IsFullyOpaque 判断图像全部像素是否均为完全不透明
 // 入参: ctx 取消上下文，可为空, img 图像对象
@@ -56,18 +103,17 @@ func IsFullyOpaque(ctx context.Context, img image.Image) (bool, error) {
 	case *image.Paletted:
 		return scanPalettedOpaque(ctx, src, w, h)
 	}
+	hasCancel := ctx.Done() != nil
+	fast, isRGBA64 := img.(image.RGBA64Image)
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-		if err := ctx.Err(); err != nil {
-			return false, err
+		if hasCancel {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
 		}
 		for x := bounds.Min.X; x < bounds.Max.X; x++ {
-			if (x-bounds.Min.X)&255 == 0 {
-				if err := ctx.Err(); err != nil {
-					return false, err
-				}
-			}
 			var a uint32
-			if fast, ok := img.(image.RGBA64Image); ok {
+			if isRGBA64 {
 				a = uint32(fast.RGBA64At(x, y).A)
 			} else {
 				_, _, _, a = img.At(x, y).RGBA()
@@ -80,7 +126,7 @@ func IsFullyOpaque(ctx context.Context, img image.Image) (bool, error) {
 	return true, ctx.Err()
 }
 
-// scanOpaque4 直接扫描四字节切片判断是否全部不透明
+// scanOpaque4 使用SWAR与多核条带扫描四字节切片判断是否全部不透明
 // 入参: ctx 取消上下文, pix 像素缓冲, stride 行步长, w 宽度, h 高度
 // 返回: bool 是否全图不透明, error 取消错误
 func scanOpaque4(ctx context.Context, pix []byte, stride, w, h int) (bool, error) {
@@ -88,26 +134,53 @@ func scanOpaque4(ctx context.Context, pix []byte, stride, w, h int) (bool, error
 	if stride < rowBytes || len(pix) < (h-1)*stride+rowBytes {
 		return false, ctx.Err()
 	}
-	for y := 0; y < h; y++ {
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		row := pix[y*stride : y*stride+rowBytes]
-		for i := 3; i < rowBytes; i += 4 {
-			if i&1023 == 3 && i > 3 {
+	hasCancel := ctx.Done() != nil
+	var notOpaque atomic.Bool
+	const alphaMask64 = uint64(0xFF000000FF000000)
+	err := parallelScanlineStrips(ctx, h, w, func(y0, y1 int) error {
+		for y := y0; y < y1; y++ {
+			if notOpaque.Load() {
+				return nil
+			}
+			if hasCancel && (y&31) == 0 {
 				if err := ctx.Err(); err != nil {
-					return false, err
+					return err
 				}
 			}
-			if row[i] != 255 {
-				return false, nil
+			row := pix[y*stride : y*stride+rowBytes]
+			i := 0
+			for ; i+32 <= rowBytes; i += 32 {
+				w0 := binary.LittleEndian.Uint64(row[i:])
+				w1 := binary.LittleEndian.Uint64(row[i+8:])
+				w2 := binary.LittleEndian.Uint64(row[i+16:])
+				w3 := binary.LittleEndian.Uint64(row[i+24:])
+				if (w0 & w1 & w2 & w3 & alphaMask64) != alphaMask64 {
+					notOpaque.Store(true)
+					return nil
+				}
+			}
+			for ; i+8 <= rowBytes; i += 8 {
+				if (binary.LittleEndian.Uint64(row[i:]) & alphaMask64) != alphaMask64 {
+					notOpaque.Store(true)
+					return nil
+				}
+			}
+			for i += 3; i < rowBytes; i += 4 {
+				if row[i] != 255 {
+					notOpaque.Store(true)
+					return nil
+				}
 			}
 		}
+		return nil
+	})
+	if err != nil {
+		return false, err
 	}
-	return true, ctx.Err()
+	return !notOpaque.Load(), ctx.Err()
 }
 
-// scanOpaque8 直接扫描八字节十六位切片判断是否全部不透明
+// scanOpaque8 使用SWAR与多核条带扫描八字节十六位切片判断是否全部不透明
 // 入参: ctx 取消上下文, pix 像素缓冲, stride 行步长, w 宽度, h 高度
 // 返回: bool 是否全图不透明, error 取消错误
 func scanOpaque8(ctx context.Context, pix []byte, stride, w, h int) (bool, error) {
@@ -115,52 +188,100 @@ func scanOpaque8(ctx context.Context, pix []byte, stride, w, h int) (bool, error
 	if stride < rowBytes || len(pix) < (h-1)*stride+rowBytes {
 		return false, ctx.Err()
 	}
-	for y := 0; y < h; y++ {
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		row := pix[y*stride : y*stride+rowBytes]
-		for i := 6; i < rowBytes; i += 8 {
-			if i&2047 == 6 && i > 6 {
+	hasCancel := ctx.Done() != nil
+	var notOpaque atomic.Bool
+	const alphaMask16 = uint64(0xFFFF000000000000)
+	err := parallelScanlineStrips(ctx, h, w, func(y0, y1 int) error {
+		for y := y0; y < y1; y++ {
+			if notOpaque.Load() {
+				return nil
+			}
+			if hasCancel && (y&31) == 0 {
 				if err := ctx.Err(); err != nil {
-					return false, err
+					return err
 				}
 			}
-			if row[i] != 255 || row[i+1] != 255 {
-				return false, nil
+			row := pix[y*stride : y*stride+rowBytes]
+			i := 0
+			for ; i+32 <= rowBytes; i += 32 {
+				w0 := binary.LittleEndian.Uint64(row[i:])
+				w1 := binary.LittleEndian.Uint64(row[i+8:])
+				w2 := binary.LittleEndian.Uint64(row[i+16:])
+				w3 := binary.LittleEndian.Uint64(row[i+24:])
+				if (w0 & w1 & w2 & w3 & alphaMask16) != alphaMask16 {
+					notOpaque.Store(true)
+					return nil
+				}
+			}
+			for ; i < rowBytes; i += 8 {
+				if row[i+6] != 255 || row[i+7] != 255 {
+					notOpaque.Store(true)
+					return nil
+				}
 			}
 		}
+		return nil
+	})
+	if err != nil {
+		return false, err
 	}
-	return true, ctx.Err()
+	return !notOpaque.Load(), ctx.Err()
 }
 
-// scanOpaque1 直接扫描单通道Alpha切片判断是否全部不透明
+// scanOpaque1 使用SWAR与多核条带扫描单通道Alpha切片判断是否全部不透明
 // 入参: ctx 取消上下文, pix 像素缓冲, stride 行步长, w 宽度, h 高度
 // 返回: bool 是否全图不透明, error 取消错误
 func scanOpaque1(ctx context.Context, pix []byte, stride, w, h int) (bool, error) {
 	if stride < w || len(pix) < (h-1)*stride+w {
 		return false, ctx.Err()
 	}
-	for y := 0; y < h; y++ {
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		row := pix[y*stride : y*stride+w]
-		for x := 0; x < w; x++ {
-			if x&255 == 0 && x > 0 {
+	hasCancel := ctx.Done() != nil
+	var notOpaque atomic.Bool
+	const allOnes = ^uint64(0)
+	err := parallelScanlineStrips(ctx, h, w, func(y0, y1 int) error {
+		for y := y0; y < y1; y++ {
+			if notOpaque.Load() {
+				return nil
+			}
+			if hasCancel && (y&31) == 0 {
 				if err := ctx.Err(); err != nil {
-					return false, err
+					return err
 				}
 			}
-			if row[x] != 255 {
-				return false, nil
+			row := pix[y*stride : y*stride+w]
+			x := 0
+			for ; x+32 <= w; x += 32 {
+				w0 := binary.LittleEndian.Uint64(row[x:])
+				w1 := binary.LittleEndian.Uint64(row[x+8:])
+				w2 := binary.LittleEndian.Uint64(row[x+16:])
+				w3 := binary.LittleEndian.Uint64(row[x+24:])
+				if (w0 & w1 & w2 & w3) != allOnes {
+					notOpaque.Store(true)
+					return nil
+				}
+			}
+			for ; x+8 <= w; x += 8 {
+				if binary.LittleEndian.Uint64(row[x:]) != allOnes {
+					notOpaque.Store(true)
+					return nil
+				}
+			}
+			for ; x < w; x++ {
+				if row[x] != 255 {
+					notOpaque.Store(true)
+					return nil
+				}
 			}
 		}
+		return nil
+	})
+	if err != nil {
+		return false, err
 	}
-	return true, ctx.Err()
+	return !notOpaque.Load(), ctx.Err()
 }
 
-// scanOpaque2 直接扫描十六位单通道Alpha切片判断是否全部不透明
+// scanOpaque2 使用SWAR与多核条带扫描十六位单通道Alpha切片判断是否全部不透明
 // 入参: ctx 取消上下文, pix 像素缓冲, stride 行步长, w 宽度, h 高度
 // 返回: bool 是否全图不透明, error 取消错误
 func scanOpaque2(ctx context.Context, pix []byte, stride, w, h int) (bool, error) {
@@ -168,23 +289,40 @@ func scanOpaque2(ctx context.Context, pix []byte, stride, w, h int) (bool, error
 	if stride < rowBytes || len(pix) < (h-1)*stride+rowBytes {
 		return false, ctx.Err()
 	}
-	for y := 0; y < h; y++ {
-		if err := ctx.Err(); err != nil {
-			return false, err
-		}
-		row := pix[y*stride : y*stride+rowBytes]
-		for i := 0; i < rowBytes; i += 2 {
-			if i&511 == 0 && i > 0 {
+	hasCancel := ctx.Done() != nil
+	var notOpaque atomic.Bool
+	const allOnes = ^uint64(0)
+	err := parallelScanlineStrips(ctx, h, w, func(y0, y1 int) error {
+		for y := y0; y < y1; y++ {
+			if notOpaque.Load() {
+				return nil
+			}
+			if hasCancel && (y&31) == 0 {
 				if err := ctx.Err(); err != nil {
-					return false, err
+					return err
 				}
 			}
-			if row[i] != 255 || row[i+1] != 255 {
-				return false, nil
+			row := pix[y*stride : y*stride+rowBytes]
+			i := 0
+			for ; i+8 <= rowBytes; i += 8 {
+				if binary.LittleEndian.Uint64(row[i:]) != allOnes {
+					notOpaque.Store(true)
+					return nil
+				}
+			}
+			for ; i < rowBytes; i += 2 {
+				if row[i] != 255 || row[i+1] != 255 {
+					notOpaque.Store(true)
+					return nil
+				}
 			}
 		}
+		return nil
+	})
+	if err != nil {
+		return false, err
 	}
-	return true, ctx.Err()
+	return !notOpaque.Load(), ctx.Err()
 }
 
 // scanPalettedOpaque 通过调色板与索引字节判断调色板图像是否全部不透明
@@ -206,17 +344,15 @@ func scanPalettedOpaque(ctx context.Context, src *image.Paletted, w, h int) (boo
 	if !hasTransparent {
 		return true, nil
 	}
+	hasCancel := ctx.Done() != nil
 	for y := 0; y < h; y++ {
-		if err := ctx.Err(); err != nil {
-			return false, err
+		if hasCancel {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
 		}
 		row := src.Pix[y*src.Stride : y*src.Stride+w]
 		for x := 0; x < w; x++ {
-			if x&255 == 0 && x > 0 {
-				if err := ctx.Err(); err != nil {
-					return false, err
-				}
-			}
 			if transparentIdx[row[x]] {
 				return false, nil
 			}
@@ -259,99 +395,352 @@ func ApplyStampCompatibility(ctx context.Context, src image.Image, transparentWh
 	if !unmultiply && alpha == 255 {
 		return src, nil
 	}
+	hasCancel := ctx.Done() != nil
 	if !unmultiply && HighPrecision(pixels) {
 		out := image.NewNRGBA64(bounds)
-		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			for x := bounds.Min.X; x < bounds.Max.X; x++ {
-				if (x-bounds.Min.X)&255 == 0 {
+		aFactor64 := uint64(alpha)
+		err := parallelScanlineStrips(ctx, h, w, func(y0, y1 int) error {
+			for y := y0; y < y1; y++ {
+				if hasCancel && (y&15) == 0 {
 					if err := ctx.Err(); err != nil {
-						return nil, err
+						return err
 					}
 				}
-				c := NRGBA64At(pixels, x, y)
-				c.A = uint16((uint32(c.A)*uint32(alpha) + 127) / 255)
-				out.SetNRGBA64(x, y, c)
+				sy := bounds.Min.Y + y
+				for x := 0; x < w; x++ {
+					c := NRGBA64At(pixels, bounds.Min.X+x, sy)
+					c.A = uint16(((uint64(c.A)*aFactor64 + 127) * div255Mul16) >> 40)
+					out.SetNRGBA64(bounds.Min.X+x, sy, c)
+				}
 			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
 		}
 		return out, ctx.Err()
 	}
 	out := image.NewNRGBA(bounds)
-	srcNRGBA, isNRGBA := pixels.(*image.NRGBA)
-	srcRGBA, isRGBA := pixels.(*image.RGBA)
 	scaleAlpha := alpha < 255
 	aFactor := uint32(alpha)
-	for y := 0; y < h; y++ {
-		if err := ctx.Err(); err != nil {
+	var alphaLUT [256]uint8
+	if scaleAlpha {
+		for v := range 256 {
+			alphaLUT[v] = uint8(((uint32(v)*aFactor + 127) * div255Mul8) >> 23)
+		}
+	}
+	rowBytes := w * 4
+	switch typed := pixels.(type) {
+	case *image.NRGBA:
+		const whitePair = ^uint64(0)
+		const alphaMask64 = uint64(0xFF000000FF000000)
+		err := parallelScanlineStrips(ctx, h, w, func(y0, y1 int) error {
+			for y := y0; y < y1; y++ {
+				if hasCancel && (y&31) == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				dstRow := out.Pix[y*out.Stride : y*out.Stride+rowBytes]
+				srcOff := typed.PixOffset(bounds.Min.X, bounds.Min.Y+y)
+				srcRow := typed.Pix[srcOff : srcOff+rowBytes]
+				i := 0
+				if unmultiply {
+					for ; i+8 <= rowBytes; i += 8 {
+						pair := binary.LittleEndian.Uint64(srcRow[i:])
+						if pair == whitePair {
+							continue
+						}
+						r0, g0, b0, a0 := unmultiplyWhitePixel(srcRow[i], srcRow[i+1], srcRow[i+2])
+						r1, g1, b1, a1 := unmultiplyWhitePixel(srcRow[i+4], srcRow[i+5], srcRow[i+6])
+						if scaleAlpha {
+							a0 = alphaLUT[a0]
+							a1 = alphaLUT[a1]
+						}
+						dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = r0, g0, b0, a0
+						dstRow[i+4], dstRow[i+5], dstRow[i+6], dstRow[i+7] = r1, g1, b1, a1
+					}
+					for ; i < rowBytes; i += 4 {
+						r, g, b, a := unmultiplyWhitePixel(srcRow[i], srcRow[i+1], srcRow[i+2])
+						if scaleAlpha {
+							a = alphaLUT[a]
+						}
+						dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = r, g, b, a
+					}
+				} else {
+					for ; i+8 <= rowBytes; i += 8 {
+						pair := binary.LittleEndian.Uint64(srcRow[i:])
+						if (pair & alphaMask64) == 0 {
+							binary.LittleEndian.PutUint64(dstRow[i:], pair)
+							continue
+						}
+						dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = srcRow[i], srcRow[i+1], srcRow[i+2], alphaLUT[srcRow[i+3]]
+						dstRow[i+4], dstRow[i+5], dstRow[i+6], dstRow[i+7] = srcRow[i+4], srcRow[i+5], srcRow[i+6], alphaLUT[srcRow[i+7]]
+					}
+					for ; i < rowBytes; i += 4 {
+						dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = srcRow[i], srcRow[i+1], srcRow[i+2], alphaLUT[srcRow[i+3]]
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
 			return nil, err
 		}
-		dstRow := out.Pix[y*out.Stride : y*out.Stride+w*4]
-		sy := bounds.Min.Y + y
-		if isNRGBA {
-			srcOff := srcNRGBA.PixOffset(bounds.Min.X, sy)
-			srcRow := srcNRGBA.Pix[srcOff : srcOff+w*4]
-			for x := 0; x < w; x++ {
-				if x&255 == 0 && x > 0 {
+		return out, ctx.Err()
+	case *image.RGBA:
+		const whitePair = ^uint64(0)
+		const alphaMask64 = uint64(0xFF000000FF000000)
+		err := parallelScanlineStrips(ctx, h, w, func(y0, y1 int) error {
+			for y := y0; y < y1; y++ {
+				if hasCancel && (y&31) == 0 {
 					if err := ctx.Err(); err != nil {
-						return nil, err
+						return err
 					}
 				}
-				i := x * 4
-				r, g, b, a := srcRow[i], srcRow[i+1], srcRow[i+2], srcRow[i+3]
+				dstRow := out.Pix[y*out.Stride : y*out.Stride+rowBytes]
+				srcOff := typed.PixOffset(bounds.Min.X, bounds.Min.Y+y)
+				srcRow := typed.Pix[srcOff : srcOff+rowBytes]
+				i := 0
 				if unmultiply {
-					r, g, b, a = unmultiplyWhitePixel(r, g, b)
-				}
-				if scaleAlpha {
-					a = uint8((uint32(a)*aFactor + 127) / 255)
-				}
-				dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = r, g, b, a
-			}
-			continue
-		}
-		if isRGBA {
-			srcOff := srcRGBA.PixOffset(bounds.Min.X, sy)
-			srcRow := srcRGBA.Pix[srcOff : srcOff+w*4]
-			for x := 0; x < w; x++ {
-				if x&255 == 0 && x > 0 {
-					if err := ctx.Err(); err != nil {
-						return nil, err
+					for ; i+8 <= rowBytes; i += 8 {
+						if binary.LittleEndian.Uint64(srcRow[i:]) == whitePair {
+							continue
+						}
+						r0, g0, b0, a0 := unmultiplyWhitePixel(srcRow[i], srcRow[i+1], srcRow[i+2])
+						r1, g1, b1, a1 := unmultiplyWhitePixel(srcRow[i+4], srcRow[i+5], srcRow[i+6])
+						if scaleAlpha {
+							a0 = alphaLUT[a0]
+							a1 = alphaLUT[a1]
+						}
+						dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = r0, g0, b0, a0
+						dstRow[i+4], dstRow[i+5], dstRow[i+6], dstRow[i+7] = r1, g1, b1, a1
+					}
+					for ; i < rowBytes; i += 4 {
+						r, g, b, a := unmultiplyWhitePixel(srcRow[i], srcRow[i+1], srcRow[i+2])
+						if scaleAlpha {
+							a = alphaLUT[a]
+						}
+						dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = r, g, b, a
+					}
+				} else {
+					for ; i+8 <= rowBytes; i += 8 {
+						pair := binary.LittleEndian.Uint64(srcRow[i:])
+						if (pair & alphaMask64) == 0 {
+							binary.LittleEndian.PutUint64(dstRow[i:], 0)
+							continue
+						}
+						if (pair & alphaMask64) == alphaMask64 {
+							dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = srcRow[i], srcRow[i+1], srcRow[i+2], alpha
+							dstRow[i+4], dstRow[i+5], dstRow[i+6], dstRow[i+7] = srcRow[i+4], srcRow[i+5], srcRow[i+6], alpha
+							continue
+						}
+						for k := i; k < i+8; k += 4 {
+							r, g, b, a := srcRow[k], srcRow[k+1], srcRow[k+2], srcRow[k+3]
+							if a == 0 {
+								dstRow[k], dstRow[k+1], dstRow[k+2], dstRow[k+3] = 0, 0, 0, 0
+								continue
+							}
+							if a != 255 {
+								da := uint32(a)
+								mul := unmultiplyWhiteMul[a]
+								r = uint8((min(uint32(r), da)*mul + 1<<19) >> 20)
+								g = uint8((min(uint32(g), da)*mul + 1<<19) >> 20)
+								b = uint8((min(uint32(b), da)*mul + 1<<19) >> 20)
+							}
+							dstRow[k], dstRow[k+1], dstRow[k+2], dstRow[k+3] = r, g, b, alphaLUT[a]
+						}
+					}
+					for ; i < rowBytes; i += 4 {
+						r, g, b, a := srcRow[i], srcRow[i+1], srcRow[i+2], srcRow[i+3]
+						if a == 0 {
+							dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = 0, 0, 0, 0
+							continue
+						}
+						if a != 255 {
+							da := uint32(a)
+							mul := unmultiplyWhiteMul[a]
+							r = uint8((min(uint32(r), da)*mul + 1<<19) >> 20)
+							g = uint8((min(uint32(g), da)*mul + 1<<19) >> 20)
+							b = uint8((min(uint32(b), da)*mul + 1<<19) >> 20)
+						}
+						dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = r, g, b, alphaLUT[a]
 					}
 				}
-				i := x * 4
-				r, g, b, a := srcRow[i], srcRow[i+1], srcRow[i+2], srcRow[i+3]
-				if unmultiply {
-					r, g, b, a = unmultiplyWhitePixel(r, g, b)
-				} else if a != 0 && a != 255 {
-					r = uint8(min(uint32(255), (uint32(r)*255+uint32(a)/2)/uint32(a)))
-					g = uint8(min(uint32(255), (uint32(g)*255+uint32(a)/2)/uint32(a)))
-					b = uint8(min(uint32(255), (uint32(b)*255+uint32(a)/2)/uint32(a)))
-				}
-				if scaleAlpha {
-					a = uint8((uint32(a)*aFactor + 127) / 255)
-				}
-				dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = r, g, b, a
 			}
-			continue
+			return nil
+		})
+		if err != nil {
+			return nil, err
 		}
-		for x := 0; x < w; x++ {
-			if x&255 == 0 && x > 0 {
-				if err := ctx.Err(); err != nil {
-					return nil, err
+		return out, ctx.Err()
+	case *image.YCbCr:
+		sub := typed.SubsampleRatio
+		fast1x := sub == image.YCbCrSubsampleRatio444 || sub == image.YCbCrSubsampleRatio440
+		fast2x := (sub == image.YCbCrSubsampleRatio422 || sub == image.YCbCrSubsampleRatio420) && (bounds.Min.X&1) == 0
+		err := parallelScanlineStrips(ctx, h, w, func(y0, y1 int) error {
+			for y := y0; y < y1; y++ {
+				if hasCancel && (y&31) == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				sy := bounds.Min.Y + y
+				dstRow := out.Pix[y*out.Stride : y*out.Stride+rowBytes]
+				yOff := typed.YOffset(bounds.Min.X, sy)
+				yRow := typed.Y[yOff : yOff+w]
+				if fast1x {
+					cOff := typed.COffset(bounds.Min.X, sy)
+					cbRow := typed.Cb[cOff : cOff+w]
+					crRow := typed.Cr[cOff : cOff+w]
+					for x := 0; x < w; x++ {
+						r, g, b := ycbcrToRGBExact(yRow[x], cbRow[x], crRow[x])
+						a := uint8(255)
+						if unmultiply {
+							r, g, b, a = unmultiplyWhitePixel(r, g, b)
+						}
+						if scaleAlpha {
+							a = alphaLUT[a]
+						}
+						i := x * 4
+						dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = r, g, b, a
+					}
+				} else if fast2x {
+					cOff := typed.COffset(bounds.Min.X, sy)
+					cw := (w + 1) >> 1
+					cbRow := typed.Cb[cOff : cOff+cw]
+					crRow := typed.Cr[cOff : cOff+cw]
+					for x := 0; x < w; x++ {
+						cx := x >> 1
+						r, g, b := ycbcrToRGBExact(yRow[x], cbRow[cx], crRow[cx])
+						a := uint8(255)
+						if unmultiply {
+							r, g, b, a = unmultiplyWhitePixel(r, g, b)
+						}
+						if scaleAlpha {
+							a = alphaLUT[a]
+						}
+						i := x * 4
+						dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = r, g, b, a
+					}
+				} else {
+					for x := 0; x < w; x++ {
+						ci := typed.COffset(bounds.Min.X+x, sy)
+						r, g, b := ycbcrToRGBExact(yRow[x], typed.Cb[ci], typed.Cr[ci])
+						a := uint8(255)
+						if unmultiply {
+							r, g, b, a = unmultiplyWhitePixel(r, g, b)
+						}
+						if scaleAlpha {
+							a = alphaLUT[a]
+						}
+						i := x * 4
+						dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = r, g, b, a
+					}
 				}
 			}
-			c := NRGBAAt(pixels, bounds.Min.X+x, sy)
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		return out, ctx.Err()
+	case *image.Paletted:
+		var lut [256][4]byte
+		for idx := 0; idx < len(typed.Palette) && idx < 256; idx++ {
+			c := color.NRGBAModel.Convert(typed.Palette[idx]).(color.NRGBA)
 			r, g, b, a := c.R, c.G, c.B, c.A
 			if unmultiply {
 				r, g, b, a = unmultiplyWhitePixel(r, g, b)
 			}
 			if scaleAlpha {
-				a = uint8((uint32(a)*aFactor + 127) / 255)
+				a = alphaLUT[a]
 			}
-			i := x * 4
-			dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = r, g, b, a
+			lut[idx] = [4]byte{r, g, b, a}
 		}
+		err := parallelScanlineStrips(ctx, h, w, func(y0, y1 int) error {
+			for y := y0; y < y1; y++ {
+				if hasCancel && (y&31) == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				dstRow := out.Pix[y*out.Stride : y*out.Stride+rowBytes]
+				srcOff := typed.PixOffset(bounds.Min.X, bounds.Min.Y+y)
+				srcRow := typed.Pix[srcOff : srcOff+w]
+				for x := 0; x < w; x++ {
+					px := lut[srcRow[x]]
+					i := x * 4
+					dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = px[0], px[1], px[2], px[3]
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		return out, ctx.Err()
+	case *image.Gray:
+		var lut [256][4]byte
+		for v := 0; v < 256; v++ {
+			r, g, b, a := uint8(v), uint8(v), uint8(v), uint8(255)
+			if unmultiply {
+				r, g, b, a = unmultiplyWhitePixel(r, g, b)
+			}
+			if scaleAlpha {
+				a = alphaLUT[a]
+			}
+			lut[v] = [4]byte{r, g, b, a}
+		}
+		err := parallelScanlineStrips(ctx, h, w, func(y0, y1 int) error {
+			for y := y0; y < y1; y++ {
+				if hasCancel && (y&31) == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				dstRow := out.Pix[y*out.Stride : y*out.Stride+rowBytes]
+				srcOff := typed.PixOffset(bounds.Min.X, bounds.Min.Y+y)
+				srcRow := typed.Pix[srcOff : srcOff+w]
+				for x := 0; x < w; x++ {
+					px := lut[srcRow[x]]
+					i := x * 4
+					dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = px[0], px[1], px[2], px[3]
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		return out, ctx.Err()
+	}
+	err = parallelScanlineStrips(ctx, h, w, func(y0, y1 int) error {
+		for y := y0; y < y1; y++ {
+			if hasCancel && (y&31) == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			dstRow := out.Pix[y*out.Stride : y*out.Stride+rowBytes]
+			sy := bounds.Min.Y + y
+			for x := 0; x < w; x++ {
+				c := NRGBAAt(pixels, bounds.Min.X+x, sy)
+				r, g, b, a := c.R, c.G, c.B, c.A
+				if unmultiply {
+					r, g, b, a = unmultiplyWhitePixel(r, g, b)
+				}
+				if scaleAlpha {
+					a = alphaLUT[a]
+				}
+				i := x * 4
+				dstRow[i], dstRow[i+1], dstRow[i+2], dstRow[i+3] = r, g, b, a
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return out, ctx.Err()
 }
@@ -368,9 +757,8 @@ func unmultiplyWhitePixel(r, g, b uint8) (uint8, uint8, uint8, uint8) {
 	if w == 0 {
 		return r, g, b, 255
 	}
-	da := uint32(a)
-	half := da / 2
-	return uint8((uint32(r-w)*255 + half) / da), uint8((uint32(g-w)*255 + half) / da), uint8((uint32(b-w)*255 + half) / da), a
+	mul := unmultiplyWhiteMul[a]
+	return uint8((uint32(r-w)*mul + 1<<19) >> 20), uint8((uint32(g-w)*mul + 1<<19) >> 20), uint8((uint32(b-w)*mul + 1<<19) >> 20), a
 }
 
 // IsAlphaOnlyMask 判断蒙版图像是否为全黑RGB且仅靠Alpha通道表达可见区域的剪影蒙版
@@ -391,19 +779,150 @@ func IsAlphaOnlyMask(ctx context.Context, mask image.Image) (bool, error) {
 	if w <= 0 || h <= 0 {
 		return false, nil
 	}
+	hasCancel := ctx.Done() != nil
 	hasAlpha := false
 	hasTransparent := false
-	if fast, ok := mask.(image.RGBA64Image); ok {
-		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-			if err := ctx.Err(); err != nil {
-				return false, err
-			}
-			for x := bounds.Min.X; x < bounds.Max.X; x++ {
-				if (x-bounds.Min.X)&255 == 0 {
+	switch src := mask.(type) {
+	case *image.NRGBA:
+		rowBytes := w * 4
+		var rejected, anyAlpha, anyTrans atomic.Bool
+		const rgbMask64 = uint64(0x00FFFFFF00FFFFFF)
+		const alphaMask64 = uint64(0xFF000000FF000000)
+		err := parallelScanlineStrips(ctx, h, w, func(y0, y1 int) error {
+			localAlpha := false
+			localTrans := false
+			for y := y0; y < y1; y++ {
+				if rejected.Load() {
+					return nil
+				}
+				if hasCancel && (y&31) == 0 {
 					if err := ctx.Err(); err != nil {
-						return false, err
+						return err
 					}
 				}
+				off := src.PixOffset(bounds.Min.X, bounds.Min.Y+y)
+				row := src.Pix[off : off+rowBytes]
+				i := 0
+				for ; i+8 <= rowBytes; i += 8 {
+					pair := binary.LittleEndian.Uint64(row[i:])
+					if (pair & alphaMask64) == 0 {
+						localTrans = true
+						continue
+					}
+					if (pair & rgbMask64) == 0 {
+						if (pair & alphaMask64) != alphaMask64 {
+							localTrans = true
+						}
+						localAlpha = true
+						continue
+					}
+					if (row[i+3] > 0 && (row[i] != 0 || row[i+1] != 0 || row[i+2] != 0)) ||
+						(row[i+7] > 0 && (row[i+4] != 0 || row[i+5] != 0 || row[i+6] != 0)) {
+						rejected.Store(true)
+						return nil
+					}
+					if row[i+3] > 0 || row[i+7] > 0 {
+						localAlpha = true
+					}
+					if row[i+3] < 255 || row[i+7] < 255 {
+						localTrans = true
+					}
+				}
+				for ; i < rowBytes; i += 4 {
+					a := row[i+3]
+					if a > 0 {
+						if row[i] != 0 || row[i+1] != 0 || row[i+2] != 0 {
+							rejected.Store(true)
+							return nil
+						}
+						localAlpha = true
+					}
+					if a < 255 {
+						localTrans = true
+					}
+				}
+			}
+			if localAlpha {
+				anyAlpha.Store(true)
+			}
+			if localTrans {
+				anyTrans.Store(true)
+			}
+			return nil
+		})
+		if err != nil {
+			return false, err
+		}
+		return !rejected.Load() && anyAlpha.Load() && anyTrans.Load(), ctx.Err()
+	case *image.RGBA:
+		rowBytes := w * 4
+		var rejected, anyAlpha, anyTrans atomic.Bool
+		const rgbMask64 = uint64(0x00FFFFFF00FFFFFF)
+		const alphaMask64 = uint64(0xFF000000FF000000)
+		err := parallelScanlineStrips(ctx, h, w, func(y0, y1 int) error {
+			localAlpha := false
+			localTrans := false
+			for y := y0; y < y1; y++ {
+				if rejected.Load() {
+					return nil
+				}
+				if hasCancel && (y&31) == 0 {
+					if err := ctx.Err(); err != nil {
+						return err
+					}
+				}
+				off := src.PixOffset(bounds.Min.X, bounds.Min.Y+y)
+				row := src.Pix[off : off+rowBytes]
+				i := 0
+				for ; i+8 <= rowBytes; i += 8 {
+					pair := binary.LittleEndian.Uint64(row[i:])
+					if (pair & rgbMask64) != 0 {
+						rejected.Store(true)
+						return nil
+					}
+					a := pair & alphaMask64
+					if a != 0 {
+						localAlpha = true
+					}
+					if a != alphaMask64 {
+						localTrans = true
+					}
+				}
+				for ; i < rowBytes; i += 4 {
+					if row[i] != 0 || row[i+1] != 0 || row[i+2] != 0 {
+						rejected.Store(true)
+						return nil
+					}
+					a := row[i+3]
+					if a > 0 {
+						localAlpha = true
+					}
+					if a < 255 {
+						localTrans = true
+					}
+				}
+			}
+			if localAlpha {
+				anyAlpha.Store(true)
+			}
+			if localTrans {
+				anyTrans.Store(true)
+			}
+			return nil
+		})
+		if err != nil {
+			return false, err
+		}
+		return !rejected.Load() && anyAlpha.Load() && anyTrans.Load(), ctx.Err()
+	}
+	if fast, ok := mask.(image.RGBA64Image); ok {
+		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+			if hasCancel {
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+			}
+			for x := bounds.Min.X; x < bounds.Max.X; x++ {
 				p := fast.RGBA64At(x, y)
 				if p.R != 0 || p.G != 0 || p.B != 0 {
 					return false, nil
@@ -419,15 +938,12 @@ func IsAlphaOnlyMask(ctx context.Context, mask image.Image) (bool, error) {
 		return hasAlpha && hasTransparent, ctx.Err()
 	}
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-		if err := ctx.Err(); err != nil {
-			return false, err
+		if hasCancel {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
 		}
 		for x := bounds.Min.X; x < bounds.Max.X; x++ {
-			if (x-bounds.Min.X)&255 == 0 {
-				if err := ctx.Err(); err != nil {
-					return false, err
-				}
-			}
 			r, g, b, a := mask.At(x, y).RGBA()
 			if r != 0 || g != 0 || b != 0 {
 				return false, nil

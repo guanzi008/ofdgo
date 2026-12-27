@@ -16,7 +16,8 @@ package image
 
 import (
 	"image"
-	"image/color"
+
+	"github.com/xiaoqidun/jbig2"
 )
 
 // StorageCost 预留十六位像素空间，并计入编码、调色板与底层像素缓冲容量
@@ -41,16 +42,6 @@ func StorageCost(img image.Image, limit int) int {
 			return limit + 1
 		}
 		cost += cap(encoded.profile)
-		if encoded.profile != nil || encoded.pngColor != nil || encoded.config.ColorModel == color.CMYKModel {
-			pixelSize := 12
-			if encoded.config.ColorModel == color.RGBA64Model || encoded.config.ColorModel == color.NRGBA64Model {
-				pixelSize = 16
-			}
-			if w > (limit-cost)/pixelSize/h {
-				return limit + 1
-			}
-			pixels = w * h * pixelSize
-		}
 		if result := encoded.result.Load(); result != nil && result.image != nil {
 			pixels = max(pixels, StorageCost(result.image, limit-cost))
 		}
@@ -63,7 +54,6 @@ func StorageCost(img image.Image, limit int) int {
 	switch source := img.(type) {
 	case *colorImage:
 		buffers[0] = cap(source.Pix)
-		buffers[1] = StorageCost(source.source, limit-cost)
 	case *image.RGBA:
 		buffers[0] = cap(source.Pix)
 	case *image.RGBA64:
@@ -82,6 +72,12 @@ func StorageCost(img image.Image, limit int) int {
 		buffers[0] = cap(source.Pix)
 	case *image.CMYK:
 		buffers[0] = cap(source.Pix)
+	case jbig2.PackedBitmap:
+		buffers[0] = cap(source.Pix)
+	case *jbig2.PackedBitmap:
+		if source != nil {
+			buffers[0] = cap(source.Pix)
+		}
 	case *image.Paletted:
 		if cap(source.Palette) > (limit-cost)/16 {
 			return limit + 1
@@ -102,6 +98,8 @@ func StorageCost(img image.Image, limit int) int {
 		cost += cap(source.planes) * 16
 		for i, plane := range source.planes {
 			switch plane := plane.(type) {
+			case *packedBitsPlane:
+				buffers[i] = cap(plane.pix)
 			case *image.Gray:
 				buffers[i] = cap(plane.Pix)
 			case *image.Gray16:

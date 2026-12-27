@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -25,16 +26,23 @@ import (
 	"io"
 	"math"
 
-	_ "github.com/xiaoqidun/j2kgo"
-	_ "github.com/xiaoqidun/jbig2"
+	"github.com/xiaoqidun/j2kgo"
+	"github.com/xiaoqidun/jbig2"
 	_ "golang.org/x/image/bmp"
 	"golang.org/x/image/tiff"
 )
 
 // transparentEdgeImage 共享只读像素并按需计算透明边缘和采样边距
 type transparentEdgeImage struct {
-	source image.Image
-	rect   image.Rectangle
+	source    image.Image
+	rect      image.Rectangle
+	srcBounds image.Rectangle
+	srcW      int
+	srcH      int
+	nrgba     *image.NRGBA
+	rgba      *image.RGBA
+	pal       *image.Paletted
+	palLUT    [256]color.NRGBA
 }
 
 // transparentEdgeImage64 按需补齐十六位像素边缘，保留原始只读图像
@@ -81,6 +89,25 @@ func DecodeContext(ctx context.Context, data []byte) (img image.Image, format st
 		img, err := DecodeJXRContext(ctx, data)
 		return img, "jxr", err
 	}
+	if IsJXL(data) {
+		img, err := DecodeJXLContext(ctx, data)
+		return img, "jxl", err
+	}
+	if format, ok := j2kFormat(data); ok {
+		img, err := DecodeJ2KContext(ctx, data, nil)
+		return img, format, err
+	}
+	if IsJBIG2(data) {
+		packed, err := DecodeJBIG2PackedContext(ctx, data)
+		if err == nil {
+			return &packed, "jbig2", nil
+		}
+		if errors.Is(err, jbig2.ErrColorPage) {
+			img, err := DecodeJBIG2Context(ctx, data)
+			return img, "jbig2", err
+		}
+		return nil, "jbig2", err
+	}
 	img, format, err = image.Decode(contextInput{ReadCloser: io.NopCloser(bytes.NewReader(data)), ctx: ctx})
 	if err == nil {
 		return img, NormalizeFormat(format), nil
@@ -118,6 +145,77 @@ func IsJPEG(data []byte) bool {
 // 返回: bool 是否为PNG图片数据
 func IsPNG(data []byte) bool {
 	return bytes.HasPrefix(data, []byte("\x89PNG\r\n\x1a\n"))
+}
+
+// IsJ2K 判断是否为JPEG 2000容器(JP2)或裸码流(J2K)数据
+// 入参: data 图片数据
+// 返回: bool 是否为JPEG 2000图片数据
+func IsJ2K(data []byte) bool {
+	_, ok := j2kFormat(data)
+	return ok
+}
+
+// IsJBIG2 判断是否为独立JBIG2文件数据
+// 入参: data 图片数据
+// 返回: bool 是否为JBIG2图片数据
+func IsJBIG2(data []byte) bool {
+	return len(data) >= 8 && bytes.Equal(data[:8], []byte("\x97JB2\r\n\x1a\n"))
+}
+
+// DecodeJ2KContext 零拷贝直读字节切片解码JPEG 2000图像并响应Context取消，复用内部池化光栅缓冲
+// 入参: ctx 取消Context, data JPEG 2000字节切片, opts 可选解码选项
+// 返回: image.Image 解码图像, error 解码或取消错误
+func DecodeJ2KContext(ctx context.Context, data []byte, opts *j2kgo.DecodeOptions) (image.Image, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return j2kgo.DecodeContext(ctx, bytes.NewReader(data), opts)
+}
+
+// DecodeJ2KInfoContext 零拷贝直读字节切片解析JPEG 2000容器与分量元数据，不触发像素解码
+// 入参: ctx 取消Context, data JPEG 2000字节切片, opts 可选解码选项
+// 返回: j2kgo.Info 图像元数据, error 解析或取消错误
+func DecodeJ2KInfoContext(ctx context.Context, data []byte, opts *j2kgo.DecodeOptions) (j2kgo.Info, error) {
+	if err := ctx.Err(); err != nil {
+		return j2kgo.Info{}, err
+	}
+	dec, err := j2kgo.NewDecoderBytes(ctx, data, opts)
+	if err != nil {
+		return j2kgo.Info{}, err
+	}
+	info := dec.Info()
+	_ = dec.Close()
+	return info, nil
+}
+
+// DecodeJBIG2Context 零拷贝直读字节切片解码JBIG2首页图像并响应Context取消
+// 入参: ctx 取消Context, data JBIG2文件字节切片
+// 返回: image.Image 解码图像, error 解码或取消错误
+func DecodeJBIG2Context(ctx context.Context, data []byte) (image.Image, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return jbig2.DecodeBytesWithOptions(data, &jbig2.DecodeOptions{Context: ctx})
+}
+
+// DecodeJBIG2ConfigContext 零拷贝直读字节切片读取JBIG2首页尺寸与颜色模型
+// 入参: ctx 取消Context, data JBIG2文件字节切片
+// 返回: image.Config 图像配置, error 读取或取消错误
+func DecodeJBIG2ConfigContext(ctx context.Context, data []byte) (image.Config, error) {
+	if err := ctx.Err(); err != nil {
+		return image.Config{}, err
+	}
+	return jbig2.DecodeConfigBytesWithOptions(data, &jbig2.DecodeOptions{Context: ctx})
+}
+
+// DecodeJBIG2PackedContext 零拷贝直读字节切片解码JBIG2黑白首页为只读1位打包位图视图，避免8倍字节展开
+// 入参: ctx 取消Context, data JBIG2文件字节切片
+// 返回: jbig2.PackedBitmap 1位打包黑白位图视图, error 解码、彩色页或取消错误
+func DecodeJBIG2PackedContext(ctx context.Context, data []byte) (jbig2.PackedBitmap, error) {
+	if err := ctx.Err(); err != nil {
+		return jbig2.PackedBitmap{}, err
+	}
+	return jbig2.DecodePackedBytesWithOptions(data, &jbig2.DecodeOptions{Context: ctx})
 }
 
 // DecodeConfigData 解码图片尺寸
@@ -181,6 +279,18 @@ func DecodeConfigDataContext(ctx context.Context, data []byte) (config image.Con
 	if IsJXR(data) {
 		cfg, err := DecodeJXRConfigContext(ctx, data)
 		return cfg, "jxr", err
+	}
+	if IsJXL(data) {
+		cfg, err := DecodeJXLConfigContext(ctx, data)
+		return cfg, "jxl", err
+	}
+	if format, ok := j2kFormat(data); ok {
+		cfg, err := j2kgo.DecodeConfigContext(ctx, bytes.NewReader(data), nil)
+		return cfg, format, err
+	}
+	if IsJBIG2(data) {
+		cfg, err := DecodeJBIG2ConfigContext(ctx, data)
+		return cfg, "jbig2", err
 	}
 	cfg, format, err := image.DecodeConfig(contextInput{ReadCloser: io.NopCloser(bytes.NewReader(data)), ctx: ctx})
 	if err == nil {
@@ -316,17 +426,6 @@ func PixelDataContext(ctx context.Context, img image.Image) (image.Image, error)
 // 入参: ctx 取消Context，nil使用后台Context, img 图片对象
 // 返回: image.Image 原始解码像素, error 解码或取消错误
 func RawPixelDataContext(ctx context.Context, img image.Image) (image.Image, error) {
-	pixels, err := PixelDataContext(ctx, img)
-	if err != nil {
-		return nil, err
-	}
-	return rawImageSource(pixels), nil
-}
-
-// DecodeTransientContext 获取单次临时解码像素，惰性编码图片未缓存时不长期驻留像素缓冲
-// 入参: ctx 取消Context，nil使用后台Context, img 图片对象
-// 返回: image.Image 解码像素, error 解码或取消错误
-func DecodeTransientContext(ctx context.Context, img image.Image) (image.Image, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -334,9 +433,20 @@ func DecodeTransientContext(ctx context.Context, img image.Image) (image.Image, 
 		return nil, err
 	}
 	if encoded, ok := img.(*EncodedImage); ok {
-		return encoded.decodeTransient(ctx)
+		return encoded.decodeRawPixels(ctx)
 	}
-	return PixelDataContext(ctx, img)
+	pixels, err := PixelDataContext(ctx, img)
+	if err != nil {
+		return nil, err
+	}
+	return rawImageSourceContext(ctx, pixels)
+}
+
+// DecodeTransientContext 获取单次临时解码像素，惰性编码图片未缓存时不长期驻留像素缓冲
+// 入参: ctx 取消Context，nil使用后台Context, img 图片对象
+// 返回: image.Image 解码像素, error 解码或取消错误
+func DecodeTransientContext(ctx context.Context, img image.Image) (image.Image, error) {
+	return PixelDataTransientContext(ctx, img)
 }
 
 // GrayAt 获取图片灰度像素
@@ -344,6 +454,10 @@ func DecodeTransientContext(ctx context.Context, img image.Image) (image.Image, 
 // 返回: color.Gray 灰度像素
 func GrayAt(img image.Image, x, y int) color.Gray {
 	switch src := img.(type) {
+	case *image.Gray:
+		return src.GrayAt(x, y)
+	case *tiffFaxImage:
+		return src.GrayAt(x, y)
 	case *EncodedImage:
 		pixels, err := src.Image()
 		if err != nil {
@@ -351,7 +465,8 @@ func GrayAt(img image.Image, x, y int) color.Gray {
 		}
 		return GrayAt(pixels, x, y)
 	case *colorImage:
-		return GrayAt(src.source, x, y)
+		r, g, b, _ := src.RGBA64At(x, y).RGBA()
+		return color.Gray{Y: uint8((19595*r + 38470*g + 7471*b + 1<<15) >> 24)}
 	case *maskedTIFFImage:
 		if src.alphaAt(x, y) == 0 {
 			return color.Gray{}
@@ -380,45 +495,121 @@ func GrayAt(img image.Image, x, y int) color.Gray {
 		if src.cmyk {
 			return src.cmykGrayAt(x, y)
 		}
-	}
-	if src, ok := img.(*image.Gray); ok {
+	case interface{ GrayAt(int, int) color.Gray }:
 		return src.GrayAt(x, y)
-	}
-	if src, ok := img.(*image.Paletted); ok {
+	case *image.Paletted:
 		return color.GrayModel.Convert(src.At(x, y)).(color.Gray)
-	}
-	if src, ok := img.(image.RGBA64Image); ok {
+	case image.RGBA64Image:
 		r, g, b, _ := src.RGBA64At(x, y).RGBA()
 		return color.Gray{Y: uint8((19595*r + 38470*g + 7471*b + 1<<15) >> 24)}
 	}
 	return color.GrayModel.Convert(img.At(x, y)).(color.Gray)
 }
 
-// NRGBAAt 读取八位非预乘像素，缩减位深时保留原始颜色分量
+// NRGBAAt 读取八位非预乘像素，缩减位深时保留原始颜色分量并走常见格式零装箱快路
 // 入参: img 图片对象, x X坐标, y Y坐标
 // 返回: color.NRGBA NRGBA像素
 func NRGBAAt(img image.Image, x, y int) color.NRGBA {
 	switch src := img.(type) {
 	case *image.NRGBA:
+		if x < src.Rect.Min.X || x >= src.Rect.Max.X || y < src.Rect.Min.Y || y >= src.Rect.Max.Y {
+			return color.NRGBA{}
+		}
+		i := src.PixOffset(x, y)
+		s := src.Pix[i : i+4 : i+4]
+		return color.NRGBA{R: s[0], G: s[1], B: s[2], A: s[3]}
+	case *transparentEdgeImage:
 		return src.NRGBAAt(x, y)
+	case *image.Paletted:
+		if len(src.Palette) == 0 {
+			return color.NRGBA{}
+		}
+		if x < src.Rect.Min.X || x >= src.Rect.Max.X || y < src.Rect.Min.Y || y >= src.Rect.Max.Y {
+			return colorToNRGBA(src.Palette[0])
+		}
+		return colorToNRGBA(src.Palette[src.Pix[src.PixOffset(x, y)]])
+	case *image.RGBA:
+		if x < src.Rect.Min.X || x >= src.Rect.Max.X || y < src.Rect.Min.Y || y >= src.Rect.Max.Y {
+			return color.NRGBA{}
+		}
+		i := src.PixOffset(x, y)
+		s := src.Pix[i : i+4 : i+4]
+		a := s[3]
+		if a == 255 {
+			return color.NRGBA{R: s[0], G: s[1], B: s[2], A: 255}
+		}
+		if a == 0 {
+			return color.NRGBA{}
+		}
+		da := uint32(a)
+		return color.NRGBA{
+			R: uint8((min(uint32(s[0]), da) * 0xffff / da) >> 8),
+			G: uint8((min(uint32(s[1]), da) * 0xffff / da) >> 8),
+			B: uint8((min(uint32(s[2]), da) * 0xffff / da) >> 8),
+			A: a,
+		}
+	case *image.Gray:
+		if x < src.Rect.Min.X || x >= src.Rect.Max.X || y < src.Rect.Min.Y || y >= src.Rect.Max.Y {
+			return color.NRGBA{A: 255}
+		}
+		v := src.Pix[src.PixOffset(x, y)]
+		return color.NRGBA{R: v, G: v, B: v, A: 255}
+	case *image.YCbCr:
+		if x < src.Rect.Min.X || x >= src.Rect.Max.X || y < src.Rect.Min.Y || y >= src.Rect.Max.Y {
+			return color.NRGBA{R: 0, G: 135, B: 0, A: 255}
+		}
+		ci := src.COffset(x, y)
+		r, g, b := ycbcrToRGBExact(src.Y[src.YOffset(x, y)], src.Cb[ci], src.Cr[ci])
+		return color.NRGBA{R: r, G: g, B: b, A: 255}
 	case *image.NRGBA64:
-		c := src.NRGBA64At(x, y)
-		return color.NRGBA{R: uint8(c.R >> 8), G: uint8(c.G >> 8), B: uint8(c.B >> 8), A: uint8(c.A >> 8)}
+		if x < src.Rect.Min.X || x >= src.Rect.Max.X || y < src.Rect.Min.Y || y >= src.Rect.Max.Y {
+			return color.NRGBA{}
+		}
+		i := src.PixOffset(x, y)
+		s := src.Pix[i : i+8 : i+8]
+		return color.NRGBA{R: s[0], G: s[2], B: s[4], A: s[6]}
+	case *image.Gray16:
+		if x < src.Rect.Min.X || x >= src.Rect.Max.X || y < src.Rect.Min.Y || y >= src.Rect.Max.Y {
+			return color.NRGBA{A: 255}
+		}
+		v := src.Pix[src.PixOffset(x, y)]
+		return color.NRGBA{R: v, G: v, B: v, A: 255}
+	case *image.Alpha:
+		if x < src.Rect.Min.X || x >= src.Rect.Max.X || y < src.Rect.Min.Y || y >= src.Rect.Max.Y {
+			return color.NRGBA{}
+		}
+		a := src.Pix[src.PixOffset(x, y)]
+		if a == 0 {
+			return color.NRGBA{}
+		}
+		return color.NRGBA{R: 255, G: 255, B: 255, A: a}
+	case jbig2.PackedBitmap:
+		if x < 0 || x >= src.Width || y < 0 || y >= src.Height {
+			return color.NRGBA{A: 255}
+		}
+		v := src.GrayAt(x, y).Y
+		return color.NRGBA{R: v, G: v, B: v, A: 255}
+	case *jbig2.PackedBitmap:
+		if src == nil || x < 0 || x >= src.Width || y < 0 || y >= src.Height {
+			return color.NRGBA{A: 255}
+		}
+		v := src.GrayAt(x, y).Y
+		return color.NRGBA{R: v, G: v, B: v, A: 255}
 	case interface{ NRGBAAt(int, int) color.NRGBA }:
 		return src.NRGBAAt(x, y)
 	case interface{ NRGBA64At(int, int) color.NRGBA64 }:
 		c := src.NRGBA64At(x, y)
 		return color.NRGBA{R: uint8(c.R >> 8), G: uint8(c.G >> 8), B: uint8(c.B >> 8), A: uint8(c.A >> 8)}
-	case *image.RGBA, *image.RGBA64, *image.Gray, *image.Gray16, *image.Alpha, *image.Alpha16, *image.CMYK, *image.YCbCr, *image.NYCbCrA:
+	case *image.RGBA64, *image.Alpha16, *image.CMYK, *image.NYCbCrA:
 		c := src.(image.RGBA64Image).RGBA64At(x, y)
 		if c.A == 0 {
 			return color.NRGBA{}
 		}
 		r, g, b, a := uint32(c.R), uint32(c.G), uint32(c.B), uint32(c.A)
 		if a != 0xffff {
-			r = r * 0xffff / a
-			g = g * 0xffff / a
-			b = b * 0xffff / a
+			r = min(r, a) * 0xffff / a
+			g = min(g, a) * 0xffff / a
+			b = min(b, a) * 0xffff / a
 		}
 		return color.NRGBA{R: uint8(r >> 8), G: uint8(g >> 8), B: uint8(b >> 8), A: uint8(a >> 8)}
 	}
@@ -429,6 +620,199 @@ func NRGBAAt(img image.Image, x, y int) color.NRGBA {
 	return color.NRGBAModel.Convert(value).(color.NRGBA)
 }
 
+// CopyToNRGBA 将任意源图像批量拷贝到同尺寸*image.NRGBA，对常见像素布局及透明补边图像走整行快路
+// 入参: ctx 取消Context，可为nil, dst 目标NRGBA图像, src 源图像
+// 返回: error 取消错误
+func CopyToNRGBA(ctx context.Context, dst *image.NRGBA, src image.Image) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if te, ok := src.(*transparentEdgeImage); ok {
+		return te.CopyToNRGBA(ctx, dst)
+	}
+	if copier, ok := src.(interface {
+		CopyToNRGBA(context.Context, *image.NRGBA) error
+	}); ok {
+		return copier.CopyToNRGBA(ctx, dst)
+	}
+	bounds := src.Bounds()
+	w, h := bounds.Dx(), bounds.Dy()
+	if w <= 0 || h <= 0 {
+		return nil
+	}
+	hasCancel := ctx.Done() != nil
+	if pal, ok := src.(*image.Paletted); ok {
+		var lut [256]color.NRGBA
+		fillPaletteNRGBALUT(&lut, pal.Palette)
+		for y := range h {
+			if hasCancel && y&31 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			sOff := pal.PixOffset(bounds.Min.X, bounds.Min.Y+y)
+			sRow := pal.Pix[sOff : sOff+w]
+			dRow := dst.Pix[y*dst.Stride : y*dst.Stride+w*4]
+			for x := range w {
+				c := lut[sRow[x]]
+				di := x * 4
+				dRow[di], dRow[di+1], dRow[di+2], dRow[di+3] = c.R, c.G, c.B, c.A
+			}
+		}
+		return ctx.Err()
+	}
+	for y := range h {
+		if hasCancel && y&31 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		CopyRowToNRGBA(dst.Pix[y*dst.Stride:y*dst.Stride+w*4], src, y)
+	}
+	return ctx.Err()
+}
+
+// CopyPackedBitmapRowToNRGBA 将JBIG2压缩位图的单行像素展开为8位NRGBA字节行
+// 入参: dst 目标NRGBA行缓冲, src 压缩位图, bounds 裁剪边界, sy 源纵坐标, w 行宽
+func CopyPackedBitmapRowToNRGBA(dst []byte, src *jbig2.PackedBitmap, bounds image.Rectangle, sy, w int) {
+	if src == nil {
+		clear(dst[:w*4])
+		return
+	}
+	rb := src.Row(sy)
+	if bounds.Min.X < 0 || len(rb) < (bounds.Max.X+7)>>3 {
+		for x := range w {
+			v := src.GrayAt(bounds.Min.X+x, sy).Y
+			di := x * 4
+			dst[di], dst[di+1], dst[di+2], dst[di+3] = v, v, v, 255
+		}
+		return
+	}
+	for x := range w {
+		sx := bounds.Min.X + x
+		bit := (rb[sx>>3] >> uint(7-(sx&7))) & 1
+		v := -bit
+		if src.Inverted {
+			v = bit - 1
+		}
+		di := x * 4
+		dst[di], dst[di+1], dst[di+2], dst[di+3] = v, v, v, 255
+	}
+}
+
+// CopyRowToNRGBA 将源图像第y行(相对Bounds.Min.Y)批量写入非预乘RGBA字节行缓冲
+// 入参: dst 目标行缓冲(长度至少为w*4), src 源图像, y 相对行号
+func CopyRowToNRGBA(dst []byte, src image.Image, y int) {
+	if te, ok := src.(*transparentEdgeImage); ok {
+		te.CopyRowToNRGBA(dst, y)
+		return
+	}
+	bounds := src.Bounds()
+	w := bounds.Dx()
+	if w <= 0 {
+		return
+	}
+	sy := bounds.Min.Y + y
+	switch s := src.(type) {
+	case *image.NRGBA:
+		off := s.PixOffset(bounds.Min.X, sy)
+		copy(dst[:w*4], s.Pix[off:off+w*4])
+	case *image.RGBA:
+		off := s.PixOffset(bounds.Min.X, sy)
+		sRow := s.Pix[off : off+w*4]
+		for i := 0; i < w*4; i += 4 {
+			a := sRow[i+3]
+			if a == 255 {
+				dst[i], dst[i+1], dst[i+2], dst[i+3] = sRow[i], sRow[i+1], sRow[i+2], 255
+			} else if a == 0 {
+				dst[i], dst[i+1], dst[i+2], dst[i+3] = 0, 0, 0, 0
+			} else {
+				da := uint32(a)
+				dst[i] = uint8((min(uint32(sRow[i]), da) * 0xffff / da) >> 8)
+				dst[i+1] = uint8((min(uint32(sRow[i+1]), da) * 0xffff / da) >> 8)
+				dst[i+2] = uint8((min(uint32(sRow[i+2]), da) * 0xffff / da) >> 8)
+				dst[i+3] = a
+			}
+		}
+	case *image.Gray:
+		off := s.PixOffset(bounds.Min.X, sy)
+		sRow := s.Pix[off : off+w]
+		for x := range w {
+			v := sRow[x]
+			di := x * 4
+			dst[di], dst[di+1], dst[di+2], dst[di+3] = v, v, v, 255
+		}
+	case *jbig2.PackedBitmap:
+		CopyPackedBitmapRowToNRGBA(dst, s, bounds, sy, w)
+	case jbig2.PackedBitmap:
+		CopyPackedBitmapRowToNRGBA(dst, &s, bounds, sy, w)
+	case *image.YCbCr:
+		yOff := s.YOffset(bounds.Min.X, sy)
+		yRow := s.Y[yOff : yOff+w]
+		sub := s.SubsampleRatio
+		if sub == image.YCbCrSubsampleRatio444 || sub == image.YCbCrSubsampleRatio440 {
+			cOff := s.COffset(bounds.Min.X, sy)
+			cbRow := s.Cb[cOff : cOff+w]
+			crRow := s.Cr[cOff : cOff+w]
+			for x := range w {
+				r, g, b := ycbcrToRGBExact(yRow[x], cbRow[x], crRow[x])
+				di := x * 4
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = r, g, b, 255
+			}
+		} else if (sub == image.YCbCrSubsampleRatio422 || sub == image.YCbCrSubsampleRatio420) && (bounds.Min.X&1) == 0 {
+			cOff := s.COffset(bounds.Min.X, sy)
+			cw := (w + 1) >> 1
+			cbRow := s.Cb[cOff : cOff+cw]
+			crRow := s.Cr[cOff : cOff+cw]
+			for x := range w {
+				cx := x >> 1
+				r, g, b := ycbcrToRGBExact(yRow[x], cbRow[cx], crRow[cx])
+				di := x * 4
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = r, g, b, 255
+			}
+		} else {
+			for x := range w {
+				ci := s.COffset(bounds.Min.X+x, sy)
+				r, g, b := ycbcrToRGBExact(yRow[x], s.Cb[ci], s.Cr[ci])
+				di := x * 4
+				dst[di], dst[di+1], dst[di+2], dst[di+3] = r, g, b, 255
+			}
+		}
+	case *image.Paletted:
+		var lut [256]color.NRGBA
+		fillPaletteNRGBALUT(&lut, s.Palette)
+		off := s.PixOffset(bounds.Min.X, sy)
+		sRow := s.Pix[off : off+w]
+		for x := range w {
+			c := lut[sRow[x]]
+			di := x * 4
+			dst[di], dst[di+1], dst[di+2], dst[di+3] = c.R, c.G, c.B, c.A
+		}
+	default:
+		for x := range w {
+			c := NRGBAAt(src, bounds.Min.X+x, sy)
+			di := x * 4
+			dst[di], dst[di+1], dst[di+2], dst[di+3] = c.R, c.G, c.B, c.A
+		}
+	}
+}
+
+// ToNRGBA 将任意源图像批量物化为以原点为起点的独立*image.NRGBA
+// 入参: ctx 取消Context，可为nil, src 源图像
+// 返回: *image.NRGBA 物化后的NRGBA图像, error 取消错误
+func ToNRGBA(ctx context.Context, src image.Image) (*image.NRGBA, error) {
+	bounds := src.Bounds()
+	w, h := bounds.Dx(), bounds.Dy()
+	out := image.NewNRGBA(image.Rect(0, 0, w, h))
+	if err := CopyToNRGBA(ctx, out, src); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // AlphaAt 读取十六位透明度，原生图像避免颜色装箱
 // 入参: img 图像, x 横坐标, y 纵坐标
 // 返回: uint32 十六位透明度
@@ -436,7 +820,7 @@ func AlphaAt(img image.Image, x, y int) uint32 {
 	switch source := img.(type) {
 	case *maskedTIFFImage:
 		return source.alphaAt(x, y)
-	case *image.YCbCr, *image.CMYK, *image.Gray, *image.Gray16:
+	case *image.YCbCr, *image.CMYK, *image.Gray, *image.Gray16, jbig2.PackedBitmap, *jbig2.PackedBitmap:
 		return 65535
 	case *image.NYCbCrA:
 		if !image.Pt(x, y).In(source.Rect) {
@@ -528,6 +912,15 @@ func NRGBA64At(img image.Image, x, y int) color.NRGBA64 {
 	case *image.Gray:
 		v := uint16(src.GrayAt(x, y).Y) * 257
 		return color.NRGBA64{R: v, G: v, B: v, A: 0xffff}
+	case jbig2.PackedBitmap:
+		v := uint16(src.GrayAt(x, y).Y) * 257
+		return color.NRGBA64{R: v, G: v, B: v, A: 0xffff}
+	case *jbig2.PackedBitmap:
+		if src == nil {
+			return color.NRGBA64{A: 0xffff}
+		}
+		v := uint16(src.GrayAt(x, y).Y) * 257
+		return color.NRGBA64{R: v, G: v, B: v, A: 0xffff}
 	case *image.Gray16:
 		c := src.Gray16At(x, y)
 		return color.NRGBA64{R: c.Y, G: c.Y, B: c.Y, A: 0xffff}
@@ -544,9 +937,9 @@ func NRGBA64At(img image.Image, x, y int) color.NRGBA64 {
 		}
 		r, g, b, a := uint32(c.R), uint32(c.G), uint32(c.B), uint32(c.A)
 		if a != 0xffff {
-			r = r * 0xffff / a
-			g = g * 0xffff / a
-			b = b * 0xffff / a
+			r = min(r, a) * 0xffff / a
+			g = min(g, a) * 0xffff / a
+			b = min(b, a) * 0xffff / a
 		}
 		return color.NRGBA64{R: uint16(r), G: uint16(g), B: uint16(b), A: c.A}
 	}
@@ -602,7 +995,7 @@ func WithTransparentEdge(ctx context.Context, img image.Image) (image.Image, int
 	if HighPrecision(source) {
 		return &transparentEdgeImage64{source: source, rect: image.Rect(0, 0, w+2, h+2)}, 1, nil
 	}
-	return &transparentEdgeImage{source: source, rect: image.Rect(0, 0, w+2, h+2)}, 1, nil
+	return newTransparentEdgeImage(source, image.Rect(0, 0, w+2, h+2)), 1, nil
 }
 
 // decodeBMPConfig 解码BMP尺寸
@@ -673,24 +1066,16 @@ scan:
 	return color.NRGBA{R: img.Pix[best], G: img.Pix[best+1], B: img.Pix[best+2], A: 1}, true
 }
 
-// transparentPaddingColor 获取透明补齐颜色
-// 入参: c 边缘颜色
-// 返回: color.NRGBA 补齐颜色
-func transparentPaddingColor(c color.NRGBA) color.NRGBA {
-	c.A = 1
-	return c
-}
-
 // isOpaqueImage 判断图像类型是否天然不含透明通道
 // 入参: img 图像对象
 // 返回: bool 是否天然完全不透明
 func isOpaqueImage(img image.Image) bool {
 	for img != nil {
 		switch src := img.(type) {
-		case *image.Gray, *image.Gray16, *image.CMYK, *image.YCbCr:
+		case *image.Gray, *image.Gray16, *image.CMYK, *image.YCbCr, *tiffFaxImage, jbig2.PackedBitmap, *jbig2.PackedBitmap:
 			return true
 		case *colorImage:
-			img = src.source
+			return src.opaque
 		case *orientedTIFFImage:
 			img = src.source
 		case *planarTIFFImage:
@@ -918,26 +1303,217 @@ func scanPalettedZeroAlpha(ctx context.Context, src *image.Paletted, w, h int) (
 	return false, ctx.Err()
 }
 
-// rawImageSource 剥离显示色彩配置包装并保留方向与透明蒙版结构
-// 入参: img 已解码图像
-// 返回: image.Image 底层原始采样图像
-func rawImageSource(img image.Image) image.Image {
+// rawImageSourceContext 按需恢复未应用显示色彩配置的原始采样图像，保留方向与透明蒙版结构
+// 入参: ctx 取消Context, img 已解码图像
+// 返回: image.Image 底层原始采样图像, error 解码或取消错误
+func rawImageSourceContext(ctx context.Context, img image.Image) (image.Image, error) {
 	switch src := img.(type) {
 	case *colorImage:
-		return rawImageSource(src.source)
+		if src.rawTIFF != nil {
+			return decodeTIFFRawPixels(ctx, src.rawTIFF.data, src.rawTIFF.layout)
+		}
+		return src, nil
 	case *orientedTIFFImage:
-		if raw := rawImageSource(src.source); raw != src.source {
-			copy := *src
-			copy.source = raw
-			return &copy
+		raw, err := rawImageSourceContext(ctx, src.source)
+		if err != nil {
+			return nil, err
+		}
+		if raw != src.source {
+			copied := *src
+			copied.source = raw
+			return &copied, nil
 		}
 	case *maskedTIFFImage:
-		rawSrc, rawMask := rawImageSource(src.source), rawImageSource(src.mask)
+		rawSrc, err := rawImageSourceContext(ctx, src.source)
+		if err != nil {
+			return nil, err
+		}
+		rawMask, err := rawImageSourceContext(ctx, src.mask)
+		if err != nil {
+			return nil, err
+		}
 		if rawSrc != src.source || rawMask != src.mask {
-			return &maskedTIFFImage{source: rawSrc, mask: rawMask, bounds: src.bounds}
+			return &maskedTIFFImage{source: rawSrc, mask: rawMask, bounds: src.bounds}, nil
 		}
 	}
-	return img
+	return img, nil
+}
+
+// j2kFormat 根据魔数识别JPEG 2000容器或裸码流格式名
+// 入参: data 图片数据
+// 返回: string 格式名("jp2"或"j2k"), bool 是否命中
+func j2kFormat(data []byte) (string, bool) {
+	if len(data) >= 12 && bytes.Equal(data[:12], []byte("\x00\x00\x00\x0cjP  \r\n\x87\n")) {
+		return "jp2", true
+	}
+	if len(data) >= 4 && data[0] == 0xFF && data[1] == 0x4F && data[2] == 0xFF && data[3] == 0x51 {
+		return "j2k", true
+	}
+	return "", false
+}
+
+// colorToNRGBA 无装箱将常见调色板颜色类型转换为非预乘color.NRGBA
+// 入参: c 颜色值
+// 返回: color.NRGBA 非预乘颜色
+func colorToNRGBA(c color.Color) color.NRGBA {
+	switch v := c.(type) {
+	case color.NRGBA:
+		return v
+	case color.RGBA:
+		if v.A == 255 {
+			return color.NRGBA{R: v.R, G: v.G, B: v.B, A: 255}
+		}
+		if v.A == 0 {
+			return color.NRGBA{}
+		}
+		da := uint32(v.A)
+		return color.NRGBA{
+			R: uint8((min(uint32(v.R), da) * 0xffff / da) >> 8),
+			G: uint8((min(uint32(v.G), da) * 0xffff / da) >> 8),
+			B: uint8((min(uint32(v.B), da) * 0xffff / da) >> 8),
+			A: v.A,
+		}
+	case color.NRGBA64:
+		return color.NRGBA{R: uint8(v.R >> 8), G: uint8(v.G >> 8), B: uint8(v.B >> 8), A: uint8(v.A >> 8)}
+	case color.Gray:
+		return color.NRGBA{R: v.Y, G: v.Y, B: v.Y, A: 255}
+	case color.YCbCr:
+		r, g, b := ycbcrToRGBExact(v.Y, v.Cb, v.Cr)
+		return color.NRGBA{R: r, G: g, B: b, A: 255}
+	}
+	r, g, b, a := c.RGBA()
+	if a == 0 {
+		return color.NRGBA{}
+	}
+	if a != 0xffff {
+		r = min(r, a) * 0xffff / a
+		g = min(g, a) * 0xffff / a
+		b = min(b, a) * 0xffff / a
+	}
+	return color.NRGBA{R: uint8(r >> 8), G: uint8(g >> 8), B: uint8(b >> 8), A: uint8(a >> 8)}
+}
+
+// fillPaletteNRGBALUT 预展开调色板为256项非预乘color.NRGBA查找表
+// 入参: lut 目标256项查找表指针, palette 源调色板
+func fillPaletteNRGBALUT(lut *[256]color.NRGBA, palette color.Palette) {
+	for i := 0; i < len(palette) && i < 256; i++ {
+		lut[i] = colorToNRGBA(palette[i])
+	}
+}
+
+// transparentEdgeColorNRGBA 直读NRGBA底层Pix查找3x3邻域最大不透明度颜色
+// 入参: img NRGBA源图, bounds 源边界, x X坐标, y Y坐标
+// 返回: color.NRGBA 补边色, bool 是否存在非透明邻域
+func transparentEdgeColorNRGBA(img *image.NRGBA, bounds image.Rectangle, x, y int) (color.NRGBA, bool) {
+	best, alpha := 0, uint8(0)
+	left, right := max(x-1, bounds.Min.X), min(x+2, bounds.Max.X)
+	top, bottom := max(y-1, bounds.Min.Y), min(y+2, bounds.Max.Y)
+scan:
+	for ny := top; ny < bottom; ny++ {
+		offset := (ny-bounds.Min.Y)*img.Stride + (left-bounds.Min.X)*4
+		for nx := left; nx < right; nx++ {
+			if (nx != x || ny != y) && img.Pix[offset+3] > alpha {
+				best, alpha = offset, img.Pix[offset+3]
+				if alpha == 255 {
+					break scan
+				}
+			}
+			offset += 4
+		}
+	}
+	if alpha == 0 {
+		return color.NRGBA{}, false
+	}
+	return color.NRGBA{R: img.Pix[best], G: img.Pix[best+1], B: img.Pix[best+2], A: 1}, true
+}
+
+// transparentEdgeColorRGBA 直读RGBA底层Pix查找3x3邻域最大不透明度并反预乘返回补边色
+// 入参: img RGBA源图, bounds 源边界, x X坐标, y Y坐标
+// 返回: color.NRGBA 补边色, bool 是否存在非透明邻域
+func transparentEdgeColorRGBA(img *image.RGBA, bounds image.Rectangle, x, y int) (color.NRGBA, bool) {
+	best, alpha := 0, uint8(0)
+	left, right := max(x-1, bounds.Min.X), min(x+2, bounds.Max.X)
+	top, bottom := max(y-1, bounds.Min.Y), min(y+2, bounds.Max.Y)
+scan:
+	for ny := top; ny < bottom; ny++ {
+		offset := (ny-bounds.Min.Y)*img.Stride + (left-bounds.Min.X)*4
+		for nx := left; nx < right; nx++ {
+			if (nx != x || ny != y) && img.Pix[offset+3] > alpha {
+				best, alpha = offset, img.Pix[offset+3]
+				if alpha == 255 {
+					break scan
+				}
+			}
+			offset += 4
+		}
+	}
+	if alpha == 0 {
+		return color.NRGBA{}, false
+	}
+	if alpha == 255 {
+		return color.NRGBA{R: img.Pix[best], G: img.Pix[best+1], B: img.Pix[best+2], A: 1}, true
+	}
+	da := uint32(alpha)
+	return color.NRGBA{
+		R: uint8((min(uint32(img.Pix[best]), da) * 0xffff / da) >> 8),
+		G: uint8((min(uint32(img.Pix[best+1]), da) * 0xffff / da) >> 8),
+		B: uint8((min(uint32(img.Pix[best+2]), da) * 0xffff / da) >> 8),
+		A: 1,
+	}, true
+}
+
+// transparentEdgeColorPaletted 直读Paletted底层Pix和预展开LUT查找3x3邻域补边色
+// 入参: img 调色板源图, lut 预展开调色板LUT, bounds 源边界, x X坐标, y Y坐标
+// 返回: color.NRGBA 补边色, bool 是否存在非透明邻域
+func transparentEdgeColorPaletted(img *image.Paletted, lut *[256]color.NRGBA, bounds image.Rectangle, x, y int) (color.NRGBA, bool) {
+	var best color.NRGBA
+	left, right := max(x-1, bounds.Min.X), min(x+2, bounds.Max.X)
+	top, bottom := max(y-1, bounds.Min.Y), min(y+2, bounds.Max.Y)
+scan:
+	for ny := top; ny < bottom; ny++ {
+		offset := (ny-bounds.Min.Y)*img.Stride + (left - bounds.Min.X)
+		for nx := left; nx < right; nx++ {
+			if nx != x || ny != y {
+				c := lut[img.Pix[offset]]
+				if c.A > best.A {
+					best = c
+					if best.A == 255 {
+						break scan
+					}
+				}
+			}
+			offset++
+		}
+	}
+	if best.A == 0 {
+		return color.NRGBA{}, false
+	}
+	best.A = 1
+	return best, true
+}
+
+// newTransparentEdgeImage 构造带预缓存源边界与直读快路的透明补边图像包装
+// 入参: source 源图像, rect 补边后边界
+// 返回: *transparentEdgeImage 补边图像
+func newTransparentEdgeImage(source image.Image, rect image.Rectangle) *transparentEdgeImage {
+	b := source.Bounds()
+	te := &transparentEdgeImage{
+		source:    source,
+		rect:      rect,
+		srcBounds: b,
+		srcW:      b.Dx(),
+		srcH:      b.Dy(),
+	}
+	switch s := source.(type) {
+	case *image.NRGBA:
+		te.nrgba = s
+	case *image.RGBA:
+		te.rgba = s
+	case *image.Paletted:
+		te.pal = s
+		fillPaletteNRGBALUT(&te.palLUT, s.Palette)
+	}
+	return te
 }
 
 // Bounds 返回含采样边距的图像边界
@@ -948,25 +1524,212 @@ func (s *transparentEdgeImage) Bounds() image.Rectangle { return s.rect }
 // 返回: color.Model 颜色模型
 func (s *transparentEdgeImage) ColorModel() color.Model { return color.NRGBAModel }
 
-// NRGBAAt 读取原始像素或按邻域补齐透明边缘，边界外透明
+// NRGBAAt 读取原始像素或按邻域补齐透明边缘，常见源布局直读底层Pix切片
 // 入参: x 横向坐标, y 纵向坐标
 // 返回: color.NRGBA 非预乘颜色
 func (s *transparentEdgeImage) NRGBAAt(x, y int) color.NRGBA {
-	if !image.Pt(x, y).In(s.rect) {
+	if x < s.rect.Min.X || x >= s.rect.Max.X || y < s.rect.Min.Y || y >= s.rect.Max.Y {
 		return color.NRGBA{}
 	}
-	b := s.source.Bounds()
-	sx, sy := b.Min.X+min(max(x-1, 0), b.Dx()-1), b.Min.Y+min(max(y-1, 0), b.Dy()-1)
-	c := NRGBAAt(s.source, sx, sy)
-	if c.A == 0 {
-		if edge, ok := transparentEdgeColor(s.source, sx, sy); ok {
+	b := s.srcBounds
+	sw, sh := s.srcW, s.srcH
+	if sw == 0 {
+		b = s.source.Bounds()
+		sw, sh = b.Dx(), b.Dy()
+	}
+	rx := x - 1
+	if rx < 0 {
+		rx = 0
+	} else if rx >= sw {
+		rx = sw - 1
+	}
+	ry := y - 1
+	if ry < 0 {
+		ry = 0
+	} else if ry >= sh {
+		ry = sh - 1
+	}
+	sx, sy := b.Min.X+rx, b.Min.Y+ry
+	var c color.NRGBA
+	if s.nrgba != nil {
+		off := (sy-b.Min.Y)*s.nrgba.Stride + (sx-b.Min.X)*4
+		p := s.nrgba.Pix[off : off+4 : off+4]
+		c = color.NRGBA{R: p[0], G: p[1], B: p[2], A: p[3]}
+		if c.A == 0 {
+			if edge, ok := transparentEdgeColorNRGBA(s.nrgba, b, sx, sy); ok {
+				c = edge
+			}
+		}
+	} else if s.pal != nil {
+		c = s.palLUT[s.pal.Pix[(sy-b.Min.Y)*s.pal.Stride+(sx-b.Min.X)]]
+		if c.A == 0 {
+			if edge, ok := transparentEdgeColorPaletted(s.pal, &s.palLUT, b, sx, sy); ok {
+				c = edge
+			}
+		}
+	} else if s.rgba != nil {
+		off := (sy-b.Min.Y)*s.rgba.Stride + (sx-b.Min.X)*4
+		p := s.rgba.Pix[off : off+4 : off+4]
+		a := p[3]
+		if a == 255 {
+			c = color.NRGBA{R: p[0], G: p[1], B: p[2], A: 255}
+		} else if a != 0 {
+			da := uint32(a)
+			c = color.NRGBA{
+				R: uint8((min(uint32(p[0]), da) * 0xffff / da) >> 8),
+				G: uint8((min(uint32(p[1]), da) * 0xffff / da) >> 8),
+				B: uint8((min(uint32(p[2]), da) * 0xffff / da) >> 8),
+				A: a,
+			}
+		} else if edge, ok := transparentEdgeColorRGBA(s.rgba, b, sx, sy); ok {
 			c = edge
+		}
+	} else {
+		c = NRGBAAt(s.source, sx, sy)
+		if c.A == 0 {
+			if edge, ok := transparentEdgeColor(s.source, sx, sy); ok {
+				c = edge
+			}
 		}
 	}
 	if x == 0 || y == 0 || x == s.rect.Max.X-1 || y == s.rect.Max.Y-1 {
-		c = transparentPaddingColor(c)
+		c.A = 1
 	}
 	return c
+}
+
+// CopyRowToNRGBA 将透明补边图像第y行批量写入非预乘RGBA行缓冲，内部像素直拷并仅对零Alpha查邻域
+// 入参: dst 目标行缓冲(长度至少为w*4), y 相对行号
+func (s *transparentEdgeImage) CopyRowToNRGBA(dst []byte, y int) {
+	w, h := s.rect.Dx(), s.rect.Dy()
+	if w <= 0 || y < 0 || y >= h {
+		return
+	}
+	b := s.srcBounds
+	sw, sh := s.srcW, s.srcH
+	if sw == 0 {
+		b = s.source.Bounds()
+		sw, sh = b.Dx(), b.Dy()
+	}
+	ry := y - 1
+	if ry < 0 {
+		ry = 0
+	} else if ry >= sh {
+		ry = sh - 1
+	}
+	sy := b.Min.Y + ry
+	isBorderRow := y == 0 || y == h-1
+	inner := dst[4 : 4+sw*4]
+	if s.nrgba != nil {
+		sOff := ry * s.nrgba.Stride
+		copy(inner, s.nrgba.Pix[sOff:sOff+sw*4])
+		for rx := range sw {
+			off := rx * 4
+			if inner[off+3] == 0 {
+				if edge, ok := transparentEdgeColorNRGBA(s.nrgba, b, b.Min.X+rx, sy); ok {
+					inner[off], inner[off+1], inner[off+2], inner[off+3] = edge.R, edge.G, edge.B, edge.A
+				}
+			}
+		}
+	} else if s.pal != nil {
+		sOff := ry * s.pal.Stride
+		sRow := s.pal.Pix[sOff : sOff+sw]
+		for rx := range sw {
+			c := s.palLUT[sRow[rx]]
+			if c.A == 0 {
+				if edge, ok := transparentEdgeColorPaletted(s.pal, &s.palLUT, b, b.Min.X+rx, sy); ok {
+					c = edge
+				}
+			}
+			off := rx * 4
+			inner[off], inner[off+1], inner[off+2], inner[off+3] = c.R, c.G, c.B, c.A
+		}
+	} else if s.rgba != nil {
+		sOff := ry * s.rgba.Stride
+		sRow := s.rgba.Pix[sOff : sOff+sw*4]
+		for rx := range sw {
+			off := rx * 4
+			a := sRow[off+3]
+			if a == 255 {
+				inner[off], inner[off+1], inner[off+2], inner[off+3] = sRow[off], sRow[off+1], sRow[off+2], 255
+			} else if a != 0 {
+				da := uint32(a)
+				inner[off] = uint8((min(uint32(sRow[off]), da) * 0xffff / da) >> 8)
+				inner[off+1] = uint8((min(uint32(sRow[off+1]), da) * 0xffff / da) >> 8)
+				inner[off+2] = uint8((min(uint32(sRow[off+2]), da) * 0xffff / da) >> 8)
+				inner[off+3] = a
+			} else if edge, ok := transparentEdgeColorRGBA(s.rgba, b, b.Min.X+rx, sy); ok {
+				inner[off], inner[off+1], inner[off+2], inner[off+3] = edge.R, edge.G, edge.B, edge.A
+			} else {
+				inner[off], inner[off+1], inner[off+2], inner[off+3] = 0, 0, 0, 0
+			}
+		}
+	} else {
+		for rx := range sw {
+			c := NRGBAAt(s.source, b.Min.X+rx, sy)
+			if c.A == 0 {
+				if edge, ok := transparentEdgeColor(s.source, b.Min.X+rx, sy); ok {
+					c = edge
+				}
+			}
+			off := rx * 4
+			inner[off], inner[off+1], inner[off+2], inner[off+3] = c.R, c.G, c.B, c.A
+		}
+	}
+	dst[0], dst[1], dst[2], dst[3] = inner[0], inner[1], inner[2], 1
+	lastSrc := (sw - 1) * 4
+	lastDst := (w - 1) * 4
+	dst[lastDst], dst[lastDst+1], dst[lastDst+2], dst[lastDst+3] = inner[lastSrc], inner[lastSrc+1], inner[lastSrc+2], 1
+	if isBorderRow {
+		for i := 7; i < lastDst; i += 4 {
+			dst[i] = 1
+		}
+	}
+}
+
+// CopyToNRGBA 批量物化透明补边整图到目标*image.NRGBA，首尾边行复用邻行拷贝并覆写边距Alpha
+// 入参: ctx 取消Context，可为nil, dst 目标NRGBA图像
+// 返回: error 取消错误
+func (s *transparentEdgeImage) CopyToNRGBA(ctx context.Context, dst *image.NRGBA) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	w, h := s.rect.Dx(), s.rect.Dy()
+	if w <= 0 || h <= 0 {
+		return ctx.Err()
+	}
+	hasCancel := ctx.Done() != nil
+	if h < 3 {
+		for y := range h {
+			if hasCancel {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
+			s.CopyRowToNRGBA(dst.Pix[y*dst.Stride:y*dst.Stride+w*4], y)
+		}
+		return ctx.Err()
+	}
+	rowBytes := w * 4
+	for y := 1; y < h-1; y++ {
+		if hasCancel && y&31 == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
+		s.CopyRowToNRGBA(dst.Pix[y*dst.Stride:y*dst.Stride+rowBytes], y)
+	}
+	row0 := dst.Pix[:rowBytes]
+	copy(row0, dst.Pix[dst.Stride:dst.Stride+rowBytes])
+	for i := 3; i < rowBytes; i += 4 {
+		row0[i] = 1
+	}
+	rowLast := dst.Pix[(h-1)*dst.Stride : (h-1)*dst.Stride+rowBytes]
+	copy(rowLast, dst.Pix[(h-2)*dst.Stride:(h-2)*dst.Stride+rowBytes])
+	for i := 3; i < rowBytes; i += 4 {
+		rowLast[i] = 1
+	}
+	return ctx.Err()
 }
 
 // At 返回非预乘像素颜色
@@ -978,7 +1741,14 @@ func (s *transparentEdgeImage) At(x, y int) color.Color { return s.NRGBAAt(x, y)
 // 入参: x 横向坐标, y 纵向坐标
 // 返回: color.RGBA64 预乘颜色
 func (s *transparentEdgeImage) RGBA64At(x, y int) color.RGBA64 {
-	r, g, b, a := s.NRGBAAt(x, y).RGBA()
+	c := s.NRGBAAt(x, y)
+	if c.A == 255 {
+		return color.RGBA64{R: uint16(c.R) * 0x101, G: uint16(c.G) * 0x101, B: uint16(c.B) * 0x101, A: 0xffff}
+	}
+	if c.A == 0 {
+		return color.RGBA64{}
+	}
+	r, g, b, a := c.RGBA()
 	return color.RGBA64{R: uint16(r), G: uint16(g), B: uint16(b), A: uint16(a)}
 }
 

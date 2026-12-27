@@ -22,7 +22,9 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // editorXML 保存XML节点的原文位置，不重写未修改的内容
@@ -87,10 +89,15 @@ func parseEditorXML(data []byte) (*editorXML, error) {
 	return parseEditorXMLContext(nil, data)
 }
 
-// parseEditorXMLContext 解析XML节点位置并响应取消
+// parseEditorXMLContext 解析XML节点位置并响应取消，标准UTF-8文档优先走零反射字节流偏移扫描
 // 入参: ctx 取消上下文，可为nil, data XML原文
 // 返回: *editorXML 根节点, error 解析或取消错误
 func parseEditorXMLContext(ctx context.Context, data []byte) (*editorXML, error) {
+	if root, ok, err := parseEditorXMLFastContext(ctx, data); err != nil {
+		return nil, err
+	} else if ok {
+		return root, nil
+	}
 	var input io.Reader = bytes.NewReader(data)
 	if ctx != nil {
 		input = &editorXMLReader{data: data, ctx: ctx}
@@ -136,6 +143,394 @@ func parseEditorXMLContext(ctx context.Context, data []byte) (*editorXML, error)
 		return nil, fmt.Errorf("empty XML document")
 	}
 	return root, nil
+}
+
+// parseEditorXMLFastContext 在标准UTF-8且无DTD的XML字节切片上零反射扫描节点树与精确偏移，异常结构返回ok=false回退标准解码器
+// 入参: ctx 取消上下文，可为nil, data XML原文
+// 返回: *editorXML 根节点, bool 是否完成快速解析, error 取消错误
+func parseEditorXMLFastContext(ctx context.Context, data []byte) (*editorXML, bool, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+	}
+	n := len(data)
+	if n < 3 {
+		return nil, false, nil
+	}
+	pos := 0
+	if data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf {
+		pos = 3
+	} else if data[0] == 0xfe && data[1] == 0xff || data[0] == 0xff && data[1] == 0xfe || data[0] == 0 || data[1] == 0 {
+		return nil, false, nil
+	}
+	xmlStart := pos
+	if !utf8.Valid(data[pos:]) {
+		return nil, false, nil
+	}
+	type fastFrame struct {
+		node     *editorXML
+		fullName []byte
+		nsMark   int
+	}
+	type rawAttr struct {
+		prefix []byte
+		local  []byte
+		rawVal []byte
+	}
+	ns := make([]fastXMLNSBinding, 0, 8)
+	lookupNS := func(prefix []byte) (string, bool) {
+		if len(prefix) == 3 && prefix[0] == 'x' && prefix[1] == 'm' && prefix[2] == 'l' {
+			return XMLNamespace, true
+		}
+		for i := len(ns) - 1; i >= 0; i-- {
+			if len(ns[i].prefix) == len(prefix) && (len(prefix) == 0 || ns[i].prefix == string(prefix)) {
+				return ns[i].uri, true
+			}
+		}
+		return "", false
+	}
+	intern := make(map[string]string, 24)
+	internBytes := func(b []byte) string {
+		if len(b) == 0 {
+			return ""
+		}
+		if v, ok := intern[string(b)]; ok {
+			return v
+		}
+		s := string(b)
+		if len(intern) < 128 {
+			intern[s] = s
+		}
+		return s
+	}
+	estNodes := min(max(n/64, 8), 4096)
+	nodeSlab := make([]editorXML, 0, estNodes)
+	allocNode := func() *editorXML {
+		if len(nodeSlab) == cap(nodeSlab) {
+			nextCap := min(cap(nodeSlab)*2, 4096)
+			nodeSlab = make([]editorXML, 0, nextCap)
+		}
+		idx := len(nodeSlab)
+		nodeSlab = nodeSlab[:idx+1]
+		return &nodeSlab[idx]
+	}
+	attrSlab := make([]xml.Attr, 0, estNodes*2)
+	allocAttrs := func(count int) []xml.Attr {
+		if count == 0 {
+			return nil
+		}
+		if len(attrSlab)+count > cap(attrSlab) {
+			attrSlab = make([]xml.Attr, 0, max(count, 512))
+		}
+		start := len(attrSlab)
+		attrSlab = attrSlab[:start+count]
+		return attrSlab[start : start+count : start+count]
+	}
+	rawAttrs := make([]rawAttr, 0, 16)
+	stack := make([]fastFrame, 0, 16)
+	var root *editorXML
+	steps := 0
+	for pos < n {
+		steps++
+		if steps&255 == 0 && ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, false, err
+			}
+		}
+		if data[pos] != '<' {
+			rel := bytes.IndexByte(data[pos:], '<')
+			end := n
+			if rel >= 0 {
+				end = pos + rel
+			}
+			chunk := data[pos:end]
+			if len(stack) == 0 {
+				for _, b := range chunk {
+					if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+						return nil, false, nil
+					}
+				}
+			} else {
+				for i := 0; i < len(chunk); i++ {
+					b := chunk[i]
+					if b < 0x20 && b != '\t' && b != '\r' && b != '\n' {
+						return nil, false, nil
+					}
+					if b == '&' {
+						_, adv, ok := decodeXMLEntity(chunk[i:])
+						if !ok {
+							return nil, false, nil
+						}
+						i += adv - 1
+					} else if b == ']' && i+2 < len(chunk) && chunk[i+1] == ']' && chunk[i+2] == '>' {
+						return nil, false, nil
+					}
+				}
+			}
+			pos = end
+			continue
+		}
+		if pos+1 >= n {
+			return nil, false, nil
+		}
+		next := data[pos+1]
+		if next == '!' {
+			if pos+3 < n && data[pos+2] == '-' && data[pos+3] == '-' {
+				endIdx := bytes.Index(data[pos+4:], []byte("-->"))
+				if endIdx < 0 || bytes.Contains(data[pos+4:pos+4+endIdx], []byte("--")) {
+					return nil, false, nil
+				}
+				pos += 4 + endIdx + 3
+				continue
+			}
+			if pos+8 < n && bytes.Equal(data[pos+2:pos+9], []byte("[CDATA[")) {
+				endIdx := bytes.Index(data[pos+9:], []byte("]]>"))
+				if endIdx < 0 {
+					return nil, false, nil
+				}
+				pos += 9 + endIdx + 3
+				continue
+			}
+			return nil, false, nil
+		}
+		if next == '?' {
+			endIdx := bytes.Index(data[pos+2:], []byte("?>"))
+			if endIdx < 0 {
+				return nil, false, nil
+			}
+			pi := data[pos+2 : pos+2+endIdx]
+			if len(pi) >= 3 && (pi[0] == 'x' || pi[0] == 'X') && (pi[1] == 'm' || pi[1] == 'M') && (pi[2] == 'l' || pi[2] == 'L') {
+				if pos != xmlStart {
+					return nil, false, nil
+				}
+				if bytes.Contains(pi, []byte("encoding")) || bytes.Contains(pi, []byte("ENCODING")) {
+					lower := bytes.ToLower(pi)
+					if idx := bytes.Index(lower, []byte("encoding")); idx >= 0 {
+						rest := lower[idx+8:]
+						q1 := bytes.IndexAny(rest, `"'`)
+						if q1 < 0 {
+							return nil, false, nil
+						}
+						q2 := bytes.IndexByte(rest[q1+1:], rest[q1])
+						if q2 < 0 {
+							return nil, false, nil
+						}
+						enc := strings.TrimSpace(string(rest[q1+1 : q1+1+q2]))
+						if enc != "utf-8" && enc != "utf8" {
+							return nil, false, nil
+						}
+					}
+				}
+			}
+			pos += 2 + endIdx + 2
+			continue
+		}
+		if next == '/' {
+			if len(stack) == 0 {
+				return nil, false, nil
+			}
+			closeStart := pos
+			pos += 2
+			nameStart := pos
+			for pos < n && !isFastXMLNameStop(data[pos]) {
+				pos++
+			}
+			endName := data[nameStart:pos]
+			for pos < n && (data[pos] == ' ' || data[pos] == '\t' || data[pos] == '\r' || data[pos] == '\n') {
+				pos++
+			}
+			if pos >= n || data[pos] != '>' {
+				return nil, false, nil
+			}
+			pos++
+			top := stack[len(stack)-1]
+			if !bytes.Equal(top.fullName, endName) {
+				return nil, false, nil
+			}
+			top.node.close = closeStart
+			top.node.end = pos
+			stack = stack[:len(stack)-1]
+			ns = ns[:top.nsMark]
+			continue
+		}
+		tagStart := pos
+		pos++
+		nameStart := pos
+		colon := -1
+		for pos < n && !isFastXMLNameStop(data[pos]) {
+			if data[pos] == ':' {
+				if colon >= 0 {
+					return nil, false, nil
+				}
+				colon = pos
+			}
+			pos++
+		}
+		if pos == nameStart {
+			return nil, false, nil
+		}
+		fullName := data[nameStart:pos]
+		var elemPrefix, elemLocal []byte
+		if colon >= 0 {
+			elemPrefix = data[nameStart:colon]
+			elemLocal = data[colon+1 : pos]
+			if len(elemPrefix) == 0 || len(elemLocal) == 0 {
+				return nil, false, nil
+			}
+		} else {
+			elemLocal = fullName
+		}
+		nsMark := len(ns)
+		rawAttrs = rawAttrs[:0]
+		selfEnd := false
+		for {
+			wsStart := pos
+			for pos < n && (data[pos] == ' ' || data[pos] == '\t' || data[pos] == '\r' || data[pos] == '\n') {
+				pos++
+			}
+			if pos >= n {
+				return nil, false, nil
+			}
+			if data[pos] == '>' {
+				pos++
+				break
+			}
+			if data[pos] == '/' {
+				if pos+1 >= n || data[pos+1] != '>' {
+					return nil, false, nil
+				}
+				pos += 2
+				selfEnd = true
+				break
+			}
+			if pos == wsStart {
+				return nil, false, nil
+			}
+			aStart := pos
+			aColon := -1
+			for pos < n && !isFastXMLNameStop(data[pos]) && data[pos] != '=' {
+				if data[pos] == ':' {
+					if aColon >= 0 {
+						return nil, false, nil
+					}
+					aColon = pos
+				}
+				pos++
+			}
+			if pos == aStart {
+				return nil, false, nil
+			}
+			var aPrefix, aLocal []byte
+			if aColon >= 0 {
+				aPrefix = data[aStart:aColon]
+				aLocal = data[aColon+1 : pos]
+				if len(aPrefix) == 0 || len(aLocal) == 0 {
+					return nil, false, nil
+				}
+			} else {
+				aLocal = data[aStart:pos]
+			}
+			for pos < n && (data[pos] == ' ' || data[pos] == '\t' || data[pos] == '\r' || data[pos] == '\n') {
+				pos++
+			}
+			if pos >= n || data[pos] != '=' {
+				return nil, false, nil
+			}
+			pos++
+			for pos < n && (data[pos] == ' ' || data[pos] == '\t' || data[pos] == '\r' || data[pos] == '\n') {
+				pos++
+			}
+			if pos >= n || (data[pos] != '"' && data[pos] != '\'') {
+				return nil, false, nil
+			}
+			quote := data[pos]
+			pos++
+			valStart := pos
+			relQ := bytes.IndexByte(data[pos:], quote)
+			if relQ < 0 {
+				return nil, false, nil
+			}
+			rawVal := data[valStart : pos+relQ]
+			if bytes.IndexByte(rawVal, '<') >= 0 {
+				return nil, false, nil
+			}
+			pos += relQ + 1
+			rawAttrs = append(rawAttrs, rawAttr{prefix: aPrefix, local: aLocal, rawVal: rawVal})
+		}
+		openEnd := pos
+		attrs := allocAttrs(len(rawAttrs))
+		for i, ra := range rawAttrs {
+			val, ok := decodeXMLAttrValue(ra.rawVal)
+			if !ok {
+				return nil, false, nil
+			}
+			if len(ra.prefix) == 0 && bytes.Equal(ra.local, []byte("xmlns")) {
+				uri := internBytes([]byte(val))
+				ns = append(ns, fastXMLNSBinding{prefix: "", uri: uri})
+				attrs[i] = xml.Attr{Name: xml.Name{Local: "xmlns"}, Value: uri}
+			} else if bytes.Equal(ra.prefix, []byte("xmlns")) {
+				pfx := internBytes(ra.local)
+				uri := internBytes([]byte(val))
+				ns = append(ns, fastXMLNSBinding{prefix: pfx, uri: uri})
+				attrs[i] = xml.Attr{Name: xml.Name{Space: "xmlns", Local: pfx}, Value: uri}
+			} else {
+				attrs[i] = xml.Attr{Name: xml.Name{Local: internBytes(ra.local)}, Value: val}
+			}
+		}
+		for i, ra := range rawAttrs {
+			if len(ra.prefix) > 0 && !bytes.Equal(ra.prefix, []byte("xmlns")) {
+				uri, found := lookupNS(ra.prefix)
+				if !found {
+					return nil, false, nil
+				}
+				attrs[i].Name.Space = uri
+			}
+		}
+		elemSpace := ""
+		if len(elemPrefix) > 0 {
+			uri, found := lookupNS(elemPrefix)
+			if !found {
+				return nil, false, nil
+			}
+			elemSpace = uri
+		} else {
+			elemSpace, _ = lookupNS(nil)
+		}
+		node := allocNode()
+		node.name = xml.Name{Space: elemSpace, Local: internBytes(elemLocal)}
+		node.attrs = attrs
+		node.start = tagStart
+		node.open = openEnd
+		if len(stack) == 0 {
+			if root != nil {
+				return nil, false, nil
+			}
+			root = node
+		} else {
+			parent := stack[len(stack)-1].node
+			node.parent = parent
+			parent.children = append(parent.children, node)
+		}
+		if selfEnd {
+			node.close = openEnd
+			node.end = openEnd
+			ns = ns[:nsMark]
+		} else {
+			stack = append(stack, fastFrame{node: node, fullName: fullName, nsMark: nsMark})
+		}
+	}
+	if len(stack) != 0 || root == nil {
+		return nil, false, nil
+	}
+	return root, true, nil
+}
+
+// isFastXMLNameStop 判断字节是否为XML标签或属性名的终止分隔符
+// 入参: b 待判字节
+// 返回: bool 是否为终止符
+func isFastXMLNameStop(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == '>' || b == '/' || b == '<'
 }
 
 // editorPatchXML 按位置应用互不重叠的替换，自动跳过越界或重叠区间避免切片越界
@@ -462,6 +857,51 @@ func editorXMLSupported(node *editorXML) bool {
 	return true
 }
 
+// editorXMLTextEditable 判断文字对象XML除渐变和图案着色外是否仅含编辑器可保真修改的标准结构
+// 入参: node 原始文字节点
+// 返回: bool 是否支持文字替换、换字与重排
+func editorXMLTextEditable(node *editorXML) bool {
+	if editorXMLSupported(node) {
+		return true
+	}
+	if node.name.Local != "TextObject" && node.name.Local != "Text" {
+		return false
+	}
+	allowed := "Name Boundary CTM DrawParam Font Size HScale Weight ReadDirection CharDirection LineWidth MiterLimit Join Cap DashPattern DashOffset Italic Visible Stroke Fill Alpha"
+	if node.name.Local == "TextObject" {
+		allowed += " ID"
+	}
+	if !editorXMLAttributes(node, allowed) {
+		return false
+	}
+	for _, child := range node.children {
+		switch child.name.Local {
+		case "FillColor", "StrokeColor":
+			if !editorXMLAttributes(child, "Value Alpha ColorSpace Index") {
+				return false
+			}
+			for _, sub := range child.children {
+				switch sub.name.Local {
+				case "AxialShd", "RadialShd", "GouraudShd", "LaGouraudShd", "Pattern":
+				default:
+					return false
+				}
+			}
+		case "Actions", "CGTransform", "TextCode":
+			if !editorXMLSupported(child) {
+				return false
+			}
+		case "Clips":
+			if node.name.Local != "TextObject" || !editorXMLSupported(child) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 // editorXMLTransformable 判断对象是否支持保留原文的几何操作
 // 入参: node 原始对象节点
 // 返回: bool 是否支持
@@ -747,6 +1187,10 @@ func editorXMLMergeContent(data []byte, node *editorXML, oldXML []byte, oldNode 
 					if err != nil {
 						return nil, err
 					}
+					fragment, err = editorXMLStripInheritedNamespaces(fragment, node)
+					if err != nil {
+						return nil, err
+					}
 					added = append(added, fragment...)
 				}
 				position := source[len(source)-1].end - node.open
@@ -757,6 +1201,10 @@ func editorXMLMergeContent(data []byte, node *editorXML, oldXML []byte, oldNode 
 		newData = nil
 		for _, child := range next {
 			fragment, err := editorXMLEncodedFragment(newXML, child, namespace)
+			if err != nil {
+				return nil, err
+			}
+			fragment, err = editorXMLStripInheritedNamespaces(fragment, node)
 			if err != nil {
 				return nil, err
 			}
@@ -977,6 +1425,224 @@ func editorXMLStandaloneRoot(ctx context.Context, data []byte, source, root *edi
 	return result, nil
 }
 
+// editorXMLStripInheritedNamespaces 剥离片段根节点中与目标父作用域完全一致的冗余命名空间声明
+// 入参: data XML片段, parent 目标父节点
+// 返回: []byte 清理后的XML片段, error 解析错误
+func editorXMLStripInheritedNamespaces(data []byte, parent *editorXML) ([]byte, error) {
+	if len(data) == 0 || parent == nil {
+		return data, nil
+	}
+	inherited := make(map[string]string)
+	for cur := parent; cur != nil; cur = cur.parent {
+		for _, attr := range cur.attrs {
+			key := ""
+			if attr.Name.Space == "xmlns" {
+				key = "xmlns:" + attr.Name.Local
+			} else if attr.Name.Space == "" && attr.Name.Local == "xmlns" {
+				key = "xmlns"
+			}
+			if key != "" {
+				if _, exists := inherited[key]; !exists {
+					inherited[key] = attr.Value
+				}
+			}
+		}
+	}
+	if _, exists := inherited["xmlns"]; !exists {
+		inherited["xmlns"] = ""
+	}
+	d := xml.NewDecoder(bytes.NewReader(data))
+	var rootStart xml.StartElement
+	start, open := -1, -1
+	for {
+		offset := int(d.InputOffset())
+		token, err := d.RawToken()
+		if err == io.EOF {
+			return data, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if se, ok := token.(xml.StartElement); ok {
+			start, open = offset, int(d.InputOffset())
+			rootStart = se
+			break
+		}
+	}
+	if start < 0 || open <= start || open > len(data) {
+		return data, nil
+	}
+	rel := bytes.IndexByte(data[start:open], '<')
+	if rel < 0 {
+		return data, nil
+	}
+	start += rel
+	kept := make([]xml.Attr, 0, len(rootStart.Attr))
+	stripped := false
+	for _, attr := range rootStart.Attr {
+		key := ""
+		if attr.Name.Space == "xmlns" {
+			key = "xmlns:" + attr.Name.Local
+		} else if attr.Name.Space == "" && attr.Name.Local == "xmlns" {
+			key = "xmlns"
+		}
+		if key != "" {
+			if val, exists := inherited[key]; exists && val == attr.Value {
+				stripped = true
+				continue
+			}
+		}
+		kept = append(kept, attr)
+	}
+	if !stripped {
+		return data, nil
+	}
+	var openTag bytes.Buffer
+	name := rootStart.Name.Local
+	if rootStart.Name.Space != "" {
+		name = rootStart.Name.Space + ":" + name
+	}
+	openTag.WriteByte('<')
+	openTag.WriteString(name)
+	for _, attr := range kept {
+		key := attr.Name.Local
+		if attr.Name.Space != "" {
+			key = attr.Name.Space + ":" + key
+		}
+		openTag.WriteByte(' ')
+		openTag.WriteString(key)
+		openTag.WriteString(`="`)
+		_ = xml.EscapeText(&openTag, []byte(attr.Value))
+		openTag.WriteByte('"')
+	}
+	if open >= start+2 && data[open-2] == '/' {
+		openTag.WriteString("/>")
+	} else {
+		openTag.WriteByte('>')
+	}
+	return editorPatchXML(data, []editorXMLPatch{{start, open, openTag.Bytes()}}), nil
+}
+
+// editorXMLGenerated 将自产标准片段用于指定命名空间，已标准化的旧版裁剪保持2016语义
+// 入参: data 自产XML片段，不含待保留的源文件原文, namespace 目标命名空间
+// 返回: []byte XML片段, error 解析错误
+func editorXMLGenerated(data []byte, namespace string) ([]byte, error) {
+	if namespace == ofdNamespace2016 || len(data) == 0 {
+		return data, nil
+	}
+	header := []byte(`<context xmlns:ofd="` + ofdNamespace2016 + `">`)
+	wrapped := append(bytes.Clone(header), bytes.TrimPrefix(data, []byte(xml.Header))...)
+	end := len(wrapped)
+	wrapped = append(wrapped, []byte(`</context>`)...)
+	root, err := parseEditorXML(wrapped)
+	if err != nil {
+		return nil, err
+	}
+	prefix := editorXMLNamespacePrefix(root, "ofd")
+	var patches []editorXMLPatch
+	var visit func(*editorXML, bool) error
+	visit = func(node *editorXML, declare bool) error {
+		if node.name.Space != ofdNamespace2016 || namespace == ofdNamespaceLegacy && node.name.Local == "Clips" {
+			value, err := editorXMLStandalone(wrapped[node.start:node.end], node)
+			if err != nil {
+				return err
+			}
+			patches = append(patches, editorXMLPatch{node.start, node.end, value})
+			return nil
+		}
+		decoder := xml.NewDecoder(bytes.NewReader(wrapped[node.start:node.open]))
+		token, err := decoder.RawToken()
+		if err != nil {
+			return err
+		}
+		start := token.(xml.StartElement)
+		name := node.name.Local
+		if namespace != "" {
+			name = prefix + ":" + name
+		}
+		var output bytes.Buffer
+		output.WriteString("<" + name)
+		ofdDeclared := false
+		for _, attr := range start.Attr {
+			if attr.Name.Space == "xmlns" && attr.Name.Local == "ofd" {
+				ofdDeclared = true
+			}
+			if namespace == "" && attr.Name.Space == "" && attr.Name.Local == "xmlns" {
+				continue
+			}
+			key := attr.Name.Local
+			if attr.Name.Space != "" {
+				key = attr.Name.Space + ":" + key
+			}
+			output.WriteString(" " + key + `="`)
+			_ = xml.EscapeText(&output, []byte(attr.Value))
+			output.WriteByte('"')
+		}
+		if declare && !ofdDeclared {
+			output.WriteString(` xmlns:ofd="` + ofdNamespace2016 + `"`)
+		}
+		if declare || namespace == "" {
+			key := "xmlns"
+			if namespace != "" {
+				key = "xmlns:" + prefix
+			}
+			output.WriteString(" " + key + `="`)
+			_ = xml.EscapeText(&output, []byte(namespace))
+			output.WriteByte('"')
+		}
+		if node.open == node.end {
+			output.WriteString("/>")
+		} else {
+			output.WriteByte('>')
+			patches = append(patches, editorXMLPatch{node.close, node.end, []byte("</" + name + ">")})
+		}
+		patches = append(patches, editorXMLPatch{node.start, node.open, output.Bytes()})
+		for _, child := range node.children {
+			if err := visit(child, false); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	for _, node := range root.children {
+		if err := visit(node, true); err != nil {
+			return nil, err
+		}
+	}
+	patches = append(patches, editorXMLPatch{0, len(header), nil}, editorXMLPatch{end, len(wrapped), nil})
+	return editorPatchXML(wrapped, patches), nil
+}
+
+// editorXMLNamespacePrefix 选择未被当前作用域及子树占用的命名空间前缀
+// 入参: node 节点, base 首选前缀
+// 返回: string 可用前缀
+func editorXMLNamespacePrefix(node *editorXML, base string) string {
+	used := make(map[string]bool)
+	collect := func(current *editorXML) {
+		for _, attr := range current.attrs {
+			if attr.Name.Space == "xmlns" {
+				used[attr.Name.Local] = true
+			}
+		}
+	}
+	for parent := node.parent; parent != nil; parent = parent.parent {
+		collect(parent)
+	}
+	var visit func(*editorXML)
+	visit = func(current *editorXML) {
+		collect(current)
+		for _, child := range current.children {
+			visit(child)
+		}
+	}
+	visit(node)
+	prefix := base
+	for index := 1; used[prefix]; index++ {
+		prefix = base + strconv.Itoa(index)
+	}
+	return prefix
+}
+
 // child 查找OFD直接子节点
 // 入参: name 节点名称
 // 返回: *editorXML 节点，不存在时为nil
@@ -1047,4 +1713,73 @@ func (r *editorXMLReader) Read(p []byte) (int, error) {
 	n := copy(p, r.data[r.offset:])
 	r.offset += n
 	return n, nil
+}
+
+// matchesOFD 匹配OFD节点，兼容与父节点一致的未知命名空间
+// 入参: name 节点名称
+// 返回: bool 是否匹配
+func (n *editorXML) matchesOFD(name string) bool {
+	if n.name.Local != name {
+		return false
+	}
+	if n.parent == nil {
+		return classifyOFDNamespace(n.name.Space) != ofdXMLUnknown
+	}
+	return ofdXMLChild(n.parent.name, n.name)
+}
+
+// hasOFDPrefixBinding 检查当前作用域是否已将ofd前缀绑定至目标命名空间
+// 入参: space 目标命名空间
+// 返回: bool 是否可直接复用父级ofd前缀声明
+func (n *editorXML) hasOFDPrefixBinding(space string) bool {
+	if n == nil || space == "" {
+		return false
+	}
+	start := n
+	if n.parent != nil {
+		for _, attr := range n.attrs {
+			if attr.Name.Space == "xmlns" && attr.Name.Local == "ofd" && attr.Value != space {
+				return false
+			}
+		}
+		start = n.parent
+	}
+	for cur := start; cur != nil; cur = cur.parent {
+		for _, attr := range cur.attrs {
+			if attr.Name.Space == "xmlns" && attr.Name.Local == "ofd" {
+				return attr.Value == space
+			}
+		}
+	}
+	return false
+}
+
+// textXML 按所在节点的命名空间编码文本节点
+// 入参: name 节点名称, value 文本
+// 返回: []byte XML片段
+func (n *editorXML) textXML(name, value string) []byte {
+	var content bytes.Buffer
+	_ = xml.EscapeText(&content, []byte(value))
+	data, _ := n.containerXML(name, nil, content.Bytes())
+	return data
+}
+
+// containerXML 按所在节点的命名空间封装子节点，不改写子节点原文
+// 入参: name 节点名称, attrs 属性, content 子节点XML
+// 返回: []byte XML片段, error 编码错误
+func (n *editorXML) containerXML(name string, attrs ofdAttrs, content []byte) ([]byte, error) {
+	var output bytes.Buffer
+	if n.name.Space == "" {
+		attrs = append(attrs, xml.Attr{Name: xml.Name{Local: "xmlns"}, Value: ""})
+	} else {
+		name = "ofd:" + name
+		if !n.hasOFDPrefixBinding(n.name.Space) {
+			attrs.add("xmlns:ofd", n.name.Space)
+		}
+	}
+	value := struct {
+		Content []byte `xml:",innerxml"`
+	}{content}
+	err := xml.NewEncoder(&output).EncodeElement(value, xml.StartElement{Name: xml.Name{Local: name}, Attr: attrs})
+	return output.Bytes(), err
 }

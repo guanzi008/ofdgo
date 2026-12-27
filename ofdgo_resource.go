@@ -15,6 +15,7 @@
 package ofdgo
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/xml"
@@ -23,8 +24,131 @@ import (
 	"maps"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 )
+
+// Res 资源文件结构
+type Res struct {
+	XMLName               xml.Name              `xml:"Res"`
+	BaseLoc               string                `xml:"BaseLoc,attr"`
+	ColorSpaces           ColorSpaces           `xml:"ColorSpaces"`
+	Fonts                 Fonts                 `xml:"Fonts"`
+	MultiMedias           MultiMedias           `xml:"MultiMedias"`
+	DrawParams            DrawParams            `xml:"DrawParams"`
+	CompositeGraphicUnits CompositeGraphicUnits `xml:"CompositeGraphicUnits"`
+}
+
+// ColorSpaces 颜色空间集合
+type ColorSpaces struct {
+	ColorSpace []ColorSpace `xml:"ColorSpace"`
+}
+
+// ColorSpace 颜色空间定义
+type ColorSpace struct {
+	ID               string   `xml:"ID,attr"`
+	Type             string   `xml:"Type,attr"`
+	BitsPerComponent int      `xml:"BitsPerComponent,attr"`
+	Profile          string   `xml:"Profile,attr,omitempty"`
+	Palette          []string `xml:"Palette>CV"`
+	profile          *colorProfile
+	bitsSet          bool
+}
+
+// Fonts 字体集合
+type Fonts struct {
+	Font []Font `xml:"Font"`
+}
+
+// Font 字体定义
+type Font struct {
+	ID         string `xml:"ID,attr"`
+	FontName   string `xml:"FontName,attr"`
+	FamilyName string `xml:"FamilyName,attr"`
+	Charset    string `xml:"Charset,attr"`
+	Italic     bool   `xml:"Italic,attr"`
+	Bold       bool   `xml:"Bold,attr"`
+	Serif      bool   `xml:"Serif,attr"`
+	FixedWidth bool   `xml:"FixedWidth,attr"`
+	FontFile   string `xml:"FontFile"`
+}
+
+// MultiMedias 多媒体集合
+type MultiMedias struct {
+	MultiMedia []MultiMedia `xml:"MultiMedia"`
+}
+
+// MultiMedia 多媒体定义
+type MultiMedia struct {
+	ID        string `xml:"ID,attr"`
+	Type      string `xml:"Type,attr"`
+	Format    string `xml:"Format,attr"`
+	MediaFile string `xml:"MediaFile"`
+}
+
+// DrawParams 绘制参数集合
+type DrawParams struct {
+	DrawParam []DrawParam `xml:"DrawParam"`
+}
+
+// DrawParam 绘制参数
+// Cap为端点样式，Join为转角样式，MiterLimit为尖角截断值，DashPattern为虚线间隔序列
+// MiterLimitSet为true时，零截断值覆盖继承值，否则零值表示未指定
+type DrawParam struct {
+	ID             string       `xml:"ID,attr"`
+	Relative       string       `xml:"Relative,attr"`
+	LineWidth      float64      `xml:"LineWidth,attr"`
+	Join           string       `xml:"Join,attr"`
+	Cap            string       `xml:"Cap,attr"`
+	DashOffset     *float64     `xml:"DashOffset,attr"`
+	DashPattern    string       `xml:"DashPattern,attr"`
+	MiterLimit     float64      `xml:"MiterLimit,attr"`
+	FillColor      *FillColor   `xml:"FillColor"`
+	StrokeColor    *StrokeColor `xml:"StrokeColor"`
+	LineWidthSet   bool         `xml:"-"`
+	MiterLimitSet  bool         `xml:"-"`
+	DashPatternSet bool         `xml:"-"`
+}
+
+// CompositeGraphicUnits 复合图元集合
+type CompositeGraphicUnits struct {
+	CompositeGraphicUnit []CompositeGraphicUnit `xml:"CompositeGraphicUnit"`
+}
+
+// CompositeGraphicUnit 复合图元资源定义
+type CompositeGraphicUnit struct {
+	ID              string            `xml:"ID,attr"`
+	Width           float64           `xml:"Width,attr"`
+	Height          float64           `xml:"Height,attr"`
+	Thumbnail       string            `xml:"Thumbnail"`
+	Substitution    string            `xml:"Substitution"`
+	Objects         []GraphicObject   `xml:"-"`
+	TextObject      []TextObject      `xml:"TextObject"`
+	PathObject      []PathObject      `xml:"PathObject"`
+	ImageObject     []ImageObject     `xml:"ImageObject"`
+	CompositeObject []CompositeObject `xml:"CompositeObject"`
+	PageBlock       []PageBlock       `xml:"PageBlock"`
+	extentSet       bool
+}
+
+// resourceIndex 提供原始标识与标准十进制标识的常数时间查找索引
+type resourceIndex[T comparable] struct {
+	exact     map[string]T
+	canonical map[string]T
+	ambiguous map[string]bool
+}
+
+// parsedRes 保存单个资源描述文件的局部解析结果与常数时间索引
+type parsedRes struct {
+	path        string
+	colorSpaces resourceIndex[*ColorSpace]
+	medias      resourceIndex[MultiMedia]
+	resPaths    resourceIndex[string]
+	fonts       resourceIndex[*Font]
+	drawParams  resourceIndex[*DrawParam]
+	composites  resourceIndex[*CompositeGraphicUnit]
+}
 
 // ResourceInfo 描述当前文档及所选版本的资源，Size为文件字节数
 // Kind为Font、Image、Audio、Video、Attachment、ColorSpace或DrawParam
@@ -100,10 +224,692 @@ type rawResourceRef struct {
 	value string
 }
 
-// scanResourcePage 流式收集常规页面引用与PageRes声明，特殊结构回退到完整节点扫描
-// 入参: ctx 取消上下文, file 页面原文, pages 文件页码, declaredPageRes 页面局部资源声明, rawRefs 原始引用列表
-// 返回: bool 是否已处理, bool 引用是否不安全, []string 依赖路径, error 解析或取消错误
-func scanResourcePage(ctx context.Context, file *editorFontXML, pages map[string]int, declaredPageRes map[string][]string, rawRefs *[]rawResourceRef) (bool, bool, []string, error) {
+// resourceListStore 在只读阅读器及Fork间并发共享资源摘要与Singleflight加载状态
+type resourceListStore struct {
+	mu         sync.Mutex
+	ready      bool
+	ignoreCase bool
+	items      []ResourceInfo
+	loading    chan struct{}
+}
+
+// resourcePageFastFrame 保存字节级页面资源扫描的轻量化元素栈帧
+type resourcePageFastFrame struct {
+	prefix    []byte
+	local     []byte
+	object    string
+	role      string
+	link      bool
+	textStart int
+}
+
+// resourcePageAttrRef 暂存单标签内尚未绑定对象标识的原始引用属性
+type resourcePageAttrRef struct {
+	role []byte
+	val  []byte
+}
+
+// cloneResourceIndexPtr 按指针映射深拷贝指针型资源索引表
+// 入参: idx 源索引, memo 指针映射表, copyFn 单项深拷贝函数
+// 返回: *resourceIndex[*T] 独立索引副本
+func cloneResourceIndexPtr[T any](idx *resourceIndex[*T], memo map[*T]*T, copyFn func(*T) *T) *resourceIndex[*T] {
+	if idx == nil {
+		return &resourceIndex[*T]{}
+	}
+	mapPtr := func(src *T) *T {
+		if src == nil {
+			return nil
+		}
+		if dst, ok := memo[src]; ok {
+			return dst
+		}
+		dst := copyFn(src)
+		memo[src] = dst
+		return dst
+	}
+	out := &resourceIndex[*T]{}
+	if len(idx.exact) != 0 {
+		out.exact = make(map[string]*T, len(idx.exact))
+		for k, v := range idx.exact {
+			out.exact[k] = mapPtr(v)
+		}
+	}
+	if len(idx.canonical) != 0 {
+		out.canonical = make(map[string]*T, len(idx.canonical))
+		for k, v := range idx.canonical {
+			out.canonical[k] = mapPtr(v)
+		}
+	}
+	if len(idx.ambiguous) != 0 {
+		out.ambiguous = maps.Clone(idx.ambiguous)
+	}
+	return out
+}
+
+// cloneResourceMapPtr 按指针映射深拷贝指针型资源字典
+// 入参: values 源字典, memo 指针映射表, copyFn 单项深拷贝函数
+// 返回: map[string]*T 独立字典副本
+func cloneResourceMapPtr[T any](values map[string]*T, memo map[*T]*T, copyFn func(*T) *T) map[string]*T {
+	if values == nil {
+		return nil
+	}
+	out := make(map[string]*T, len(values))
+	for k, v := range values {
+		if v == nil {
+			out[k] = nil
+			continue
+		}
+		dst, ok := memo[v]
+		if !ok {
+			dst = copyFn(v)
+			memo[v] = dst
+		}
+		out[k] = dst
+	}
+	return out
+}
+
+// cloneColorSpacePtr 深拷贝颜色空间定义及调色板切片
+// 入参: cs 原颜色空间
+// 返回: *ColorSpace 独立颜色空间副本
+func cloneColorSpacePtr(cs *ColorSpace) *ColorSpace {
+	cloned := *cs
+	cloned.Palette = slices.Clone(cs.Palette)
+	return &cloned
+}
+
+// cloneFontPtr 深拷贝字体声明定义
+// 入参: f 原字体定义
+// 返回: *Font 独立字体副本
+func cloneFontPtr(f *Font) *Font {
+	cloned := *f
+	return &cloned
+}
+
+// cloneDrawParamPtr 零反射深拷贝绘制参数定义及嵌套颜色结构
+// 入参: dp 原绘制参数
+// 返回: *DrawParam 独立绘制参数副本
+func cloneDrawParamPtr(dp *DrawParam) *DrawParam {
+	return copyEditorDrawParamPtr(dp)
+}
+
+// cloneCompositeUnitPtr 深拷贝复合图元定义及成员切片
+// 入参: cgu 原复合图元
+// 返回: *CompositeGraphicUnit 独立复合图元副本
+func cloneCompositeUnitPtr(cgu *CompositeGraphicUnit) *CompositeGraphicUnit {
+	cloned := copyEditorCompositeGraphicUnit(*cgu)
+	return &cloned
+}
+
+// sameResourceID 判断资源标识是否相同，数字标识按数值比较
+// 入参: first 第一个标识, second 第二个标识
+// 返回: bool 是否相同
+func sameResourceID(first, second string) bool {
+	if first == second {
+		return true
+	}
+	id := editorResourceID(first)
+	return id != "" && id == editorResourceID(second)
+}
+
+// resourceValue 优先查找原标识与标准十进制标识，回退时检查别名冲突
+// 入参: values 已加载资源, id 标识文本
+// 返回: T 资源值, bool 是否存在唯一结果
+func resourceValue[T comparable](values map[string]T, id string) (T, bool) {
+	if value, ok := values[id]; ok {
+		return value, true
+	}
+	var value T
+	key := editorResourceID(id)
+	if key == "" {
+		return value, false
+	}
+	if value, ok := values[key]; ok {
+		return value, true
+	}
+	found := false
+	for alias, candidate := range values {
+		if len(alias) == 0 || alias[0] != '0' || editorResourceID(alias) != key {
+			continue
+		}
+		if found && value != candidate {
+			var zero T
+			return zero, false
+		}
+		value, found = candidate, true
+	}
+	return value, found
+}
+
+// scanResourcePageResult 流式收集常规页面引用与PageRes声明，优先使用零反射字节快扫并在特殊结构时回退标准XML解码
+// 入参: ctx 取消上下文, file 页面原文, pages 文件页码
+// 返回: editorStreamResult 无副作用单页扫描结果, error 解析或取消错误
+func scanResourcePageResult(ctx context.Context, file *editorFontXML, pages map[string]int) (editorStreamResult, error) {
+	if res, ok := scanResourcePageFast(ctx, file, pages); ok {
+		return res, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return editorStreamResult{handled: true}, err
+	}
+	return scanResourcePageSlow(ctx, file, pages)
+}
+
+// scanResourcePageFast 零反射字节级扫描常规页面的资源引用与PageRes声明，遇特殊结构或语法歧义返回false回退标准解码
+// 入参: ctx 取消上下文, file 页面原文, pages 文件页码
+// 返回: editorStreamResult 单页扫描结果, bool 是否完成快速扫描
+func scanResourcePageFast(ctx context.Context, file *editorFontXML, pages map[string]int) (editorStreamResult, bool) {
+	data := file.data
+	n := len(data)
+	i := 0
+	if n >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf {
+		i = 3
+	}
+	cleanName := cleanPackagePath(file.name)
+	page, exists := pages[cleanName]
+	if !exists {
+		page = -1
+	}
+	var stackBuf [32]resourcePageFastFrame
+	stack := stackBuf[:0]
+	var prefixBuf [4][]byte
+	prefixes := prefixBuf[:0]
+	var links []string
+	var localPageRes []string
+	var localRefs []rawResourceRef
+	var lastObjBytes []byte
+	var lastObjStr string
+	var lastValBytes []byte
+	var lastValStr string
+	seen, unsafe := false, false
+	tagCount := 0
+	hasPrefix := func(p []byte) bool {
+		for _, item := range prefixes {
+			if bytes.Equal(item, p) {
+				return true
+			}
+		}
+		return false
+	}
+	add := func(role, value, object, elem string) {
+		if value != "" {
+			localRefs = append(localRefs, rawResourceRef{
+				ref:   ResourceReference{File: file.name, PageIndex: page, Object: object, Role: role},
+				elem:  elem,
+				value: value,
+			})
+		}
+	}
+	for i < n {
+		rel := bytes.IndexByte(data[i:], '<')
+		if rel < 0 {
+			if len(stack) == 0 && bytes.IndexFunc(data[i:], func(c rune) bool { return c != ' ' && c != '\t' && c != '\r' && c != '\n' }) >= 0 {
+				return editorStreamResult{}, false
+			}
+			break
+		}
+		if len(stack) == 0 && rel > 0 {
+			for k := i; k < i+rel; k++ {
+				if !isXMLByteSpace(data[k]) {
+					return editorStreamResult{}, false
+				}
+			}
+		}
+		i += rel
+		if i+1 >= n {
+			return editorStreamResult{}, false
+		}
+		next := data[i+1]
+		if next == '?' {
+			end := bytes.Index(data[i+2:], []byte("?>"))
+			if end < 0 {
+				return editorStreamResult{}, false
+			}
+			i += 2 + end + 2
+			continue
+		}
+		if next == '!' {
+			if i+4 <= n && data[i+2] == '-' && data[i+3] == '-' {
+				end := bytes.Index(data[i+4:], []byte("-->"))
+				if end < 0 {
+					return editorStreamResult{}, false
+				}
+				i += 4 + end + 3
+				continue
+			}
+			if i+9 <= n && bytes.Equal(data[i+2:i+9], []byte("[CDATA[")) {
+				end := bytes.Index(data[i+9:], []byte("]]>"))
+				if end < 0 {
+					return editorStreamResult{}, false
+				}
+				i += 9 + end + 3
+				continue
+			}
+			return editorStreamResult{}, false
+		}
+		tagCount++
+		if tagCount&255 == 0 && ctx.Err() != nil {
+			return editorStreamResult{}, false
+		}
+		if next == '/' {
+			closeStart := i
+			nameStart := i + 2
+			pos := nameStart
+			for pos < n && !isXMLByteSpace(data[pos]) && data[pos] != '>' && data[pos] != '/' {
+				pos++
+			}
+			name := data[nameStart:pos]
+			for pos < n && isXMLByteSpace(data[pos]) {
+				pos++
+			}
+			if pos >= n || data[pos] != '>' || len(stack) == 0 {
+				return editorStreamResult{}, false
+			}
+			prefix, local, ok := splitXMLByteName(name)
+			top := stack[len(stack)-1]
+			if !ok || !bytes.Equal(prefix, top.prefix) || !bytes.Equal(local, top.local) {
+				return editorStreamResult{}, false
+			}
+			stack = stack[:len(stack)-1]
+			if top.role != "" || top.link {
+				rawText := data[top.textStart:closeStart]
+				if bytes.IndexByte(rawText, '&') >= 0 || bytes.IndexByte(rawText, '<') >= 0 {
+					return editorStreamResult{}, false
+				}
+				value := strings.TrimSpace(string(rawText))
+				if top.role != "" {
+					add(top.role, value, top.object, string(top.local))
+				}
+				if top.link && value != "" {
+					resolved := resolveResourcePath(file.name, "", value)
+					links = append(links, resolved)
+					if bytes.Equal(top.local, []byte("PageRes")) && len(stack) == 1 && bytes.Equal(stack[0].local, []byte("Page")) {
+						localPageRes = append(localPageRes, cleanPackagePath(resolved))
+					}
+				}
+			}
+			i = pos + 1
+			continue
+		}
+		nameStart := i + 1
+		pos := nameStart
+		for pos < n && !isXMLByteSpace(data[pos]) && data[pos] != '>' && data[pos] != '/' {
+			pos++
+		}
+		if pos == nameStart || pos >= n {
+			return editorStreamResult{}, false
+		}
+		prefix, local, ok := splitXMLByteName(data[nameStart:pos])
+		if !ok {
+			return editorStreamResult{}, false
+		}
+		depth := len(stack)
+		isRoot := depth == 0
+		if isRoot {
+			if seen || !bytes.Equal(local, []byte("Page")) {
+				return editorStreamResult{}, false
+			}
+			seen = true
+		}
+		if isResourcePageExcludedElem(local) {
+			return editorStreamResult{}, false
+		}
+		var parentLocal []byte
+		object := ""
+		if depth != 0 {
+			outer := stack[depth-1]
+			if outer.role != "" || outer.link {
+				return editorStreamResult{}, false
+			}
+			object, parentLocal = outer.object, outer.local
+		}
+		isGraphicObj := bytes.Equal(local, []byte("TextObject")) || bytes.Equal(local, []byte("PathObject")) || bytes.Equal(local, []byte("ImageObject")) || bytes.Equal(local, []byte("CompositeObject"))
+		isTextCheck := bytes.Equal(local, []byte("TextObject")) || bytes.Equal(local, []byte("Text")) && bytes.Equal(parentLocal, []byte("Area"))
+		wantsBaseLoc := bytes.Equal(local, []byte("Page")) || bytes.Equal(local, []byte("TemplatePage")) || bytes.Equal(local, []byte("CompositeGraphicUnit"))
+		wantsLink := bytes.Equal(local, []byte("DrawParam"))
+		var objIDBytes []byte
+		var fontBytes []byte
+		var linkBytes []byte
+		var pendingBuf [8]resourcePageAttrRef
+		pending := pendingBuf[:0]
+		selfClose := false
+		for {
+			for pos < n && isXMLByteSpace(data[pos]) {
+				pos++
+			}
+			if pos >= n {
+				return editorStreamResult{}, false
+			}
+			if data[pos] == '>' {
+				pos++
+				break
+			}
+			if data[pos] == '/' {
+				if pos+1 >= n || data[pos+1] != '>' {
+					return editorStreamResult{}, false
+				}
+				selfClose = true
+				pos += 2
+				break
+			}
+			attrStart := pos
+			for pos < n && !isXMLByteSpace(data[pos]) && data[pos] != '=' && data[pos] != '>' && data[pos] != '/' {
+				pos++
+			}
+			attrName := data[attrStart:pos]
+			if len(attrName) == 0 {
+				return editorStreamResult{}, false
+			}
+			for pos < n && isXMLByteSpace(data[pos]) {
+				pos++
+			}
+			if pos >= n || data[pos] != '=' {
+				return editorStreamResult{}, false
+			}
+			pos++
+			for pos < n && isXMLByteSpace(data[pos]) {
+				pos++
+			}
+			if pos >= n || (data[pos] != '"' && data[pos] != '\'') {
+				return editorStreamResult{}, false
+			}
+			quote := data[pos]
+			pos++
+			valStart := pos
+			valEnd := bytes.IndexByte(data[valStart:], quote)
+			if valEnd < 0 {
+				return editorStreamResult{}, false
+			}
+			attrVal := data[valStart : valStart+valEnd]
+			pos = valStart + valEnd + 1
+			if bytes.Equal(attrName, []byte("xmlns")) {
+				if !isRoot || hasXMLSpecialAttrByte(attrVal) || classifyOFDNamespace(string(attrVal)) == ofdXMLUnknown {
+					return editorStreamResult{}, false
+				}
+				continue
+			}
+			if colon := bytes.IndexByte(attrName, ':'); colon >= 0 {
+				attrPrefix := attrName[:colon]
+				if bytes.Equal(attrPrefix, []byte("xmlns")) {
+					if !isRoot || hasXMLSpecialAttrByte(attrVal) || classifyOFDNamespace(string(attrVal)) == ofdXMLUnknown {
+						return editorStreamResult{}, false
+					}
+					p := attrName[colon+1:]
+					if len(p) == 0 || bytes.IndexByte(p, ':') >= 0 {
+						return editorStreamResult{}, false
+					}
+					if !hasPrefix(p) {
+						if len(prefixes) >= len(prefixBuf) {
+							return editorStreamResult{}, false
+						}
+						prefixes = append(prefixes, p)
+					}
+					continue
+				}
+				if bytes.Equal(attrPrefix, []byte("xml")) {
+					continue
+				}
+				return editorStreamResult{}, false
+			}
+			if isGraphicObj && bytes.Equal(attrName, []byte("ID")) {
+				if hasXMLSpecialAttrByte(attrVal) {
+					return editorStreamResult{}, false
+				}
+				objIDBytes = attrVal
+			}
+			if isTextCheck && bytes.Equal(attrName, []byte("Font")) {
+				if hasXMLSpecialAttrByte(attrVal) {
+					return editorStreamResult{}, false
+				}
+				fontBytes = attrVal
+			}
+			if isResourceRefIDAttrBytes(attrName) {
+				if hasXMLSpecialAttrByte(attrVal) {
+					return editorStreamResult{}, false
+				}
+				if len(attrVal) != 0 {
+					pending = append(pending, resourcePageAttrRef{role: attrName, val: attrVal})
+				}
+			}
+			if wantsBaseLoc && bytes.Equal(attrName, []byte("BaseLoc")) || wantsLink && bytes.Equal(attrName, []byte("Link")) {
+				if hasXMLSpecialAttrByte(attrVal) {
+					return editorStreamResult{}, false
+				}
+				linkBytes = attrVal
+			}
+		}
+		if len(prefix) != 0 && !hasPrefix(prefix) {
+			return editorStreamResult{}, false
+		}
+		if isGraphicObj {
+			if len(objIDBytes) != 0 {
+				if bytes.Equal(objIDBytes, lastObjBytes) {
+					object = lastObjStr
+				} else {
+					lastObjBytes = objIDBytes
+					lastObjStr = string(objIDBytes)
+					object = lastObjStr
+				}
+			} else {
+				object = ""
+			}
+		}
+		if isTextCheck && !unsafe {
+			if len(fontBytes) == 0 || editorResourceIDBytes(fontBytes) == "" {
+				unsafe = true
+			}
+		}
+		if len(pending) != 0 {
+			elemName := resourceFastElemName(local)
+			for _, ref := range pending {
+				var val string
+				if bytes.Equal(ref.val, lastValBytes) {
+					val = lastValStr
+				} else {
+					lastValBytes = ref.val
+					lastValStr = string(ref.val)
+					val = lastValStr
+				}
+				add(resourceRefIDAttrName(ref.role), val, object, elemName)
+			}
+		}
+		if len(linkBytes) != 0 {
+			links = append(links, resolveResourcePath(file.name, "", string(linkBytes)))
+		}
+		role := ""
+		if bytes.Equal(local, []byte("Thumbnail")) || bytes.Equal(local, []byte("Substitution")) || bytes.Equal(local, []byte("DefaultCS")) {
+			role = string(local)
+		}
+		isLinkElem := bytes.Equal(local, []byte("PublicRes")) || bytes.Equal(local, []byte("DocumentRes")) || bytes.Equal(local, []byte("PageRes"))
+		if !selfClose {
+			stack = append(stack, resourcePageFastFrame{
+				prefix:    prefix,
+				local:     local,
+				object:    object,
+				role:      role,
+				link:      isLinkElem,
+				textStart: pos,
+			})
+		}
+		i = pos
+	}
+	if !seen || len(stack) != 0 {
+		return editorStreamResult{}, false
+	}
+	return editorStreamResult{
+		handled:      true,
+		unsafe:       unsafe,
+		links:        links,
+		cleanName:    cleanName,
+		localPageRes: localPageRes,
+		localRefs:    localRefs,
+	}, true
+}
+
+// isResourcePageExcludedElem 判断元素是否为需交由完整XML节点扫描的特殊容器
+// 入参: local 元素本地名字节切片
+// 返回: bool 是否应回退完整扫描
+func isResourcePageExcludedElem(local []byte) bool {
+	switch len(local) {
+	case 4:
+		return bytes.Equal(local, []byte("Data"))
+	case 9:
+		return bytes.Equal(local, []byte("PageAnnot"))
+	case 10:
+		return bytes.Equal(local, []byte("Signatures")) || bytes.Equal(local, []byte("CustomTags")) || bytes.Equal(local, []byte("Extensions")) || bytes.Equal(local, []byte("ExtendData"))
+	case 11:
+		return bytes.Equal(local, []byte("Annotations")) || bytes.Equal(local, []byte("Attachments"))
+	default:
+		return false
+	}
+}
+
+// isResourceRefIDAttrBytes 零分配判断属性名是否为标准资源标识引用或AttachID
+// 入参: name 无命名空间属性名字节切片
+// 返回: bool 是否为资源标识引用属性
+func isResourceRefIDAttrBytes(name []byte) bool {
+	return resourceRefIDAttrName(name) != ""
+}
+
+// resourceRefIDAttrName 将标准资源标识引用属性字节映射为编译期常量字符串以消除堆分配
+// 入参: name 无命名空间属性名字节切片
+// 返回: string 对应常量属性名，非引用属性时为空
+func resourceRefIDAttrName(name []byte) string {
+	switch len(name) {
+	case 4:
+		if bytes.Equal(name, []byte("Font")) {
+			return "Font"
+		}
+	case 5:
+		if bytes.Equal(name, []byte("RefId")) {
+			return "RefId"
+		}
+	case 6:
+		if bytes.Equal(name, []byte("PageID")) {
+			return "PageID"
+		}
+	case 7:
+		if bytes.Equal(name, []byte("PageRef")) {
+			return "PageRef"
+		}
+	case 8:
+		if bytes.Equal(name, []byte("Relative")) {
+			return "Relative"
+		}
+		if bytes.Equal(name, []byte("AttachID")) {
+			return "AttachID"
+		}
+	case 9:
+		if bytes.Equal(name, []byte("DrawParam")) {
+			return "DrawParam"
+		}
+		if bytes.Equal(name, []byte("ImageMask")) {
+			return "ImageMask"
+		}
+		if bytes.Equal(name, []byte("DefaultCS")) {
+			return "DefaultCS"
+		}
+		if bytes.Equal(name, []byte("Thumbnail")) {
+			return "Thumbnail"
+		}
+	case 10:
+		if bytes.Equal(name, []byte("ResourceID")) {
+			return "ResourceID"
+		}
+		if bytes.Equal(name, []byte("ColorSpace")) {
+			return "ColorSpace"
+		}
+		if bytes.Equal(name, []byte("TemplateID")) {
+			return "TemplateID"
+		}
+	case 12:
+		if bytes.Equal(name, []byte("Substitution")) {
+			return "Substitution"
+		}
+	}
+	return ""
+}
+
+// resourceFastElemName 将页面高频元素本地名字节映射为编译期常量字符串，非常规元素按需转换
+// 入参: local 元素本地名字节切片
+// 返回: string 元素本地名
+func resourceFastElemName(local []byte) string {
+	switch len(local) {
+	case 4:
+		if bytes.Equal(local, []byte("Text")) {
+			return "Text"
+		}
+	case 5:
+		if bytes.Equal(local, []byte("Layer")) {
+			return "Layer"
+		}
+	case 8:
+		if bytes.Equal(local, []byte("Template")) {
+			return "Template"
+		}
+	case 9:
+		if bytes.Equal(local, []byte("FillColor")) {
+			return "FillColor"
+		}
+	case 10:
+		if bytes.Equal(local, []byte("TextObject")) {
+			return "TextObject"
+		}
+		if bytes.Equal(local, []byte("PathObject")) {
+			return "PathObject"
+		}
+	case 11:
+		if bytes.Equal(local, []byte("ImageObject")) {
+			return "ImageObject"
+		}
+		if bytes.Equal(local, []byte("StrokeColor")) {
+			return "StrokeColor"
+		}
+		if bytes.Equal(local, []byte("BorderColor")) {
+			return "BorderColor"
+		}
+	case 15:
+		if bytes.Equal(local, []byte("CompositeObject")) {
+			return "CompositeObject"
+		}
+	}
+	return string(local)
+}
+
+// editorResourceIDBytes 零分配校验非空正十进制ST_ID字节，非法时返回空字符串
+// 入参: raw 原始标识字节切片
+// 返回: string 规范化十进制标识
+func editorResourceIDBytes(raw []byte) string {
+	start, end := 0, len(raw)
+	for start < end && isXMLByteSpace(raw[start]) {
+		start++
+	}
+	for end > start && isXMLByteSpace(raw[end-1]) {
+		end--
+	}
+	if start == end {
+		return ""
+	}
+	var value uint64
+	for i := start; i < end; i++ {
+		c := raw[i]
+		if c < '0' || c > '9' {
+			return ""
+		}
+		value = value*10 + uint64(c-'0')
+		if value > 0xffffffff {
+			return ""
+		}
+	}
+	if value == 0 {
+		return ""
+	}
+	return "1"
+}
+
+// scanResourcePageSlow 使用标准XML解码器流式收集页面引用与PageRes声明，供特殊结构或语法校验回退
+// 入参: ctx 取消上下文, file 页面原文, pages 文件页码
+// 返回: editorStreamResult 无副作用单页扫描结果, error 解析或取消错误
+func scanResourcePageSlow(ctx context.Context, file *editorFontXML, pages map[string]int) (editorStreamResult, error) {
 	d := xml.NewDecoder(&editorXMLReader{data: file.data, ctx: ctx})
 	var stack []resourcePageFrame
 	var links []string
@@ -126,40 +932,43 @@ func scanResourcePage(ctx context.Context, file *editorFontXML, pages map[string
 	}
 	for {
 		if err := ctx.Err(); err != nil {
-			return true, false, nil, err
+			return editorStreamResult{handled: true}, err
 		}
 		start := int(d.InputOffset())
 		token, err := d.Token()
 		if err == io.EOF {
 			if !seen {
-				return false, false, nil, nil
+				return editorStreamResult{}, nil
 			}
-			if len(localPageRes) > 0 {
-				declaredPageRes[cleanName] = append(declaredPageRes[cleanName], localPageRes...)
-			}
-			*rawRefs = append(*rawRefs, localRefs...)
-			return true, unsafe, links, nil
+			return editorStreamResult{
+				handled:      true,
+				unsafe:       unsafe,
+				links:        links,
+				cleanName:    cleanName,
+				localPageRes: localPageRes,
+				localRefs:    localRefs,
+			}, nil
 		}
 		if err != nil {
-			return true, false, nil, err
+			return editorStreamResult{handled: true}, err
 		}
 		switch token := token.(type) {
 		case xml.StartElement:
 			if len(stack) == 0 {
 				if seen {
-					return true, false, nil, fmt.Errorf("multiple XML roots")
+					return editorStreamResult{handled: true}, fmt.Errorf("multiple XML roots")
 				}
 				if token.Name.Local != "Page" {
-					return false, false, nil, nil
+					return editorStreamResult{}, nil
 				}
 				seen = true
 			}
 			if classifyOFDNamespace(token.Name.Space) == ofdXMLUnknown || slices.Contains([]string{"Annotations", "PageAnnot", "Attachments", "Signatures", "CustomTags", "Extensions", "ExtendData", "Data"}, token.Name.Local) {
-				return false, false, nil, nil
+				return editorStreamResult{}, nil
 			}
 			for _, attr := range token.Attr {
 				if attr.Name.Space != "" && attr.Name.Space != "xmlns" && attr.Name.Space != XMLNamespace {
-					return false, false, nil, nil
+					return editorStreamResult{}, nil
 				}
 			}
 			frame := resourcePageFrame{name: token.Name.Local, start: start}
@@ -167,7 +976,7 @@ func scanResourcePage(ctx context.Context, file *editorFontXML, pages map[string
 			if len(stack) != 0 {
 				outer := stack[len(stack)-1]
 				if outer.role != "" || outer.link {
-					return false, false, nil, nil
+					return editorStreamResult{}, nil
 				}
 				frame.object, parent = outer.object, outer.name
 			}
@@ -351,6 +1160,242 @@ func resourceReferenceOwner(node *editorXML) string {
 	return id
 }
 
+// UnmarshalXML 解析资源文件，隔离外部命名空间的同名集合
+// 入参: d XML解码器, start 起始节点
+// 返回: error 解码错误
+func (res *Res) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	if start.Name.Local != "Res" {
+		return fmt.Errorf("expected Res element, got %s", start.Name.Local)
+	}
+	*res = Res{XMLName: start.Name, BaseLoc: attrValue(start, "BaseLoc")}
+	return decodeOFDChildren(d, start, func(d *xml.Decoder, node xml.StartElement) error {
+		var target any
+		switch node.Name.Local {
+		case "ColorSpaces":
+			target = &res.ColorSpaces
+		case "Fonts":
+			target = &res.Fonts
+		case "MultiMedias":
+			target = &res.MultiMedias
+		case "DrawParams":
+			target = &res.DrawParams
+		case "CompositeGraphicUnits":
+			target = &res.CompositeGraphicUnits
+		default:
+			return d.Skip()
+		}
+		return d.DecodeElement(target, &node)
+	})
+}
+
+// UnmarshalXML 解析颜色空间集合
+// 入参: d XML解码器, start 起始节点
+// 返回: error 解码错误
+func (spaces *ColorSpaces) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	return decodeOFDCollection(d, start, "ColorSpace", &spaces.ColorSpace)
+}
+
+// UnmarshalXML 解析颜色空间属性及调色板
+// 入参: d XML解码器, start 起始节点
+// 返回: error 解码错误
+func (space *ColorSpace) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	*space = ColorSpace{ID: attrValue(start, "ID"), Type: attrValue(start, "Type"), BitsPerComponent: 8, Profile: attrValue(start, "Profile")}
+	if value := strings.TrimSpace(attrValue(start, "BitsPerComponent")); value != "" {
+		bits, err := strconv.Atoi(value)
+		if err != nil {
+			return err
+		}
+		space.BitsPerComponent = bits
+		space.bitsSet = true
+	}
+	return decodeOFDChildren(d, start, func(d *xml.Decoder, node xml.StartElement) error {
+		if node.Name.Local == "Palette" {
+			return decodeOFDCollection(d, node, "CV", &space.Palette)
+		}
+		return d.Skip()
+	})
+}
+
+// UnmarshalXML 解析字体集合
+// 入参: d XML解码器, start 起始节点
+// 返回: error 解码错误
+func (fonts *Fonts) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	return decodeOFDCollection(d, start, "Font", &fonts.Font)
+}
+
+// UnmarshalXML 解析字体声明及内嵌字体路径
+// 入参: d XML解码器, start 起始节点
+// 返回: error 解码错误
+func (font *Font) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	charset := attrValue(start, "Charset")
+	if strings.TrimSpace(charset) == "" {
+		charset = "unicode"
+	}
+	*font = Font{ID: attrValue(start, "ID"), FontName: attrValue(start, "FontName"), FamilyName: attrValue(start, "FamilyName"), Charset: charset}
+	for _, attr := range start.Attr {
+		if attr.Name.Space != "" {
+			continue
+		}
+		var target *bool
+		switch attr.Name.Local {
+		case "Italic":
+			target = &font.Italic
+		case "Bold":
+			target = &font.Bold
+		case "Serif":
+			target = &font.Serif
+		case "FixedWidth":
+			target = &font.FixedWidth
+		}
+		if value := strings.TrimSpace(attr.Value); target != nil && value != "" {
+			flag, err := strconv.ParseBool(value)
+			if err != nil {
+				return err
+			}
+			*target = flag
+		}
+	}
+	return decodeOFDChildren(d, start, func(d *xml.Decoder, node xml.StartElement) error {
+		if node.Name.Local == "FontFile" {
+			return d.DecodeElement(&font.FontFile, &node)
+		}
+		return d.Skip()
+	})
+}
+
+// UnmarshalXML 解析多媒体集合
+// 入参: d XML解码器, start 起始节点
+// 返回: error 解码错误
+func (media *MultiMedias) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	return decodeOFDCollection(d, start, "MultiMedia", &media.MultiMedia)
+}
+
+// UnmarshalXML 解析多媒体声明及包内文件路径
+// 入参: d XML解码器, start 起始节点
+// 返回: error 解码错误
+func (media *MultiMedia) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	*media = MultiMedia{ID: attrValue(start, "ID"), Type: attrValue(start, "Type"), Format: attrValue(start, "Format")}
+	return decodeOFDChildren(d, start, func(d *xml.Decoder, node xml.StartElement) error {
+		if node.Name.Local == "MediaFile" {
+			return d.DecodeElement(&media.MediaFile, &node)
+		}
+		return d.Skip()
+	})
+}
+
+// UnmarshalXML 解析绘制参数集合
+// 入参: d XML解码器, start 起始节点
+// 返回: error 解码错误
+func (params *DrawParams) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	return decodeOFDCollection(d, start, "DrawParam", &params.DrawParam)
+}
+
+// UnmarshalXML 解析复合图元资源集合
+// 入参: d XML解码器, start 起始节点
+// 返回: error 解码错误
+func (units *CompositeGraphicUnits) UnmarshalXML(d *xml.Decoder, start xml.StartElement) error {
+	return decodeOFDCollection(d, start, "CompositeGraphicUnit", &units.CompositeGraphicUnit)
+}
+
+// put 写入资源项并同步维护无歧义十进制标准键
+// 入参: id 原始标识, value 资源值
+func (idx *resourceIndex[T]) put(id string, value T) {
+	if idx.exact == nil {
+		idx.exact = make(map[string]T)
+	}
+	idx.exact[id] = value
+	key := editorResourceID(id)
+	if key == "" {
+		return
+	}
+	if idx.ambiguous[key] {
+		return
+	}
+	if idx.canonical == nil {
+		idx.canonical = make(map[string]T)
+	}
+	if prev, exists := idx.canonical[key]; exists && prev != value {
+		delete(idx.canonical, key)
+		if idx.ambiguous == nil {
+			idx.ambiguous = make(map[string]bool)
+		}
+		idx.ambiguous[key] = true
+		return
+	}
+	idx.canonical[key] = value
+}
+
+// get 按原始标识或唯一标准十进制标识查找资源
+// 入参: id 待查标识
+// 返回: T 资源值, bool 是否命中
+func (idx *resourceIndex[T]) get(id string) (T, bool) {
+	var zero T
+	if idx == nil || id == "" {
+		return zero, false
+	}
+	if value, ok := idx.exact[id]; ok {
+		return value, true
+	}
+	key := editorResourceID(id)
+	if key == "" {
+		return zero, false
+	}
+	if value, ok := idx.exact[key]; ok {
+		return value, true
+	}
+	if idx.ambiguous[key] {
+		return zero, false
+	}
+	value, ok := idx.canonical[key]
+	return value, ok
+}
+
+// clone 复制资源索引表供派生阅读器独立扩展
+// 返回: *resourceIndex[T] 索引副本
+func (idx *resourceIndex[T]) clone() *resourceIndex[T] {
+	if idx == nil {
+		return &resourceIndex[T]{}
+	}
+	out := &resourceIndex[T]{}
+	if len(idx.exact) != 0 {
+		out.exact = make(map[string]T, len(idx.exact))
+		for k, v := range idx.exact {
+			out.exact[k] = v
+		}
+	}
+	if len(idx.canonical) != 0 {
+		out.canonical = make(map[string]T, len(idx.canonical))
+		for k, v := range idx.canonical {
+			out.canonical[k] = v
+		}
+	}
+	if len(idx.ambiguous) != 0 {
+		out.ambiguous = make(map[string]bool, len(idx.ambiguous))
+		for k, v := range idx.ambiguous {
+			out.ambiguous[k] = v
+		}
+	}
+	return out
+}
+
+// cloneWith 按共享指针映射表深拷贝局部资源表，保持同一阅读器内的指针等价关系
+// 入参: spaces 颜色空间映射, fonts 字体映射, drawParams 绘制参数映射, composites 复合图元映射
+// 返回: *parsedRes 独立局部资源表副本
+func (p *parsedRes) cloneWith(spaces map[*ColorSpace]*ColorSpace, fonts map[*Font]*Font, drawParams map[*DrawParam]*DrawParam, composites map[*CompositeGraphicUnit]*CompositeGraphicUnit) *parsedRes {
+	if p == nil {
+		return nil
+	}
+	return &parsedRes{
+		path:        p.path,
+		colorSpaces: *cloneResourceIndexPtr(&p.colorSpaces, spaces, cloneColorSpacePtr),
+		medias:      *p.medias.clone(),
+		resPaths:    *p.resPaths.clone(),
+		fonts:       *cloneResourceIndexPtr(&p.fonts, fonts, cloneFontPtr),
+		drawParams:  *cloneResourceIndexPtr(&p.drawParams, drawParams, cloneDrawParamPtr),
+		composites:  *cloneResourceIndexPtr(&p.composites, composites, cloneCompositeUnitPtr),
+	}
+}
+
 // Resources 列出当前文档及所选版本的资源，标记缺失文件，不读取二进制内容或执行媒体动作
 // 重复查询复用已完成的扫描，返回值及引用位置与阅读器相互独立
 // 入参: ctx 取消上下文
@@ -390,6 +1435,160 @@ func (r *Reader) ResourceSummaries(ctx context.Context) ([]ResourceSummary, erro
 		result[i].References = nil
 	}
 	return result, ctx.Err()
+}
+
+// DeclaredResourceSummaries 列出文档级声明资源与附件摘要而不扫描页面引用，已存在完整摘要缓存时直接复用
+// 入参: ctx 取消上下文
+// 返回: []ResourceSummary 文档级资源摘要, error 读取或取消错误
+func (r *Reader) DeclaredResourceSummaries(ctx context.Context) ([]ResourceSummary, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if r.resourceInfoCache != nil {
+		return r.ResourceSummaries(ctx)
+	}
+	if r.sharedResourceList != nil && r.liveState == nil && len(r.currentFiles()) == 0 && len(r.currentMemPages()) == 0 {
+		r.sharedResourceList.mu.Lock()
+		ready := r.sharedResourceList.ready && r.sharedResourceList.ignoreCase == r.compatibility.IgnorePathCase
+		cached := r.sharedResourceList.items
+		r.sharedResourceList.mu.Unlock()
+		if ready {
+			result := make([]ResourceSummary, len(cached))
+			for i, item := range cached {
+				result[i] = ResourceSummary{ResourceInfo: item, ReferenceCount: len(item.References)}
+				result[i].References = nil
+			}
+			return result, nil
+		}
+	}
+	doc, err := r.docStructureContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var resPaths []string
+	seenRes := make(map[string]bool, len(doc.CommonData.PublicRes)+len(doc.CommonData.DocumentRes))
+	for _, list := range [][]string{doc.CommonData.PublicRes, doc.CommonData.DocumentRes} {
+		for _, loc := range list {
+			full := cleanPackagePath(r.ResPath(loc))
+			if full == "" || full == "." || seenRes[full] {
+				continue
+			}
+			seenRes[full] = true
+			resPaths = append(resPaths, full)
+		}
+	}
+	slices.Sort(resPaths)
+	items := make([]ResourceSummary, 0, len(r.fontCache)+len(r.mediaCache)+len(r.colorSpaceCache)+len(r.drawParamCache))
+	fillMeta := func(item *ResourceInfo) {
+		if item.File != "" {
+			actual := r.resolvePackagePath(item.File)
+			files := r.currentFiles()
+			if data, ok := files[actual]; ok {
+				item.Size = uint64(len(data))
+			} else if size, ok := r.archiveUncompressedSize(actual); ok {
+				item.Size = size
+			} else if size, ok := r.encryptedSource().size(actual); ok {
+				item.Size = size
+			} else {
+				item.Missing = true
+			}
+		} else {
+			item.Missing = item.Kind != "Font" && item.Kind != "ColorSpace" && item.Kind != "DrawParam"
+		}
+	}
+	for _, resPath := range resPaths {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		parsed, parseErr := r.parseResFileContext(ctx, resPath)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		if parsed == nil {
+			continue
+		}
+		for _, id := range slices.Sorted(maps.Keys(parsed.colorSpaces.exact)) {
+			cs := parsed.colorSpaces.exact[id]
+			if cs == nil {
+				continue
+			}
+			item := ResourceInfo{Kind: "ColorSpace", ID: editorResourceID(cs.ID), Name: cs.Type}
+			if item.ID == "" {
+				continue
+			}
+			if profile := strings.TrimSpace(cs.Profile); profile != "" {
+				item.File = r.ResPath(profile)
+				item.Format = "ICC"
+			}
+			if item.Name == "" && item.File != "" {
+				item.Name = path.Base(item.File)
+			}
+			fillMeta(&item)
+			items = append(items, ResourceSummary{ResourceInfo: item})
+		}
+		for _, id := range slices.Sorted(maps.Keys(parsed.fonts.exact)) {
+			f := parsed.fonts.exact[id]
+			if f == nil {
+				continue
+			}
+			item := ResourceInfo{Kind: "Font", ID: editorResourceID(f.ID), Name: f.FontName}
+			if item.ID == "" {
+				continue
+			}
+			if f.FontFile != "" {
+				item.File = r.ResPath(f.FontFile)
+			}
+			if item.Name == "" && item.File != "" {
+				item.Name = path.Base(item.File)
+			}
+			fillMeta(&item)
+			items = append(items, ResourceSummary{ResourceInfo: item})
+		}
+		for _, id := range slices.Sorted(maps.Keys(parsed.medias.exact)) {
+			m := parsed.medias.exact[id]
+			if !slices.Contains([]string{"Image", "Audio", "Video"}, m.Type) {
+				continue
+			}
+			item := ResourceInfo{Kind: m.Type, ID: editorResourceID(m.ID), Format: m.Format}
+			if item.ID == "" {
+				continue
+			}
+			if m.MediaFile != "" {
+				item.File = r.ResPath(m.MediaFile)
+			}
+			if item.Name == "" && item.File != "" {
+				item.Name = path.Base(item.File)
+			}
+			fillMeta(&item)
+			items = append(items, ResourceSummary{ResourceInfo: item})
+		}
+		for _, id := range slices.Sorted(maps.Keys(parsed.drawParams.exact)) {
+			dp := parsed.drawParams.exact[id]
+			if dp == nil {
+				continue
+			}
+			normID := editorResourceID(dp.ID)
+			if normID == "" {
+				continue
+			}
+			item := ResourceInfo{Kind: "DrawParam", ID: normID, Name: "DrawParam " + normID}
+			fillMeta(&item)
+			items = append(items, ResourceSummary{ResourceInfo: item})
+		}
+	}
+	attachments, err := r.attachmentsContext(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	for _, att := range attachments {
+		item := ResourceInfo{Kind: "Attachment", ID: att.ID, Name: att.Name, Format: att.Format, File: r.ResPath(att.FileLoc)}
+		fillMeta(&item)
+		items = append(items, ResourceSummary{ResourceInfo: item})
+	}
+	return items, ctx.Err()
 }
 
 // ResourceReferences 分页读取当前文档及版本的资源引用，顺序与Resources一致
@@ -667,7 +1866,7 @@ func (r *Renderer) ResourceLocations(ctx context.Context, kind, id string, refer
 		if ref.PageIndex >= 0 && ref.PageIndex != page || !hasObjectWanted {
 			continue
 		}
-		content, err := r.reader.PageContentByIndexContext(ctx, page)
+		content, err := r.reader.readPageContentByIndexReadOnly(ctx, page, false)
 		if err != nil {
 			return nil, err
 		}
@@ -853,21 +2052,73 @@ func (c *resourceCatalog) resolveScopedDepNode(file, elem, role, rawValue string
 	return ""
 }
 
-// resourceList 缓存当前阅读视图的资源摘要，不保留扫描使用的XML树
+// resourceList 缓存当前阅读视图的资源摘要，支持只读Fork间并发共享与Singleflight合并，不保留扫描使用的XML树
 // 入参: ctx 取消上下文
 // 返回: []ResourceInfo 内部只读摘要, error 扫描或取消错误
 func (r *Reader) resourceList(ctx context.Context) ([]ResourceInfo, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if r.resourceInfoCache != nil {
 		return r.resourceInfoCache, nil
 	}
+	canShare := r.sharedResourceList != nil && r.liveState == nil && len(r.currentFiles()) == 0 && len(r.currentMemPages()) == 0
+	var store *resourceListStore
+	var loadingCh chan struct{}
+	if canShare {
+		store = r.sharedResourceList
+		for {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			store.mu.Lock()
+			if store.ready && store.ignoreCase == r.compatibility.IgnorePathCase {
+				cached := store.items
+				store.mu.Unlock()
+				r.resourceInfoCache = cached
+				return cached, nil
+			}
+			if store.loading != nil {
+				ch := store.loading
+				store.mu.Unlock()
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-ch:
+					continue
+				}
+			}
+			loadingCh = make(chan struct{})
+			store.loading = loadingCh
+			store.mu.Unlock()
+			break
+		}
+		defer func() {
+			if loadingCh != nil {
+				store.mu.Lock()
+				if store.loading == loadingCh {
+					store.loading = nil
+				}
+				store.mu.Unlock()
+				close(loadingCh)
+			}
+		}()
+	}
 	catalog, err := r.resourceCatalogMode(ctx, false)
 	if err != nil {
 		return nil, err
 	}
 	r.resourceInfoCache = catalog.items
+	if canShare && ctx.Err() == nil {
+		store.mu.Lock()
+		store.items = catalog.items
+		store.ignoreCase = r.compatibility.IgnorePathCase
+		store.ready = true
+		store.mu.Unlock()
+	}
 	return r.resourceInfoCache, nil
 }
 
@@ -1072,8 +2323,15 @@ func (r *Reader) resourceCatalogMode(ctx context.Context, retain bool) (*resourc
 			return nil
 		}
 		return visit(root, "")
-	}, retain, func(file *editorFontXML) (bool, bool, []string, error) {
-		return scanResourcePage(ctx, file, pages, declaredPageRes, &rawRefs)
+	}, retain, func(scanCtx context.Context, file *editorFontXML) (editorStreamResult, error) {
+		return scanResourcePageResult(scanCtx, file, pages)
+	}, func(res editorStreamResult) {
+		if len(res.localPageRes) > 0 {
+			declaredPageRes[res.cleanName] = append(declaredPageRes[res.cleanName], res.localPageRes...)
+		}
+		if len(res.localRefs) > 0 {
+			rawRefs = append(rawRefs, res.localRefs...)
+		}
 	})
 	if err != nil {
 		return nil, err
@@ -1180,6 +2438,7 @@ func (r *Reader) resourceCatalogMode(ctx context.Context, retain bool) (*resourc
 			itemRefs[idx] = append(itemRefs[idx], raw.ref)
 		}
 	}
+	files := r.currentFiles()
 	for i := range catalog.items {
 		item := &catalog.items[i]
 		item.Complete = !scan.unsafe
@@ -1189,10 +2448,10 @@ func (r *Reader) resourceCatalogMode(ctx context.Context, retain bool) (*resourc
 		})
 		if item.File != "" {
 			actual := r.resolvePackagePath(item.File)
-			if data, ok := r.files[actual]; ok {
+			if data, ok := files[actual]; ok {
 				item.Size = uint64(len(data))
-			} else if file, ok := r.packageFile(actual); ok {
-				item.Size = file.UncompressedSize64
+			} else if size, ok := r.archiveUncompressedSize(actual); ok {
+				item.Size = size
 			} else if size, ok := r.encryptedSource().size(actual); ok {
 				item.Size = size
 			} else {

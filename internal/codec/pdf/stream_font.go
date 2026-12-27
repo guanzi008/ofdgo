@@ -17,17 +17,19 @@ package pdf
 import (
 	"bytes"
 	"cmp"
-	"compress/zlib"
 	"context"
-	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
 	"math"
+	"math/bits"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"unicode/utf8"
 
+	"github.com/xiaoqidun/gfxgo"
 	basefont "github.com/xiaoqidun/ofdgo/internal/base/font"
 	"github.com/xiaoqidun/pdfgo"
 )
@@ -35,14 +37,22 @@ import (
 // cmapChunkLimit 为ISO 32000-1规定的ToUnicode CMap单段最大映射条数
 const cmapChunkLimit = 100
 
+// glyphCIDBlock 保存256个连续源GID到子集CID+1的无锁原子映射槽
+type glyphCIDBlock [256]atomic.Uint32
+
+// glyphUnicodeBlock 保存256个连续源GID到Unicode码点+1的无锁原子绑定槽
+type glyphUnicodeBlock [256]atomic.Uint32
+
 // FontSource 描述独立于绘图库的PDF输出字体来源与只读SFNT解析结构
 type FontSource struct {
-	Digest [32]byte
-	Name   string
-	Bold   bool
-	Italic bool
-	Data   []byte
-	SFNT   *basefont.SFNT
+	Digest      [32]byte
+	Name        string
+	Bold        bool
+	Italic      bool
+	Data        []byte
+	SFNT        *basefont.SFNT
+	reverseOnce sync.Once
+	reverseCmap map[uint16]rune
 }
 
 // glyphSubsetter 维护源字形编号到连续子集CID的单调双向映射
@@ -51,20 +61,22 @@ type glyphSubsetter struct {
 	list  []uint16
 }
 
-// FontEntry 保存单个PDF输出字体的对象引用、资源名及并发安全字形子集表
+// FontEntry 保存单个PDF输出字体的对象引用、资源名及并发安全无锁字形子集表
 type FontEntry struct {
-	Ref          pdfgo.Reference
-	Name         pdfgo.Name
-	Font         *FontSource
-	Vertical     bool
-	StandardName string
-	mu           sync.Mutex
-	subset       *glyphSubsetter
+	Ref           pdfgo.Reference
+	Name          pdfgo.Name
+	Font          *FontSource
+	Vertical      bool
+	StandardName  string
+	mu            sync.Mutex
+	cidBlocks     [256]atomic.Pointer[glyphCIDBlock]
+	unicodeBlocks [256]atomic.Pointer[glyphUnicodeBlock]
+	subset        *glyphSubsetter
 }
 
 // FontRegistry 管理文档级PDF字体对象去重、并发字形收集与并行子集写出
 type FontRegistry struct {
-	mu       sync.Mutex
+	mu       sync.RWMutex
 	allocRef func() pdfgo.Reference
 	entries  map[fontRegistryKey]*FontEntry
 	order    []*FontEntry
@@ -96,6 +108,67 @@ type compiledFont struct {
 	err              error
 }
 
+// fastDetMix64 对64位整数执行SplitMix64确定性雪崩混淆
+// 入参: x 输入64位值
+// 返回: uint64 混淆后的64位值
+func fastDetMix64(x uint64) uint64 {
+	x ^= x >> 30
+	x *= 0xbf58476d1ce4e5b9
+	x ^= x >> 27
+	x *= 0x94d049bb133111eb
+	return x ^ (x >> 31)
+}
+
+// fastDetHash128 计算跨平台确定性128位非密码学高速指纹，用于字体去重与稳定子集标签
+// 入参: data 输入字节
+// 返回: uint64 低64位摘要, uint64 高64位摘要
+func fastDetHash128(data []byte) (uint64, uint64) {
+	const (
+		p1 = 0x9e3779b185ebca87
+		p2 = 0xc2b2ae3d27d4eb4f
+		p3 = 0x165667b19e3779f9
+		p4 = 0x85ebca77c2b2ae63
+	)
+	n := uint64(len(data))
+	h1 := n ^ p1
+	h2 := n*p2 ^ p3
+	i := 0
+	for ; i+16 <= len(data); i += 16 {
+		k1 := binary.LittleEndian.Uint64(data[i:])
+		k2 := binary.LittleEndian.Uint64(data[i+8:])
+		h1 = bits.RotateLeft64(h1^(k1*p2), 27)*p1 + p4
+		h2 = bits.RotateLeft64(h2^(k2*p3), 31)*p2 + p1
+	}
+	if i+8 <= len(data) {
+		k1 := binary.LittleEndian.Uint64(data[i:])
+		h1 = bits.RotateLeft64(h1^(k1*p2), 27)*p1 + p4
+		i += 8
+	}
+	var tail uint64
+	for shift := uint(0); i < len(data); i, shift = i+1, shift+8 {
+		tail |= uint64(data[i]) << shift
+	}
+	if tail != 0 {
+		h2 ^= tail * p3
+	}
+	h1 = fastDetMix64(h1 ^ n ^ (h2 >> 17))
+	h2 = fastDetMix64(h2 ^ (n * p4) ^ (h1 >> 23))
+	return h1, h2
+}
+
+// fastFontDigest32 将128位确定性非加密指纹扩展为32字节键以兼容FontSource.Digest
+// 入参: data 输入字节
+// 返回: [32]byte 确定性摘要键
+func fastFontDigest32(data []byte) [32]byte {
+	h1, h2 := fastDetHash128(data)
+	var out [32]byte
+	binary.LittleEndian.PutUint64(out[0:8], h1)
+	binary.LittleEndian.PutUint64(out[8:16], h2)
+	binary.LittleEndian.PutUint64(out[16:24], uint64(len(data)))
+	binary.LittleEndian.PutUint64(out[24:32], fastDetMix64(h1^h2^uint64(len(data))))
+	return out
+}
+
 // NewFontSource 从只读SFNT字体字节解析并构造PDF输出字体来源
 // 入参: name 字体名称, data SFNT字节, bold 是否粗体, italic 是否斜体
 // 返回: *FontSource 字体来源, error 解析错误
@@ -104,11 +177,24 @@ func NewFontSource(name string, data []byte, bold, italic bool) (*FontSource, er
 	if err != nil {
 		return nil, err
 	}
+	return NewFontSourceFromSFNT(name, data, sfnt, fastFontDigest32(data), bold, italic)
+}
+
+// NewFontSourceFromSFNT 复用已解析的只读SFNT与内容摘要构造PDF输出字体来源
+// 入参: name 字体名称, data SFNT字节, sfnt 已解析字体, digest 内容摘要, bold 是否粗体, italic 是否斜体
+// 返回: *FontSource 字体来源, error 解析错误
+func NewFontSourceFromSFNT(name string, data []byte, sfnt *basefont.SFNT, digest [32]byte, bold, italic bool) (*FontSource, error) {
+	if sfnt == nil {
+		return NewFontSource(name, data, bold, italic)
+	}
 	if strings.TrimSpace(name) == "" {
 		name = basefont.SFNTName(sfnt, 6, 4, 1)
 	}
+	if digest == ([32]byte{}) {
+		digest = fastFontDigest32(data)
+	}
 	return &FontSource{
-		Digest: sha256.Sum256(data),
+		Digest: digest,
 		Name:   name,
 		Bold:   bold,
 		Italic: italic,
@@ -126,25 +212,6 @@ func newGlyphSubsetter() *glyphSubsetter {
 	}
 }
 
-// get 登记源GID并返回连续子集CID编号
-// 入参: gid 源字体字形编号
-// 返回: uint16 子集编号
-func (s *glyphSubsetter) get(gid uint16) uint16 {
-	if mapped, ok := s.index[gid]; ok {
-		return mapped
-	}
-	next := uint16(len(s.list))
-	s.index[gid] = next
-	s.list = append(s.list, gid)
-	return next
-}
-
-// glyphs 返回按子集CID顺序排列的源GID切片副本
-// 返回: []uint16 源GID列表
-func (s *glyphSubsetter) glyphs() []uint16 {
-	return slices.Clone(s.list)
-}
-
 // NewFontRegistry 创建文档级并发安全字体注册表
 // 入参: allocRef 对象引用分配器, subset 是否启用字形子集化, compress 是否压缩字体流, level zlib压缩级别
 // 返回: *FontRegistry 字体注册表
@@ -158,10 +225,49 @@ func NewFontRegistry(allocRef func() pdfgo.Reference, subset, compress bool, lev
 	}
 }
 
+// fontCompressLevel 将外部传入的zlib压缩级别规整到gfxgo池化压缩器的有效范围，默认使用级别6
+// 入参: level 原始压缩级别
+// 返回: int 有效压缩级别
+func fontCompressLevel(level int) int {
+	if level < 0 || level > 9 {
+		return 6
+	}
+	return level
+}
+
+// compressFontFlate 复用gfxgo池化ZlibWriter与目标缓冲执行RFC 1950无损Flate压缩
+// 入参: zw 可选复用ZlibWriter, zbuf 可选复用缓冲, level 压缩级别, raw 原始字节
+// 返回: []byte 独立压缩字节, error 压缩错误
+func compressFontFlate(zw *gfxgo.ZlibWriter, zbuf *bytes.Buffer, level int, raw []byte) ([]byte, error) {
+	if zbuf == nil {
+		zbuf = new(bytes.Buffer)
+	}
+	zbuf.Reset()
+	owned := false
+	if zw == nil {
+		zw = gfxgo.AcquireZlibWriter(zbuf, fontCompressLevel(level))
+		owned = true
+	} else {
+		zw.Reset(zbuf)
+	}
+	_, werr := zw.Write(raw)
+	cerr := zw.Close()
+	if owned {
+		gfxgo.ReleaseZlibWriter(zw)
+	}
+	if werr != nil {
+		return nil, werr
+	}
+	if cerr != nil {
+		return nil, cerr
+	}
+	return bytes.Clone(zbuf.Bytes()), nil
+}
+
 // compileFontEntry 将单个字体登记项编译为Type1或Type0+CIDFont字典及压缩字体流
 // 入参: entry 字体登记项, doSubset 是否子集化, compress 是否Flate压缩, level zlib级别, zw 复用压缩器, zbuf 复用缓冲
-// 返回: compiledFont 编译结果, *zlib.Writer 复用后的压缩器
-func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *zlib.Writer, zbuf *bytes.Buffer) (compiledFont, *zlib.Writer) {
+// 返回: compiledFont 编译结果, *gfxgo.ZlibWriter 复用后的压缩器
+func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *gfxgo.ZlibWriter, zbuf *bytes.Buffer) (compiledFont, *gfxgo.ZlibWriter) {
 	if entry.StandardName != "" {
 		dict := pdfgo.Dictionary{
 			"Type":     pdfgo.Name("Font"),
@@ -179,10 +285,7 @@ func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *
 	}
 	parsed := src.SFNT
 	glyphIDs := entry.subset.glyphs()
-	fontProgram := src.Data
-	if len(fontProgram) == 0 {
-		fontProgram = parsed.Write()
-	}
+	var fontProgram []byte
 	subsetOK := false
 	if doSubset {
 		if subsetData, err := basefont.SubsetSFNTForPDFParsed(parsed, glyphIDs); err == nil {
@@ -190,15 +293,18 @@ func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *
 			subsetOK = true
 		}
 	}
+	if !subsetOK {
+		fontProgram = src.Data
+		if len(fontProgram) == 0 {
+			fontProgram = parsed.Write()
+		}
+	}
 	f := 1000.0 / float64(parsed.UnitsPerEm())
 	widths := make([]int, len(glyphIDs))
 	for subsetGID, gid := range glyphIDs {
-		widths[subsetGID] = int(f*float64(parsed.GlyphAdvance(gid)) + 0.5)
+		widths[subsetGID] = int(math.Round(f * float64(parsed.GlyphAdvance(gid))))
 	}
-	dw := 1000
-	if len(widths) > 0 {
-		dw = widths[0]
-	}
+	dw := defaultFontWidth(widths)
 	customCMap := !subsetOK && !parsed.IsTrueType
 	registry, ordering, supplement := "Adobe", "Identity", 0
 	var targetCIDs []uint16
@@ -222,11 +328,11 @@ func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *
 	} else {
 		wArr = buildFontWidthsArray(widths, dw)
 	}
-	toUnicodeRaw := buildToUnicodeCMap(parsed, glyphIDs)
+	toUnicodeRaw := buildToUnicodeCMapForEntry(parsed, glyphIDs, entry)
 	toUnicodeData := toUnicodeRaw
 	var err error
 	if compress {
-		toUnicodeData, zw, err = pdfgo.CompressFlate(zw, zbuf, level, toUnicodeRaw)
+		toUnicodeData, err = compressFontFlate(zw, zbuf, level, toUnicodeRaw)
 		if err != nil {
 			return compiledFont{entry: entry, err: err}, zw
 		}
@@ -234,7 +340,7 @@ func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *
 	fontFileData := fontProgram
 	fontFileDict := pdfgo.Dictionary{}
 	if compress {
-		fontFileData, zw, err = pdfgo.CompressFlate(zw, zbuf, level, fontProgram)
+		fontFileData, err = compressFontFlate(zw, zbuf, level, fontProgram)
 		if err != nil {
 			return compiledFont{entry: entry, err: err}, zw
 		}
@@ -277,7 +383,6 @@ func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *
 		"Subtype":  cidSubtype,
 		"BaseFont": pdfgo.Name(baseFont),
 		"DW":       pdfgo.Integer(dw),
-		"W":        wArr,
 		"CIDSystemInfo": pdfgo.Dictionary{
 			"Registry":   pdfgo.String(registry),
 			"Ordering":   pdfgo.String(ordering),
@@ -294,6 +399,9 @@ func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *
 			"CapHeight":   pdfgo.Integer(capHeight),
 			"StemV":       pdfgo.Integer(80),
 		},
+	}
+	if len(wArr) > 0 {
+		cidDict["W"] = wArr
 	}
 	if entry.Vertical {
 		dw2, w2 := buildFontVerticalMetrics(parsed, glyphIDs, targetCIDs, widths, f)
@@ -316,7 +424,7 @@ func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *
 			}
 			cidMapData = rawMap
 			if compress {
-				cidMapData, zw, err = pdfgo.CompressFlate(zw, zbuf, level, rawMap)
+				cidMapData, err = compressFontFlate(zw, zbuf, level, rawMap)
 				if err != nil {
 					return compiledFont{entry: entry, err: err}, zw
 				}
@@ -341,7 +449,7 @@ func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *
 			"WMode": pdfgo.Integer(wMode),
 		}
 		if compress {
-			encodingCMapData, zw, err = pdfgo.CompressFlate(zw, zbuf, level, cmapRaw)
+			encodingCMapData, err = compressFontFlate(zw, zbuf, level, cmapRaw)
 			if err != nil {
 				return compiledFont{entry: entry, err: err}, zw
 			}
@@ -370,7 +478,7 @@ func compileFontEntry(entry *FontEntry, doSubset, compress bool, level int, zw *
 	}, zw
 }
 
-// sfntAscentDescent 从hhea表读取上升高度与下降高度并缩放至千分单位
+// sfntAscentDescent 从hhea表读取上升高度与下降高度并按math.Round缩放至千分单位
 // 入参: parsed 已解析SFNT, f 缩放因子
 // 返回: int 上升高度, int 下降高度(<=0)
 func sfntAscentDescent(parsed *basefont.SFNT, f float64) (int, int) {
@@ -378,8 +486,8 @@ func sfntAscentDescent(parsed *basefont.SFNT, f float64) (int, int) {
 	if len(hhea) < 10 {
 		return 0, 0
 	}
-	ascent := int(f * float64(int16(binary.BigEndian.Uint16(hhea[4:6]))))
-	descent := int(f * float64(int16(binary.BigEndian.Uint16(hhea[6:8]))))
+	ascent := int(math.Round(f * float64(int16(binary.BigEndian.Uint16(hhea[4:6])))))
+	descent := int(math.Round(f * float64(int16(binary.BigEndian.Uint16(hhea[6:8])))))
 	if descent > 0 {
 		descent = -descent
 	}
@@ -402,7 +510,7 @@ func sfntItalicAngle(parsed *basefont.SFNT) float64 {
 	return angle
 }
 
-// sfntCapHeight 从OS/2表读取大写字母高度并缩放至千分单位
+// sfntCapHeight 从OS/2表读取大写字母高度并按math.Round缩放至千分单位
 // 入参: parsed 已解析SFNT, f 缩放因子
 // 返回: int 大写高度
 func sfntCapHeight(parsed *basefont.SFNT, f float64) int {
@@ -410,10 +518,10 @@ func sfntCapHeight(parsed *basefont.SFNT, f float64) int {
 	if len(os2) < 90 || binary.BigEndian.Uint16(os2[0:2]) < 2 {
 		return 0
 	}
-	return int(f * float64(int16(binary.BigEndian.Uint16(os2[88:90]))))
+	return int(math.Round(f * float64(int16(binary.BigEndian.Uint16(os2[88:90])))))
 }
 
-// sfntHeadBBox 从head表读取字形包围盒并缩放至千分单位
+// sfntHeadBBox 从head表读取字形包围盒并按math.Round缩放至千分单位
 // 入参: parsed 已解析SFNT, f 缩放因子
 // 返回: int xMin, int yMin, int xMax, int yMax
 func sfntHeadBBox(parsed *basefont.SFNT, f float64) (int, int, int, int) {
@@ -421,50 +529,240 @@ func sfntHeadBBox(parsed *basefont.SFNT, f float64) (int, int, int, int) {
 	if len(head) < 44 {
 		return 0, 0, 0, 0
 	}
-	return int(f * float64(int16(binary.BigEndian.Uint16(head[36:38])))),
-		int(f * float64(int16(binary.BigEndian.Uint16(head[38:40])))),
-		int(f * float64(int16(binary.BigEndian.Uint16(head[40:42])))),
-		int(f * float64(int16(binary.BigEndian.Uint16(head[42:44]))))
+	return int(math.Round(f * float64(int16(binary.BigEndian.Uint16(head[36:38]))))),
+		int(math.Round(f * float64(int16(binary.BigEndian.Uint16(head[38:40]))))),
+		int(math.Round(f * float64(int16(binary.BigEndian.Uint16(head[40:42]))))),
+		int(math.Round(f * float64(int16(binary.BigEndian.Uint16(head[42:44])))))
 }
 
-// buildFontWidthsArray 按连续相同宽度压缩构造CIDFont的W宽度数组
+// defaultFontWidth 从有效字形widths[1:]中选取众数宽度作为CIDFont的DW缺省宽度
+// 入参: widths 按子集CID排列的字宽切片，索引0为.notdef
+// 返回: int 缺省字宽
+func defaultFontWidth(widths []int) int {
+	if len(widths) == 0 {
+		return 1000
+	}
+	if len(widths) == 1 {
+		return widths[0]
+	}
+	freq := make(map[int]int, min(len(widths)-1, 64))
+	bestW := widths[1]
+	bestCount := 0
+	for _, w := range widths[1:] {
+		c := freq[w] + 1
+		freq[w] = c
+		if c > bestCount || (c == bestCount && w < bestW) {
+			bestCount = c
+			bestW = w
+		}
+	}
+	return bestW
+}
+
+// buildFontWidthsArray 省略全部等于DW的宽度并按[c1 c2 w]与[c1 [w1 w2 ...]]紧凑压缩构造CIDFont的W宽度数组
 // 入参: widths 按子集CID排列的字宽切片, dw 缺省宽度
 // 返回: pdfgo.Array PDF宽度数组
 func buildFontWidthsArray(widths []int, dw int) pdfgo.Array {
 	var w pdfgo.Array
-	i, j := 1, 1
-	for k, width := range widths {
-		if k != 0 && width != widths[j] {
-			if k-j > 4 {
-				if i < j {
-					arr := make(pdfgo.Array, 0, j-i)
-					for _, v := range widths[i:j] {
-						arr = append(arr, pdfgo.Integer(v))
-					}
-					w = append(w, pdfgo.Integer(i), arr)
-				}
-				if widths[j] != dw {
-					w = append(w, pdfgo.Integer(j), pdfgo.Integer(k-1), pdfgo.Integer(widths[j]))
-				}
-				i = k
-			}
-			j = k
+	n := len(widths)
+	for i := 0; i < n; {
+		if widths[i] == dw {
+			i++
+			continue
 		}
-	}
-	if i < len(widths) {
-		arr := make(pdfgo.Array, 0, len(widths)-i)
-		for _, v := range widths[i:] {
+		j := i + 1
+		for j < n && widths[j] == widths[i] {
+			j++
+		}
+		if j-i >= 3 {
+			w = append(w, pdfgo.Integer(i), pdfgo.Integer(j-1), pdfgo.Integer(widths[i]))
+			i = j
+			continue
+		}
+		end := i + 1
+		for end < n && widths[end] != dw {
+			if end+2 < n && widths[end+1] == widths[end] && widths[end+2] == widths[end] {
+				break
+			}
+			end++
+		}
+		arr := make(pdfgo.Array, 0, end-i)
+		for _, v := range widths[i:end] {
 			arr = append(arr, pdfgo.Integer(v))
 		}
 		w = append(w, pdfgo.Integer(i), arr)
+		i = end
 	}
 	return w
 }
 
-// buildToUnicodeCMap 生成遵循ISO 32000-1每百条分块限制的ToUnicode CMap字节流
-// 入参: parsed 已解析标准SFNT字体, glyphIDs 子集字形列表
+// appendHex4 以零分配方式将16位整数按四位大写十六进制包裹尖括号写入缓冲
+// 入参: dst 目标字节缓冲, v 16位数值
+// 返回: []byte 追加后的字节缓冲
+func appendHex4(dst []byte, v uint16) []byte {
+	const digits = "0123456789ABCDEF"
+	return append(dst, '<', digits[(v>>12)&0xF], digits[(v>>8)&0xF], digits[(v>>4)&0xF], digits[v&0xF], '>')
+}
+
+// appendHex8 以零分配方式将32位整数按八位大写十六进制包裹尖括号写入缓冲
+// 入参: dst 目标字节缓冲, v 32位数值
+// 返回: []byte 追加后的字节缓冲
+func appendHex8(dst []byte, v uint32) []byte {
+	const digits = "0123456789ABCDEF"
+	return append(dst, '<', digits[(v>>28)&0xF], digits[(v>>24)&0xF], digits[(v>>20)&0xF], digits[(v>>16)&0xF], digits[(v>>12)&0xF], digits[(v>>8)&0xF], digits[(v>>4)&0xF], digits[v&0xF], '>')
+}
+
+// buildLocalGlyphUnicodeMap 单遍扫描SFNT cmap表为目标字形集合构建本地最小Unicode反查表
+// 入参: parsed 已解析标准SFNT字体, need 待反查字形集合
+// 返回: map[uint16]rune 本地反查表, bool 是否完整覆盖全部有效Unicode子表
+func buildLocalGlyphUnicodeMap(parsed *basefont.SFNT, need map[uint16]struct{}) (map[uint16]rune, bool) {
+	if parsed == nil || len(need) == 0 || !parsed.HasUnicodeCmap() {
+		return nil, false
+	}
+	data := parsed.Tables["cmap"]
+	if len(data) < 4 {
+		return nil, false
+	}
+	numTables := int(binary.BigEndian.Uint16(data[2:4]))
+	if numTables <= 0 || numTables > (len(data)-4)/8 {
+		return nil, false
+	}
+	result := make(map[uint16]rune, len(need))
+	accept := func(gid uint16, char rune) {
+		if gid == 0 || !utf8.ValidRune(char) {
+			return
+		}
+		if _, wanted := need[gid]; !wanted {
+			return
+		}
+		if prev, exists := result[gid]; exists && char >= prev {
+			return
+		}
+		if parsed.GlyphIndex(char) == gid {
+			result[gid] = char
+		}
+	}
+	complete := true
+	for i := range numTables {
+		rec := data[4+i*8:]
+		platform := binary.BigEndian.Uint16(rec[0:2])
+		encoding := binary.BigEndian.Uint16(rec[2:4])
+		offset := uint64(binary.BigEndian.Uint32(rec[4:8]))
+		if !(platform == 0 || platform == 3 && (encoding == 1 || encoding == 10)) {
+			continue
+		}
+		if offset+4 > uint64(len(data)) {
+			continue
+		}
+		sub := data[int(offset):]
+		switch binary.BigEndian.Uint16(sub[0:2]) {
+		case 4:
+			if len(sub) < 14 {
+				continue
+			}
+			segCount := int(binary.BigEndian.Uint16(sub[6:8])) / 2
+			endOff := 14
+			startOff := endOff + segCount*2 + 2
+			deltaOff := startOff + segCount*2
+			rangeOff := deltaOff + segCount*2
+			if rangeOff+segCount*2 > len(sub) {
+				continue
+			}
+			for s := range segCount {
+				endCode := uint32(binary.BigEndian.Uint16(sub[endOff+s*2:]))
+				startCode := uint32(binary.BigEndian.Uint16(sub[startOff+s*2:]))
+				if startCode == 0xFFFF && endCode == 0xFFFF {
+					break
+				}
+				if endCode < startCode {
+					continue
+				}
+				delta := binary.BigEndian.Uint16(sub[deltaOff+s*2:])
+				rangeOffsetPos := rangeOff + s*2
+				rangeOffset := binary.BigEndian.Uint16(sub[rangeOffsetPos:])
+				if rangeOffset == 0 {
+					span := int(endCode - startCode + 1)
+					if len(need) < span {
+						for gid := range need {
+							code := uint16(gid - delta)
+							if uint32(code) >= startCode && uint32(code) <= endCode {
+								accept(gid, rune(code))
+							}
+						}
+					} else {
+						for code := startCode; code <= endCode; code++ {
+							accept(uint16(uint16(code)+delta), rune(code))
+						}
+					}
+					continue
+				}
+				for code := startCode; code <= endCode; code++ {
+					gidPos := rangeOffsetPos + int(rangeOffset) + int(code-startCode)*2
+					if gidPos+2 > len(sub) {
+						continue
+					}
+					raw := binary.BigEndian.Uint16(sub[gidPos:])
+					if raw != 0 {
+						accept(uint16(raw+delta), rune(code))
+					}
+				}
+			}
+		case 12:
+			if len(sub) < 16 {
+				continue
+			}
+			nGroups := int(binary.BigEndian.Uint32(sub[12:16]))
+			if 16+uint64(nGroups)*12 > uint64(len(sub)) {
+				continue
+			}
+			for g := range nGroups {
+				off := 16 + g*12
+				first := binary.BigEndian.Uint32(sub[off:])
+				last := binary.BigEndian.Uint32(sub[off+4:])
+				startGlyph := binary.BigEndian.Uint32(sub[off+8:])
+				if first > last || first > utf8.MaxRune || startGlyph > 65535 {
+					continue
+				}
+				span := uint64(last) - uint64(first) + 1
+				if uint64(len(need)) < span {
+					for gid := range need {
+						gid32 := uint32(gid)
+						if gid32 >= startGlyph {
+							d := uint64(gid32 - startGlyph)
+							if d < span {
+								code := uint64(first) + d
+								if code <= utf8.MaxRune {
+									accept(gid, rune(code))
+								}
+							}
+						}
+					}
+				} else {
+					for d := uint64(0); d < span; d++ {
+						gid32 := startGlyph + uint32(d)
+						if gid32 > 65535 {
+							break
+						}
+						code := uint64(first) + d
+						if code > utf8.MaxRune {
+							break
+						}
+						accept(uint16(gid32), rune(code))
+					}
+				}
+			}
+		case 14:
+		default:
+			complete = false
+		}
+	}
+	return result, complete
+}
+
+// buildToUnicodeCMapForEntry 优先使用渲染阶段传入的(gid->rune)映射并按需单遍反查构建ToUnicode CMap
+// 入参: parsed 已解析标准SFNT字体, glyphIDs 子集字形列表, entry 可选字体登记项
 // 返回: []byte ToUnicode CMap流
-func buildToUnicodeCMap(parsed *basefont.SFNT, glyphIDs []uint16) []byte {
+func buildToUnicodeCMapForEntry(parsed *basefont.SFNT, glyphIDs []uint16, entry *FontEntry) []byte {
 	type bfRangeItem struct {
 		start, end uint16
 		unicode    uint32
@@ -486,12 +784,50 @@ func buildToUnicodeCMap(parsed *basefont.SFNT, glyphIDs []uint16) []byte {
 		}
 	}
 	if len(glyphIDs) > 1 {
+		var missing map[uint16]struct{}
+		missingCount := 0
+		for _, gid := range glyphIDs[1:] {
+			if entry != nil {
+				if _, ok := entry.RecordedUnicode(gid); ok {
+					continue
+				}
+			}
+			missingCount++
+			if missingCount == 3 {
+				missing = make(map[uint16]struct{}, len(glyphIDs))
+				for _, prevGID := range glyphIDs[1:] {
+					if entry != nil {
+						if _, ok := entry.RecordedUnicode(prevGID); ok {
+							continue
+						}
+					}
+					missing[prevGID] = struct{}{}
+				}
+				break
+			}
+		}
+		var localRev map[uint16]rune
+		useLocalRev := false
+		if len(missing) >= 3 {
+			localRev, useLocalRev = buildLocalGlyphUnicodeMap(parsed, missing)
+		}
 		for subsetIdx, gid := range glyphIDs[1:] {
-			rs := parsed.GlyphToUnicode(gid)
-			if len(rs) == 0 {
+			var r rune
+			ok := false
+			if entry != nil {
+				r, ok = entry.RecordedUnicode(gid)
+			}
+			if !ok {
+				if useLocalRev {
+					r, ok = localRev[gid]
+				} else {
+					r, ok = parsed.LookupGlyphUnicode(gid)
+				}
+			}
+			if !ok {
 				continue
 			}
-			uni := uint32(rs[0])
+			uni := uint32(r)
 			if uni >= 0x10000 && uni <= 0x10FFFF {
 				uni -= 0x10000
 				uni = (0xD800+(uni>>10)&0x3FF)<<16 + 0xDC00 + uni&0x3FF
@@ -508,34 +844,48 @@ func buildToUnicodeCMap(parsed *basefont.SFNT, glyphIDs []uint16) []byte {
 		}
 	}
 	flush()
-	var buf bytes.Buffer
-	buf.WriteString("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo <</Registry(Adobe)/Ordering(UCS)/Supplement 0>> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF> endcodespacerange")
+	const header = "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo <</Registry(Adobe)/Ordering(UCS)/Supplement 0>> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF> endcodespacerange"
+	const trailer = "\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend"
+	buf := make([]byte, 0, len(header)+len(trailer)+len(ranges)*28+len(chars)*20+64)
+	buf = append(buf, header...)
 	for i := 0; i < len(ranges); i += cmapChunkLimit {
 		chunk := ranges[i:min(i+cmapChunkLimit, len(ranges))]
-		fmt.Fprintf(&buf, "\n%d beginbfrange", len(chunk))
+		buf = append(buf, '\n')
+		buf = strconv.AppendInt(buf, int64(len(chunk)), 10)
+		buf = append(buf, " beginbfrange"...)
 		for _, item := range chunk {
+			buf = append(buf, '\n')
+			buf = appendHex4(buf, item.start)
+			buf = append(buf, ' ')
+			buf = appendHex4(buf, item.end)
+			buf = append(buf, ' ')
 			if item.unicode > 0xFFFF {
-				fmt.Fprintf(&buf, "\n<%04X> <%04X> <%08X>", item.start, item.end, item.unicode)
+				buf = appendHex8(buf, item.unicode)
 			} else {
-				fmt.Fprintf(&buf, "\n<%04X> <%04X> <%04X>", item.start, item.end, item.unicode)
+				buf = appendHex4(buf, uint16(item.unicode))
 			}
 		}
-		buf.WriteString("\nendbfrange")
+		buf = append(buf, "\nendbfrange"...)
 	}
 	for i := 0; i < len(chars); i += cmapChunkLimit {
 		chunk := chars[i:min(i+cmapChunkLimit, len(chars))]
-		fmt.Fprintf(&buf, "\n%d beginbfchar", len(chunk))
+		buf = append(buf, '\n')
+		buf = strconv.AppendInt(buf, int64(len(chunk)), 10)
+		buf = append(buf, " beginbfchar"...)
 		for _, item := range chunk {
+			buf = append(buf, '\n')
+			buf = appendHex4(buf, item.cid)
+			buf = append(buf, ' ')
 			if item.unicode > 0xFFFF {
-				fmt.Fprintf(&buf, "\n<%04X> <%08X>", item.cid, item.unicode)
+				buf = appendHex8(buf, item.unicode)
 			} else {
-				fmt.Fprintf(&buf, "\n<%04X> <%04X>", item.cid, item.unicode)
+				buf = appendHex4(buf, uint16(item.unicode))
 			}
 		}
-		buf.WriteString("\nendbfchar")
+		buf = append(buf, "\nendbfchar"...)
 	}
-	buf.WriteString("\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend")
-	return buf.Bytes()
+	buf = append(buf, trailer...)
+	return buf
 }
 
 // buildCIDWidthsArray 按稀疏目标CID排序并压缩构造CIDFont的W宽度数组
@@ -743,49 +1093,60 @@ func buildCIDEncodingCMap(cmapName, registry, ordering string, supplement, wMode
 		}
 		flush()
 	}
-	var buf bytes.Buffer
-	buf.WriteString("/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo <</Registry")
-	buf.Write(pdfgo.AppendString(buf.AvailableBuffer(), []byte(registry)))
-	buf.WriteString("/Ordering")
-	buf.Write(pdfgo.AppendString(buf.AvailableBuffer(), []byte(ordering)))
-	fmt.Fprintf(&buf, "/Supplement %d>> def\n/CMapName ", supplement)
-	buf.Write(pdfgo.AppendName(buf.AvailableBuffer(), cmapName))
-	fmt.Fprintf(&buf, " def\n/CMapType 1 def\n/WMode %d def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange", wMode)
+	buf := make([]byte, 0, 256+len(ranges)*24+len(chars)*16)
+	buf = append(buf, "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo <</Registry"...)
+	buf = pdfgo.AppendString(buf, []byte(registry))
+	buf = append(buf, "/Ordering"...)
+	buf = pdfgo.AppendString(buf, []byte(ordering))
+	buf = append(buf, "/Supplement "...)
+	buf = strconv.AppendInt(buf, int64(supplement), 10)
+	buf = append(buf, ">> def\n/CMapName "...)
+	buf = pdfgo.AppendName(buf, cmapName)
+	buf = append(buf, " def\n/CMapType 1 def\n/WMode "...)
+	buf = strconv.AppendInt(buf, int64(wMode), 10)
+	buf = append(buf, " def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange"...)
 	for i := 0; i < len(ranges); i += cmapChunkLimit {
 		chunk := ranges[i:min(i+cmapChunkLimit, len(ranges))]
-		fmt.Fprintf(&buf, "\n%d begincidrange", len(chunk))
+		buf = append(buf, '\n')
+		buf = strconv.AppendInt(buf, int64(len(chunk)), 10)
+		buf = append(buf, " begincidrange"...)
 		for _, item := range chunk {
-			fmt.Fprintf(&buf, "\n<%04X> <%04X> %d", item.start, item.end, item.cid)
+			buf = append(buf, '\n')
+			buf = appendHex4(buf, item.start)
+			buf = append(buf, ' ')
+			buf = appendHex4(buf, item.end)
+			buf = append(buf, ' ')
+			buf = strconv.AppendUint(buf, uint64(item.cid), 10)
 		}
-		buf.WriteString("\nendcidrange")
+		buf = append(buf, "\nendcidrange"...)
 	}
 	for i := 0; i < len(chars); i += cmapChunkLimit {
 		chunk := chars[i:min(i+cmapChunkLimit, len(chars))]
-		fmt.Fprintf(&buf, "\n%d begincidchar", len(chunk))
+		buf = append(buf, '\n')
+		buf = strconv.AppendInt(buf, int64(len(chunk)), 10)
+		buf = append(buf, " begincidchar"...)
 		for _, item := range chunk {
-			fmt.Fprintf(&buf, "\n<%04X> %d", item.code, item.cid)
+			buf = append(buf, '\n')
+			buf = appendHex4(buf, item.code)
+			buf = append(buf, ' ')
+			buf = strconv.AppendUint(buf, uint64(item.cid), 10)
 		}
-		buf.WriteString("\nendcidchar")
+		buf = append(buf, "\nendcidchar"...)
 	}
-	buf.WriteString("\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend")
-	return buf.Bytes()
+	buf = append(buf, "\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend"...)
+	return buf
 }
 
 // fontSubsetTag 按字体程序、对象编号与书写方向生成高熵确定性六位大写子集前缀
 // 入参: program 字体程序字节, refNum 对象编号, vertical 是否竖排
 // 返回: string 六位子集前缀
 func fontSubsetTag(program []byte, refNum int64, vertical bool) string {
-	h := sha256.New()
-	var meta [9]byte
-	binary.LittleEndian.PutUint64(meta[:8], uint64(refNum))
+	h1, h2 := fastDetHash128(program)
+	meta := uint64(refNum) * 0x9e3779b185ebca87
 	if vertical {
-		meta[8] = 1
+		meta ^= 0xc2b2ae3d27d4eb4f
 	}
-	h.Write(meta[:])
-	h.Write(program)
-	var sum [32]byte
-	h.Sum(sum[:0])
-	val := binary.LittleEndian.Uint64(sum[:8])
+	val := fastDetMix64(h1 ^ bits.RotateLeft64(h2, 19) ^ meta)
 	var tag [6]byte
 	for i := range 6 {
 		tag[i] = 'A' + byte(val%26)
@@ -871,13 +1232,103 @@ func standardPDFFontName(src *FontSource) string {
 	return ""
 }
 
-// MapGlyph 线程安全地登记源字形编号并返回子集内连续CID编号
+// ReverseCmap 惰性解析并并发安全缓存字体的GID到Unicode反向映射表
+// 返回: map[uint16]rune 反向映射表
+func (s *FontSource) ReverseCmap() map[uint16]rune {
+	if s == nil || s.SFNT == nil {
+		return nil
+	}
+	s.reverseOnce.Do(func() {
+		s.reverseCmap = basefont.ReverseCmap(s.SFNT.Tables["cmap"])
+	})
+	return s.reverseCmap
+}
+
+// get 登记源GID并返回连续子集CID编号
+// 入参: gid 源字体字形编号
+// 返回: uint16 子集编号
+func (s *glyphSubsetter) get(gid uint16) uint16 {
+	if mapped, ok := s.index[gid]; ok {
+		return mapped
+	}
+	next := uint16(len(s.list))
+	s.index[gid] = next
+	s.list = append(s.list, gid)
+	return next
+}
+
+// glyphs 返回按子集CID顺序排列的源GID切片副本
+// 返回: []uint16 源GID列表
+func (s *glyphSubsetter) glyphs() []uint16 {
+	return slices.Clone(s.list)
+}
+
+// MapGlyph 通过覆盖全65536字形的两级无锁原子表登记源字形编号并返回子集连续CID编号
 // 入参: gid 源字体字形编号
 // 返回: uint16 子集字形编号
 func (e *FontEntry) MapGlyph(gid uint16) uint16 {
+	bi, si := gid>>8, gid&0xFF
+	if block := e.cidBlocks[bi].Load(); block != nil {
+		if v := block[si].Load(); v != 0 {
+			return uint16(v - 1)
+		}
+	}
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.subset.get(gid)
+	cid := e.subset.get(gid)
+	block := e.cidBlocks[bi].Load()
+	if block == nil {
+		block = new(glyphCIDBlock)
+		e.cidBlocks[bi].Store(block)
+	}
+	block[si].Store(uint32(cid) + 1)
+	e.mu.Unlock()
+	return cid
+}
+
+// BindUnicode 无锁记录源字形编号对应的原始Unicode码点，先到者生效并返回最终绑定的码点
+// 入参: gid 源字体字形编号, r 待绑定Unicode码点
+// 返回: rune 生效的Unicode码点
+func (e *FontEntry) BindUnicode(gid uint16, r rune) rune {
+	if e == nil || r < 0 || r > 0x10FFFF {
+		return -1
+	}
+	bi, si := gid>>8, gid&0xFF
+	block := e.unicodeBlocks[bi].Load()
+	if block != nil {
+		if v := block[si].Load(); v != 0 {
+			return rune(v - 1)
+		}
+	} else {
+		created := new(glyphUnicodeBlock)
+		if e.unicodeBlocks[bi].CompareAndSwap(nil, created) {
+			block = created
+		} else {
+			block = e.unicodeBlocks[bi].Load()
+		}
+	}
+	encoded := uint32(r) + 1
+	if block[si].CompareAndSwap(0, encoded) {
+		return r
+	}
+	return rune(block[si].Load() - 1)
+}
+
+// RecordedUnicode 无锁读取已记录的源字形编号对应Unicode码点
+// 入参: gid 源字体字形编号
+// 返回: rune 对应Unicode码点, bool 是否已记录
+func (e *FontEntry) RecordedUnicode(gid uint16) (rune, bool) {
+	if e == nil {
+		return 0, false
+	}
+	block := e.unicodeBlocks[gid>>8].Load()
+	if block == nil {
+		return 0, false
+	}
+	v := block[gid&0xFF].Load()
+	if v == 0 {
+		return 0, false
+	}
+	return rune(v - 1), true
 }
 
 // Register 线程安全地获取或注册字体对应的PDF资源名、间接引用与字形映射项
@@ -889,6 +1340,12 @@ func (r *FontRegistry) Register(font *FontSource, vertical bool) (pdfgo.Name, pd
 	if font != nil && std == "" {
 		key.digest = font.Digest
 	}
+	r.mu.RLock()
+	if entry, ok := r.entries[key]; ok {
+		r.mu.RUnlock()
+		return entry.Name, entry.Ref, entry
+	}
+	r.mu.RUnlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if entry, ok := r.entries[key]; ok {
@@ -930,8 +1387,12 @@ func (r *FontRegistry) WriteAll(ctx context.Context, writer *pdfgo.StreamWriter,
 		workers = len(list)
 	}
 	if workers == 1 {
-		var zw *zlib.Writer
+		var zw *gfxgo.ZlibWriter
 		var zbuf bytes.Buffer
+		if r.compress {
+			zw = gfxgo.AcquireZlibWriter(&zbuf, fontCompressLevel(r.level))
+			defer gfxgo.ReleaseZlibWriter(zw)
+		}
 		for i, entry := range list {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -952,8 +1413,12 @@ func (r *FontRegistry) WriteAll(ctx context.Context, writer *pdfgo.StreamWriter,
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				var zw *zlib.Writer
+				var zw *gfxgo.ZlibWriter
 				var zbuf bytes.Buffer
+				if r.compress {
+					zw = gfxgo.AcquireZlibWriter(&zbuf, fontCompressLevel(r.level))
+					defer gfxgo.ReleaseZlibWriter(zw)
+				}
 				for i := range jobs {
 					if ctx.Err() != nil {
 						return

@@ -28,11 +28,21 @@ import (
 	"golang.org/x/image/tiff"
 )
 
+// bitReverseTable 预计算256字节位反转查找表，用于TIFF FillOrder=2就地反转
+var bitReverseTable [256]byte
+
 // tiffBitOrderInput 仅在读取像素块时反转字节内位序，保留目录和原始数据
 type tiffBitOrderInput struct {
 	source   io.ReaderAt
 	ranges   [][2]int64
 	position int64
+}
+
+// init 初始化256字节位反转查找表
+func init() {
+	for i := range bitReverseTable {
+		bitReverseTable[i] = bits.Reverse8(uint8(i))
+	}
 }
 
 // tiffBitOrderRanges 收集低位优先的未压缩一位图像块，压缩传真位序由解码器处理
@@ -181,8 +191,10 @@ func (r *tiffBitOrderInput) ReadAt(data []byte, offset int64) (int, error) {
 	index := sort.Search(len(r.ranges), func(i int) bool { return r.ranges[i][1] > offset })
 	for ; index < len(r.ranges) && r.ranges[index][0] < offset+int64(n); index++ {
 		span := r.ranges[index]
-		for i := max(int64(0), span[0]-offset); i < min(int64(n), span[1]-offset); i++ {
-			data[i] = bits.Reverse8(data[i])
+		start := max(int64(0), span[0]-offset)
+		end := min(int64(n), span[1]-offset)
+		for i := start; i < end; i++ {
+			data[i] = bitReverseTable[data[i]]
 		}
 	}
 	return n, err

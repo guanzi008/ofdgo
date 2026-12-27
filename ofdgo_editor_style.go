@@ -67,6 +67,23 @@ type editorDrawParamScope struct {
 	parsed *parsedRes
 }
 
+// PathStyle 描述路径对象的页面坐标样式增量，nil字段保持原值
+// LineWidth为页面坐标毫米，应用时按对象CTM自动折算为局部线宽
+// 开放图形自动禁填并保留描边，闭合图形不可同时关闭填充与描边
+type PathStyle struct {
+	Fill        *bool
+	Stroke      *bool
+	FillColor   *FillColor
+	StrokeColor *StrokeColor
+	LineWidth   *float64
+	Alpha       *int
+	Cap         *string
+	Join        *string
+	MiterLimit  *float64
+	DashPattern *string
+	DashOffset  *float64
+}
+
 // editorStyleColor 替换色值时保留未指定的颜色透明度
 // 入参: color 新颜色, before 原有效颜色
 // 返回: *FillColor 独立颜色
@@ -178,6 +195,135 @@ func validateEditorStroke(path PathObject) error {
 	return nil
 }
 
+// validateImageBorderStyle 校验图片边框增量中的数值尺寸
+// 入参: style 边框增量
+// 返回: error 尺寸错误
+func validateImageBorderStyle(style ImageBorderStyle) error {
+	for _, value := range []*float64{style.LineWidth, style.HorizontalRadius, style.VerticalRadius} {
+		if value != nil && (!finite(*value) || *value < 0) {
+			return fmt.Errorf("border dimensions must be finite and nonnegative")
+		}
+	}
+	return nil
+}
+
+// applyImageBorderStyle 将已校验的边框增量应用到图片对象，保留未修改字段及颜色透明度
+// 入参: object 图片对象指针, style 边框增量
+func applyImageBorderStyle(object *ImageObject, style ImageBorderStyle) {
+	if style.Enabled != nil && !*style.Enabled {
+		object.Border = nil
+		return
+	}
+	border := cloneEditorData(object.Border)
+	if border == nil {
+		if style == (ImageBorderStyle{}) {
+			return
+		}
+		border = &ImageBorder{}
+	}
+	if style.LineWidth != nil {
+		border.LineWidth = cloneEditorData(style.LineWidth)
+	}
+	if style.HorizontalRadius != nil {
+		border.HorizonalCornerRadius = *style.HorizontalRadius
+	}
+	if style.VerticalRadius != nil {
+		border.VerticalCornerRadius = *style.VerticalRadius
+	}
+	if style.Color != nil {
+		border.BorderColor = (*StrokeColor)(editorStyleColor((*FillColor)(style.Color), (*FillColor)(border.BorderColor)))
+	}
+	object.Border = border
+}
+
+// StylePath 按页面坐标增量更新单个路径样式，保留未指定属性并处理CTM线宽折算与开放图形禁填规则
+// 可用于NewShape创建后配置样式，或配合Editor.UpdateObject写入文档
+// 入参: object 原路径对象, style 样式增量
+// 返回: PathObject 独立更新后的路径对象, error 样式校验错误
+func StylePath(object PathObject, style PathStyle) (PathObject, error) {
+	object = cloneEditorData(object)
+	if style.Alpha != nil {
+		if *style.Alpha < 0 || *style.Alpha > 255 {
+			return PathObject{}, fmt.Errorf("alpha must be between 0 and 255")
+		}
+		alpha := *style.Alpha
+		object.Alpha = &alpha
+	}
+	fill := object.Fill != nil && *object.Fill
+	stroke := object.Stroke == nil || *object.Stroke
+	if style.Fill != nil {
+		fill = *style.Fill
+	}
+	if style.Stroke != nil {
+		stroke = *style.Stroke
+	}
+	kind, _ := object.Shape()
+	if kind == "" {
+		kind, _, _ = object.ShapeFrame()
+	}
+	openShape := kind.IsOpen()
+	if openShape {
+		fill, stroke = false, true
+	}
+	if !fill && !stroke {
+		if style.Fill == nil || style.Stroke == nil {
+			stroke = true
+		} else {
+			return PathObject{}, fmt.Errorf("fill or stroke must be enabled")
+		}
+	}
+	if style.Fill != nil || fill != (object.Fill != nil && *object.Fill) {
+		value := fill
+		object.Fill = &value
+	}
+	if style.Stroke != nil || stroke != (object.Stroke == nil || *object.Stroke) {
+		value := stroke
+		object.Stroke = &value
+	}
+	if style.LineWidth != nil {
+		width := *style.LineWidth
+		if !finite(width) || width < 0 {
+			return PathObject{}, fmt.Errorf("line width must be nonnegative and finite")
+		}
+		if scale := editorStrokeScale(object.CTM); width != object.LineWidth*scale {
+			object.LineWidth = width / scale
+		}
+		object.LineWidthSet = width == 0
+	}
+	if openShape {
+		object.FillColor = nil
+	} else if style.FillColor != nil {
+		object.FillColor = editorStyleColor(style.FillColor, object.FillColor)
+	}
+	if style.StrokeColor != nil {
+		object.StrokeColor = (*StrokeColor)(editorStyleColor((*FillColor)(style.StrokeColor), (*FillColor)(object.StrokeColor)))
+	}
+	strokeAttrs := style.Cap != nil || style.Join != nil || style.MiterLimit != nil || style.DashPattern != nil || style.DashOffset != nil
+	if style.Cap != nil {
+		object.Cap = *style.Cap
+	}
+	if style.Join != nil {
+		object.Join = *style.Join
+	}
+	if style.MiterLimit != nil {
+		object.MiterLimit = *style.MiterLimit
+		object.MiterLimitSet = object.MiterLimit == 0
+	}
+	if style.DashPattern != nil {
+		object.DashPattern = *style.DashPattern
+		object.DashPatternSet = object.DashPattern == ""
+	}
+	if style.DashOffset != nil {
+		object.DashOffset = cloneEditorData(style.DashOffset)
+	}
+	if strokeAttrs {
+		if err := validateEditorStroke(object); err != nil {
+			return PathObject{}, err
+		}
+	}
+	return object, nil
+}
+
 // ApplyAppearance 原子更新外观、链接、图片边框及图案布局，支持一次撤销
 // 入参: page 页面索引, ids 对象标识, appearance 外观增量
 // 返回: error 错误信息
@@ -258,7 +404,20 @@ func (e *Editor) SetObjectDrawParam(page int, ids []string, id string) error {
 				return encodeErr
 			}
 			comparison := object
-			comparison.TextObject.DrawParam, comparison.PathObject.DrawParam, comparison.ImageObject.DrawParam = "", "", ""
+			switch comparison.Type {
+			case "TextObject":
+				copied := *comparison.TextObject
+				copied.DrawParam = ""
+				comparison.TextObject = &copied
+			case "PathObject":
+				copied := *comparison.PathObject
+				copied.DrawParam = ""
+				comparison.PathObject = &copied
+			case "ImageObject":
+				copied := *comparison.ImageObject
+				copied.DrawParam = ""
+				comparison.ImageObject = &copied
+			}
 			newXML, encodeErr := editorObjectXML(comparison)
 			if encodeErr != nil {
 				return encodeErr
@@ -293,17 +452,22 @@ func (e *Editor) SetObjectDrawParam(page int, ids []string, id string) error {
 		if err != nil {
 			return err
 		}
-		next := GraphicObject{Type: object.Type, state: object.state}
+		next := GraphicObject{Type: object.Type}
+		next.setCompositeState(object.compositeState())
 		var target any
 		switch object.Type {
 		case "TextObject":
-			target = &next.TextObject
+			next.TextObject = new(TextObject)
+			target = next.TextObject
 		case "PathObject":
-			target = &next.PathObject
+			next.PathObject = new(PathObject)
+			target = next.PathObject
 		case "ImageObject":
-			target = &next.ImageObject
+			next.ImageObject = new(ImageObject)
+			target = next.ImageObject
 		default:
-			target = &next.CompositeObject
+			next.CompositeObject = new(CompositeObject)
+			target = next.CompositeObject
 		}
 		if err := xml.Unmarshal(data, target); err != nil {
 			return err
@@ -312,7 +476,7 @@ func (e *Editor) SetObjectDrawParam(page int, ids []string, id string) error {
 		if err != nil {
 			return err
 		}
-		if next.TextObject.Font == object.TextObject.Font && next.TextObject.Size == object.TextObject.Size {
+		if next.Type == "TextObject" && next.TextObject.Font == object.TextObject.Font && next.TextObject.Size == object.TextObject.Size {
 			next.TextObject.layout = object.TextObject.layout
 		}
 		switch next.Type {
@@ -322,8 +486,9 @@ func (e *Editor) SetObjectDrawParam(page int, ids []string, id string) error {
 			next.PathObject.DrawParam = id
 		case "ImageObject":
 			next.ImageObject.DrawParam = id
+		case "CompositeObject":
+			next.CompositeObject.states = object.CompositeObject.states
 		}
-		next.CompositeObject.states = object.CompositeObject.states
 		root, err = parseEditorXML(data)
 		if err != nil {
 			return err
@@ -349,7 +514,11 @@ func (e *Editor) AddDrawParam(draw DrawParam) (string, error) {
 	if e.output != nil && e.output.ctx != nil {
 		ctx = e.output.ctx
 	}
-	return e.addDrawParam(ctx, draw)
+	id, err := e.addDrawParam(ctx, draw)
+	if err == nil {
+		e.pinResource(id)
+	}
+	return id, err
 }
 
 // StyleObjects 原子更新对象透明度及文字、路径的填充和描边样式
@@ -386,9 +555,6 @@ func (e *Editor) StyleObjects(page int, ids []string, style ObjectStyle) error {
 // 返回: error 错误信息
 func (e *Editor) CopyStyle(page int, ids []string, source GraphicObject) (err error) {
 	defer e.bindPageIndex(page)()
-	if err := e.validateCopyStyle(source); err != nil {
-		return err
-	}
 	objects, _, err := e.selectedObjects(page, ids)
 	if err != nil || len(objects) == 0 {
 		return err
@@ -404,6 +570,13 @@ func (e *Editor) CopyStyle(page int, ids []string, source GraphicObject) (err er
 			e.restoreResources(rollback)
 		}
 	}()
+	source, err = e.promoteStyleResources(source, e.styleSourceScope(source), e.pageScope, false)
+	if err != nil {
+		return err
+	}
+	if err := e.validateCopyStyle(source); err != nil {
+		return err
+	}
 	source, err = e.explicitDefaultPaint(source)
 	if err != nil {
 		return err
@@ -419,7 +592,8 @@ func (e *Editor) CopyStyle(page int, ids []string, source GraphicObject) (err er
 			if err != nil {
 				return err
 			}
-			objects[i].TextObject = text.withPathStyle(style)
+			updated := text.withPathStyle(style)
+			objects[i].TextObject = &updated
 		}
 		return e.UpdateObjects(page, objects)
 	}
@@ -427,10 +601,11 @@ func (e *Editor) CopyStyle(page int, ids []string, source GraphicObject) (err er
 		object = cloneEditorData(object)
 		switch source.Type {
 		case "PathObject":
-			object.PathObject, err = copyEditorPathStyle(object.PathObject, source.PathObject, editorStrokeScale(source.PathObject.CTM)/editorStrokeScale(object.PathObject.CTM))
+			path, err := copyEditorPathStyle(*object.PathObject, *source.PathObject, editorStrokeScale(source.PathObject.CTM)/editorStrokeScale(object.PathObject.CTM))
 			if err != nil {
 				return err
 			}
+			object.PathObject = &path
 		case "ImageObject":
 			object.ImageObject.Alpha = source.ImageObject.Alpha
 		}
@@ -444,10 +619,8 @@ func (e *Editor) CopyStyle(page int, ids []string, source GraphicObject) (err er
 // 返回: error 错误信息
 func (e *Editor) StyleImageBorders(page int, ids []string, style ImageBorderStyle) error {
 	defer e.bindPageIndex(page)()
-	for _, value := range []*float64{style.LineWidth, style.HorizontalRadius, style.VerticalRadius} {
-		if value != nil && (!finite(*value) || *value < 0) {
-			return fmt.Errorf("border dimensions must be finite and nonnegative")
-		}
+	if err := validateImageBorderStyle(style); err != nil {
+		return err
 	}
 	if style.Color != nil {
 		if err := e.editorColor((*FillColor)(style.Color)); err != nil {
@@ -462,30 +635,7 @@ func (e *Editor) StyleImageBorders(page int, ids []string, style ImageBorderStyl
 		if objects[i].Type != "ImageObject" {
 			return fmt.Errorf("object %q is not an image", ids[i])
 		}
-		if style.Enabled != nil && !*style.Enabled {
-			objects[i].ImageObject.Border = nil
-			continue
-		}
-		border := cloneEditorData(objects[i].ImageObject.Border)
-		if border == nil {
-			if style == (ImageBorderStyle{}) {
-				continue
-			}
-			border = &ImageBorder{}
-		}
-		if style.LineWidth != nil {
-			border.LineWidth = cloneEditorData(style.LineWidth)
-		}
-		if style.HorizontalRadius != nil {
-			border.HorizonalCornerRadius = *style.HorizontalRadius
-		}
-		if style.VerticalRadius != nil {
-			border.VerticalCornerRadius = *style.VerticalRadius
-		}
-		if style.Color != nil {
-			border.BorderColor = (*StrokeColor)(editorStyleColor((*FillColor)(style.Color), (*FillColor)(border.BorderColor)))
-		}
-		objects[i].ImageObject.Border = border
+		applyImageBorderStyle(objects[i].ImageObject, style)
 	}
 	return e.updateObjects(page, objects, true)
 }
@@ -640,17 +790,24 @@ func (e *Editor) lookupDrawParamInScope(scope editorDrawParamScope, id string) *
 	return nil
 }
 
-// editorDrawParam 解析原文档的绘制参数继承链，缺失或循环引用不进入编辑快照
+// editorDrawParam 解析原文档的绘制参数继承链，缺失或循环引用返回错误
 // 入参: id 绘制参数标识, visited 已访问标识
 // 返回: *DrawParam 合并参数, error 错误信息
 func (e *Editor) editorDrawParam(id string, visited map[string]bool) (*DrawParam, error) {
-	return e.editorDrawParamAt(id, 0, e.drawParamScopes(), visited)
+	return e.editorDrawParamAt(id, 0, e.drawParamScopes(), visited, false)
+}
+
+// editorDrawParamOptional 解析绘制参数继承链，不存在的参数引用对齐渲染器静默忽略，仅拒绝循环引用
+// 入参: id 绘制参数标识, visited 已访问标识
+// 返回: *DrawParam 合并参数, error 循环引用错误
+func (e *Editor) editorDrawParamOptional(id string, visited map[string]bool) (*DrawParam, error) {
+	return e.editorDrawParamAt(id, 0, e.drawParamScopes(), visited, true)
 }
 
 // editorDrawParamAt 从指定作用域层级起解析绘制参数，支持同名Relative向上级资源继承
-// 入参: id 绘制参数标识, startLevel 起始层级索引, scopes 作用域链, visited 已访问作用域标识对
+// 入参: id 绘制参数标识, startLevel 起始层级索引, scopes 作用域链, visited 已访问作用域标识对, allowMissing 是否静默忽略缺失参数
 // 返回: *DrawParam 合并参数, error 错误信息
-func (e *Editor) editorDrawParamAt(id string, startLevel int, scopes []editorDrawParamScope, visited map[string]bool) (*DrawParam, error) {
+func (e *Editor) editorDrawParamAt(id string, startLevel int, scopes []editorDrawParamScope, visited map[string]bool, allowMissing bool) (*DrawParam, error) {
 	if id == "" {
 		return &DrawParam{}, nil
 	}
@@ -667,6 +824,9 @@ func (e *Editor) editorDrawParamAt(id string, startLevel int, scopes []editorDra
 		key = normalized
 	}
 	if dp == nil {
+		if allowMissing {
+			return &DrawParam{}, nil
+		}
 		return nil, &EditError{Code: EditUnsupportedStyle, Err: fmt.Errorf("invalid draw parameter reference %q", key)}
 	}
 	visitKey := scopes[foundLevel].key + "\x00" + key
@@ -681,7 +841,7 @@ func (e *Editor) editorDrawParamAt(id string, startLevel int, scopes []editorDra
 	if sameResourceID(dp.Relative, id) {
 		nextStart = foundLevel + 1
 	}
-	base, err := e.editorDrawParamAt(dp.Relative, nextStart, scopes, visited)
+	base, err := e.editorDrawParamAt(dp.Relative, nextStart, scopes, visited, allowMissing)
 	if err != nil {
 		return nil, err
 	}
@@ -700,14 +860,14 @@ func (e *Editor) resolveEditorStyle(object GraphicObject, layer string) (Graphic
 		id = object.PathObject.DrawParam
 	case "ImageObject":
 		for _, id := range []string{layer, object.ImageObject.DrawParam} {
-			if _, err := e.editorDrawParam(id, make(map[string]bool)); err != nil {
+			if _, err := e.editorDrawParamOptional(id, make(map[string]bool)); err != nil {
 				return GraphicObject{}, err
 			}
 		}
 		return object, nil
 	case "CompositeObject":
 		for _, id := range []string{layer, object.CompositeObject.DrawParam} {
-			if _, err := e.editorDrawParam(id, make(map[string]bool)); err != nil {
+			if _, err := e.editorDrawParamOptional(id, make(map[string]bool)); err != nil {
 				return GraphicObject{}, err
 			}
 		}
@@ -718,7 +878,7 @@ func (e *Editor) resolveEditorStyle(object GraphicObject, layer string) (Graphic
 	if layer == "" && id == "" {
 		return object, nil
 	}
-	base, err := e.editorDrawParam(layer, make(map[string]bool))
+	base, err := e.editorDrawParamOptional(layer, make(map[string]bool))
 	if err != nil {
 		return GraphicObject{}, err
 	}
@@ -738,13 +898,14 @@ func (e *Editor) resolveEditorStyleDefaults(object GraphicObject, base *DrawPara
 	default:
 		return cloneEditorData(object), nil
 	}
-	dp, err := e.editorDrawParam(id, make(map[string]bool))
+	dp, err := e.editorDrawParamOptional(id, make(map[string]bool))
 	if err != nil {
 		return GraphicObject{}, err
 	}
+	object = copyEditorGraphicObject(object)
 	style := mergeDrawParam(*base, dp)
 	if object.Type == "PathObject" {
-		obj := &object.PathObject
+		obj := object.PathObject
 		style = mergeDrawParam(*style, &DrawParam{LineWidth: obj.LineWidth, LineWidthSet: obj.LineWidthSet, Join: obj.Join, Cap: obj.Cap,
 			MiterLimit: obj.MiterLimit, MiterLimitSet: obj.MiterLimitSet, DashPattern: obj.DashPattern, DashPatternSet: obj.DashPatternSet, DashOffset: obj.DashOffset,
 			FillColor: obj.FillColor, StrokeColor: obj.StrokeColor})
@@ -756,7 +917,7 @@ func (e *Editor) resolveEditorStyleDefaults(object GraphicObject, base *DrawPara
 		obj.DashPatternSet = style.DashPatternSet
 		obj.FillColor, obj.StrokeColor = style.FillColor, style.StrokeColor
 	} else {
-		obj := &object.TextObject
+		obj := object.TextObject
 		style = mergeDrawParam(*style, &DrawParam{LineWidth: obj.LineWidth, LineWidthSet: obj.LineWidthSet, Join: obj.Join,
 			MiterLimit: obj.MiterLimit, MiterLimitSet: obj.MiterLimitSet, FillColor: obj.FillColor, StrokeColor: obj.StrokeColor, Cap: obj.Cap,
 			DashPattern: obj.DashPattern, DashPatternSet: obj.DashPatternSet, DashOffset: obj.DashOffset})
@@ -768,12 +929,302 @@ func (e *Editor) resolveEditorStyleDefaults(object GraphicObject, base *DrawPara
 		obj.DashPatternSet = style.DashPatternSet
 		obj.FillColor, obj.StrokeColor = style.FillColor, style.StrokeColor
 	}
+	cloned, cloneErr := cloneEditorObject(object)
+	if cloneErr != nil {
+		return GraphicObject{}, cloneErr
+	}
 	for _, color := range []*FillColor{style.FillColor, (*FillColor)(style.StrokeColor)} {
 		if _, err := e.Color(color); err != nil {
-			return GraphicObject{}, &EditError{Code: EditUnsupportedColor, Err: fmt.Errorf("unsupported draw parameter color: %w", err)}
+			return cloned, &EditError{Code: EditUnsupportedColor, Err: fmt.Errorf("unsupported draw parameter color: %w", err)}
 		}
 	}
-	return cloneEditorObject(object)
+	return cloned, nil
+}
+
+// styleSourceScope 读取样式快照携带的源页面或源模板局部资源作用域
+// 入参: source 样式来源快照
+// 返回: []*parsedRes 源局部资源作用域
+func (e *Editor) styleSourceScope(source GraphicObject) []*parsedRes {
+	if source.origin != nil && len(source.origin.pageScope) > 0 {
+		return source.origin.pageScope
+	}
+	if origin := e.snapshotOrigin(source); origin != nil && origin.page != nil && origin.page.original != nil {
+		return origin.page.original.pageResources
+	}
+	return nil
+}
+
+// promoteStyleResources 跨作用域或向文档级资源复制样式时，递归将源私有字体、颜色空间及图案单元内部资源提升为文档级共享资源
+// 入参: source 样式快照, srcScope 源局部资源作用域, dstScope 目标局部资源作用域, forceDoc 是否强制提升为文档级资源
+// 返回: GraphicObject 资源重映射后的样式快照, error 提升错误
+func (e *Editor) promoteStyleResources(source GraphicObject, srcScope, dstScope []*parsedRes, forceDoc bool) (GraphicObject, error) {
+	if e.source == nil || len(srcScope) == 0 {
+		return source, nil
+	}
+	if err := e.prepareSourceIDs(); err != nil {
+		return GraphicObject{}, err
+	}
+	source = copyEditorGraphicObject(source)
+	visiting := make(map[string]bool)
+	promoteRef := func(id *string, kind string) error {
+		if *id == "" {
+			return nil
+		}
+		mapped, _, err := e.promoteScopedResource(*id, kind, srcScope, dstScope, forceDoc, visiting)
+		if err != nil {
+			return err
+		}
+		*id = mapped
+		return nil
+	}
+	var promotePaint func(*FillColor) error
+	var promoteText func(*TextObject) error
+	var promotePath func(*PathObject) error
+	var promoteImage func(*ImageObject) error
+	var promoteComposite func(*CompositeObject) error
+	var promoteObject func(*GraphicObject) error
+	var promotePageBlock func(*PageBlock) error
+	promoteClips := func(clips *Clips) error {
+		if clips == nil {
+			return nil
+		}
+		for i := range clips.Clip {
+			for j := range clips.Clip[i].Area {
+				area := &clips.Clip[i].Area[j]
+				if err := promoteRef(&area.DrawParam, "DrawParam"); err != nil {
+					return err
+				}
+				for k := range area.Path {
+					if err := promotePath(&area.Path[k]); err != nil {
+						return err
+					}
+				}
+				for k := range area.Text {
+					if err := promoteText(&area.Text[k]); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		return nil
+	}
+	promoteText = func(text *TextObject) error {
+		if text == nil {
+			return nil
+		}
+		if err := promoteRef(&text.Font, "Font"); err != nil {
+			return err
+		}
+		if err := promoteRef(&text.DrawParam, "DrawParam"); err != nil {
+			return err
+		}
+		if err := promotePaint(text.FillColor); err != nil {
+			return err
+		}
+		if err := promotePaint((*FillColor)(text.StrokeColor)); err != nil {
+			return err
+		}
+		return promoteClips(text.Clips)
+	}
+	promotePath = func(path *PathObject) error {
+		if path == nil {
+			return nil
+		}
+		if err := promoteRef(&path.DrawParam, "DrawParam"); err != nil {
+			return err
+		}
+		if err := promotePaint(path.FillColor); err != nil {
+			return err
+		}
+		if err := promotePaint((*FillColor)(path.StrokeColor)); err != nil {
+			return err
+		}
+		return promoteClips(path.Clips)
+	}
+	promoteImage = func(img *ImageObject) error {
+		if img == nil {
+			return nil
+		}
+		if err := promoteRef(&img.ResourceID, "Image"); err != nil {
+			return err
+		}
+		if err := promoteRef(&img.Substitution, "Image"); err != nil {
+			return err
+		}
+		if err := promoteRef(&img.ImageMask, "Image"); err != nil {
+			return err
+		}
+		if err := promoteRef(&img.DrawParam, "DrawParam"); err != nil {
+			return err
+		}
+		if img.Border != nil {
+			if err := promotePaint((*FillColor)(img.Border.BorderColor)); err != nil {
+				return err
+			}
+		}
+		return promoteClips(img.Clips)
+	}
+	promoteComposite = func(comp *CompositeObject) error {
+		if comp == nil {
+			return nil
+		}
+		if err := promoteRef(&comp.ResourceID, "CompositeGraphicUnit"); err != nil {
+			return err
+		}
+		if err := promoteRef(&comp.DrawParam, "DrawParam"); err != nil {
+			return err
+		}
+		return promoteClips(comp.Clips)
+	}
+	promoteObject = func(obj *GraphicObject) error {
+		switch obj.Type {
+		case "TextObject":
+			return promoteText(obj.TextObject)
+		case "PathObject":
+			return promotePath(obj.PathObject)
+		case "ImageObject":
+			return promoteImage(obj.ImageObject)
+		case "CompositeObject":
+			return promoteComposite(obj.CompositeObject)
+		}
+		return nil
+	}
+	promotePageBlock = func(pb *PageBlock) error {
+		for i := range pb.Objects {
+			if err := promoteObject(&pb.Objects[i]); err != nil {
+				return err
+			}
+		}
+		for i := range pb.TextObject {
+			if err := promoteText(&pb.TextObject[i]); err != nil {
+				return err
+			}
+		}
+		for i := range pb.PathObject {
+			if err := promotePath(&pb.PathObject[i]); err != nil {
+				return err
+			}
+		}
+		for i := range pb.ImageObject {
+			if err := promoteImage(&pb.ImageObject[i]); err != nil {
+				return err
+			}
+		}
+		for i := range pb.CompositeObject {
+			if err := promoteComposite(&pb.CompositeObject[i]); err != nil {
+				return err
+			}
+		}
+		for i := range pb.PageBlock {
+			if err := promotePageBlock(&pb.PageBlock[i]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	promotePaint = func(paint *FillColor) error {
+		if paint == nil {
+			return nil
+		}
+		if err := promoteRef(&paint.ColorSpace, "ColorSpace"); err != nil {
+			return err
+		}
+		if paint.AxialShd != nil {
+			for i := range paint.AxialShd.Segment {
+				if err := promoteRef(&paint.AxialShd.Segment[i].Color.ColorSpace, "ColorSpace"); err != nil {
+					return err
+				}
+			}
+		}
+		if paint.RadialShd != nil {
+			for i := range paint.RadialShd.Segment {
+				if err := promoteRef(&paint.RadialShd.Segment[i].Color.ColorSpace, "ColorSpace"); err != nil {
+					return err
+				}
+			}
+		}
+		if paint.GouraudShd != nil {
+			for i := range paint.GouraudShd.Point {
+				if err := promoteRef(&paint.GouraudShd.Point[i].Color.ColorSpace, "ColorSpace"); err != nil {
+					return err
+				}
+			}
+			if paint.GouraudShd.BackColor != nil {
+				if err := promoteRef(&paint.GouraudShd.BackColor.ColorSpace, "ColorSpace"); err != nil {
+					return err
+				}
+			}
+		}
+		if paint.LaGouraudShd != nil {
+			for i := range paint.LaGouraudShd.Point {
+				if err := promoteRef(&paint.LaGouraudShd.Point[i].Color.ColorSpace, "ColorSpace"); err != nil {
+					return err
+				}
+			}
+			if paint.LaGouraudShd.BackColor != nil {
+				if err := promoteRef(&paint.LaGouraudShd.BackColor.ColorSpace, "ColorSpace"); err != nil {
+					return err
+				}
+			}
+		}
+		if paint.Pattern != nil {
+			cell := &paint.Pattern.CellContent
+			if err := promoteRef(&cell.Thumbnail, "Image"); err != nil {
+				return err
+			}
+			for i := range cell.Objects {
+				if err := promoteObject(&cell.Objects[i]); err != nil {
+					return err
+				}
+			}
+			for i := range cell.TextObject {
+				if err := promoteText(&cell.TextObject[i]); err != nil {
+					return err
+				}
+			}
+			for i := range cell.PathObject {
+				if err := promotePath(&cell.PathObject[i]); err != nil {
+					return err
+				}
+			}
+			for i := range cell.ImageObject {
+				if err := promoteImage(&cell.ImageObject[i]); err != nil {
+					return err
+				}
+			}
+			for i := range cell.CompositeObject {
+				if err := promoteComposite(&cell.CompositeObject[i]); err != nil {
+					return err
+				}
+			}
+			for i := range cell.PageBlock {
+				if err := promotePageBlock(&cell.PageBlock[i]); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	switch source.Type {
+	case "TextObject":
+		if err := promoteRef(&source.TextObject.Font, "Font"); err != nil {
+			return GraphicObject{}, err
+		}
+		if err := promotePaint(source.TextObject.FillColor); err != nil {
+			return GraphicObject{}, err
+		}
+		if err := promotePaint((*FillColor)(source.TextObject.StrokeColor)); err != nil {
+			return GraphicObject{}, err
+		}
+	case "PathObject":
+		if err := promotePaint(source.PathObject.FillColor); err != nil {
+			return GraphicObject{}, err
+		}
+		if err := promotePaint((*FillColor)(source.PathObject.StrokeColor)); err != nil {
+			return GraphicObject{}, err
+		}
+	}
+	return source, nil
 }
 
 // styleObject 仅替换请求的外观字段，保留内容、定位及未修改样式
@@ -798,6 +1249,7 @@ func (e *Editor) styleObject(object GraphicObject, style ObjectStyle) (GraphicOb
 			}
 		}
 	}
+	object = copyEditorGraphicObject(object)
 	switch object.Type {
 	case "ImageObject":
 		if style.Alpha != nil {
@@ -808,9 +1260,11 @@ func (e *Editor) styleObject(object GraphicObject, style ObjectStyle) (GraphicOb
 			object.CompositeObject.Alpha = style.Alpha
 		}
 	case "TextObject", "PathObject":
-		path := object.PathObject
+		var path PathObject
 		if object.Type == "TextObject" {
 			path = object.TextObject.pathStyle()
+		} else {
+			path = *object.PathObject
 		}
 		if style.Alpha != nil {
 			path.Alpha = style.Alpha
@@ -857,9 +1311,10 @@ func (e *Editor) styleObject(object GraphicObject, style ObjectStyle) (GraphicOb
 			}
 		}
 		if object.Type == "TextObject" {
-			object.TextObject = object.TextObject.withPathStyle(path)
+			updated := object.TextObject.withPathStyle(path)
+			object.TextObject = &updated
 		} else {
-			object.PathObject = path
+			object.PathObject = &path
 		}
 	default:
 		return GraphicObject{}, fmt.Errorf("unsupported object type %q", object.Type)
@@ -875,14 +1330,15 @@ func (e *Editor) validateCopyStyle(source GraphicObject) error {
 	var colors []*FillColor
 	switch source.Type {
 	case "TextObject":
-		return e.validateCopyStyle(GraphicObject{Type: "PathObject", PathObject: source.TextObject.pathStyle()})
+		path := source.TextObject.pathStyle()
+		return e.validateCopyStyle(GraphicObject{Type: "PathObject", PathObject: &path})
 	case "PathObject":
 		from := source.PathObject
 		alpha, colors = from.Alpha, []*FillColor{from.FillColor, (*FillColor)(from.StrokeColor)}
 		if from.DrawParam != "" {
 			return fmt.Errorf("style source must have resolved draw parameters")
 		}
-		if err := validateEditorStroke(from); err != nil {
+		if err := validateEditorStroke(*from); err != nil {
 			return err
 		}
 	case "ImageObject":
@@ -928,4 +1384,44 @@ func (v *editorValidation) validateImageBorder(border *ImageBorder) error {
 		return err
 	}
 	return v.editorColor((*FillColor)(border.BorderColor))
+}
+
+// UpdatePathStyle 原子更新选中路径对象的页面坐标样式，保留未修改属性并计入一次撤销记录
+// 线宽按各对象CTM折算为局部线宽，开放图形自动禁填并保持描边
+// 入参: page 页面索引, ids 不重复的路径对象标识列表, style 样式增量
+// 返回: error 校验或更新错误
+func (e *Editor) UpdatePathStyle(page int, ids []string, style PathStyle) error {
+	defer e.bindPageIndex(page)()
+	for _, value := range []*FillColor{style.FillColor, (*FillColor)(style.StrokeColor)} {
+		if value != nil {
+			if err := e.editorColor(value); err != nil {
+				return err
+			}
+		}
+	}
+	objects, _, err := e.selectedObjects(page, ids)
+	if err != nil || len(objects) == 0 {
+		return err
+	}
+	paint := style.Fill != nil || style.Stroke != nil || style.FillColor != nil || style.StrokeColor != nil || style.LineWidth != nil || style.Cap != nil || style.Join != nil || style.MiterLimit != nil || style.DashPattern != nil || style.DashOffset != nil
+	for i := range objects {
+		if objects[i].Type != "PathObject" {
+			return fmt.Errorf("object %q is not a path", ids[i])
+		}
+		if paint {
+			capability, err := e.ObjectCapabilities(page, ids[i])
+			if err != nil {
+				return err
+			}
+			if !capability.Paint {
+				return fmt.Errorf("object %q cannot be painted: %w", ids[i], capability.editError())
+			}
+		}
+		updated, err := StylePath(*objects[i].PathObject, style)
+		if err != nil {
+			return err
+		}
+		objects[i].PathObject = &updated
+	}
+	return e.updateObjects(page, objects, true)
 }

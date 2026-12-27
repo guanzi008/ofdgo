@@ -2,6 +2,12 @@
 
 package webview
 
-import "net/http"
+import (
+	"net/http"
+
+	"github.com/xiaoqidun/guigo"
+)
 
 func setGTK3Headers(http.Header, bool) {}
+
+func configureGTK3Resources(*guigo.WindowOptions) {}

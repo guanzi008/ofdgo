@@ -15,10 +15,12 @@
 package ofdgo
 
 import (
+	"bytes"
 	"context"
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"iter"
 	"maps"
 	"os"
@@ -134,6 +136,55 @@ func annotationInfo(index int, pageID string, annotation Annotation) AnnotationI
 	}
 }
 
+// yieldPageBlockPtrs 递归按绘制顺序遍历页块中的图形对象指针
+// 入参: block 页块, prefix 父级页块标识栈, yield 回调函数
+// 返回: bool 是否继续遍历
+func yieldPageBlockPtrs(block *PageBlock, prefix []string, yield func(*GraphicObject) bool) bool {
+	stack := append(slices.Clone(prefix), block.ID)
+	if len(block.Objects) != 0 {
+		for i := range block.Objects {
+			item := block.Objects[i]
+			if len(item.pageBlocks) == 0 {
+				item.pageBlocks = stack
+			}
+			if !yield(&item) {
+				return false
+			}
+		}
+		return true
+	}
+	for i := range block.TextObject {
+		item := GraphicObject{Type: "TextObject", TextObject: &block.TextObject[i], pageBlocks: stack}
+		if !yield(&item) {
+			return false
+		}
+	}
+	for i := range block.PathObject {
+		item := GraphicObject{Type: "PathObject", PathObject: &block.PathObject[i], pageBlocks: stack}
+		if !yield(&item) {
+			return false
+		}
+	}
+	for i := range block.ImageObject {
+		item := GraphicObject{Type: "ImageObject", ImageObject: &block.ImageObject[i], pageBlocks: stack}
+		if !yield(&item) {
+			return false
+		}
+	}
+	for i := range block.CompositeObject {
+		item := GraphicObject{Type: "CompositeObject", CompositeObject: &block.CompositeObject[i], pageBlocks: stack}
+		if !yield(&item) {
+			return false
+		}
+	}
+	for i := range block.PageBlock {
+		if !yieldPageBlockPtrs(&block.PageBlock[i], stack, yield) {
+			return false
+		}
+	}
+	return true
+}
+
 // UnmarshalXML 解析注释入口，按命名空间读取直接页面引用
 // 入参: d XML解码器, start 起始节点
 // 返回: error 解析错误
@@ -240,6 +291,30 @@ func (p *AnnotationParameter) UnmarshalXML(d *xml.Decoder, start xml.StartElemen
 	return nil
 }
 
+// HasAnnotations 快速判断当前文档是否声明了注解入口或内存存在批注，不执行额外包内读取
+// 返回: bool 是否可能存在注解
+func (r *Reader) HasAnnotations() bool {
+	if r == nil {
+		return false
+	}
+	if len(r.annots) > 0 {
+		for _, list := range r.annots {
+			if len(list) > 0 {
+				return true
+			}
+		}
+	}
+	doc := r.doc
+	if doc == nil {
+		var err error
+		doc, err = r.docStructure()
+		if err != nil || doc == nil {
+			return false
+		}
+	}
+	return strings.TrimSpace(doc.Annotations) != ""
+}
+
 // AnnotationInfos 按页面顺序获取注释信息，包含不可见注释
 // 返回: []AnnotationInfo 注释信息, error 错误信息
 func (r *Reader) AnnotationInfos() ([]AnnotationInfo, error) {
@@ -255,22 +330,59 @@ func (r *Reader) AnnotationInfos() ([]AnnotationInfo, error) {
 // 入参: ctx 取消上下文, visit 摘要回调，返回错误即停止, indexes 零基页面索引
 // 返回: error 读取、回调或取消错误
 func (r *Reader) WalkAnnotationInfos(ctx context.Context, visit func(AnnotationInfo) error, indexes ...int) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	doc, err := r.docStructureContext(ctx)
 	if err != nil {
 		return err
 	}
-	if len(indexes) == 0 {
-		indexes = make([]int, len(doc.Pages.Page))
-		for index := range indexes {
-			indexes[index] = index
+	pageCount := len(doc.Pages.Page)
+	for _, index := range indexes {
+		if index < 0 || index >= pageCount {
+			return fmt.Errorf("page index out of range: %d", index)
 		}
+	}
+	if strings.TrimSpace(doc.Annotations) == "" && len(r.annots) == 0 {
+		return ctx.Err()
+	}
+	if len(indexes) == 0 {
+		if err := r.ensureAnnotationIndexContext(ctx); err != nil {
+			return err
+		}
+		if len(r.pageAnnotFiles) == 0 && len(r.annots) == 0 {
+			return ctx.Err()
+		}
+		for index, page := range doc.Pages.Page {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			pageID := page.ID
+			resolvedID := r.resolveAnnotPageID(pageID)
+			if len(r.pageAnnotFiles[resolvedID]) == 0 && len(r.annots[resolvedID]) == 0 {
+				continue
+			}
+			annotations, err := r.pageAnnotationsContext(ctx, pageID)
+			if err != nil {
+				return err
+			}
+			for _, annotation := range annotations {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				if err := visit(annotationInfo(index, pageID, annotation)); err != nil {
+					return err
+				}
+			}
+		}
+		return ctx.Err()
 	}
 	for _, index := range indexes {
 		if err := ctx.Err(); err != nil {
 			return err
-		}
-		if index < 0 || index >= len(doc.Pages.Page) {
-			return fmt.Errorf("page index out of range: %d", index)
 		}
 		pageID := doc.Pages.Page[index].ID
 		annotations, err := r.pageAnnotationsContext(ctx, pageID)
@@ -348,26 +460,26 @@ func (a *Appearance) objects() iter.Seq[*GraphicObject] {
 			}
 			return
 		}
-		for _, object := range a.TextObject {
-			item := GraphicObject{Type: "TextObject", TextObject: object}
+		for i := range a.TextObject {
+			item := GraphicObject{Type: "TextObject", TextObject: &a.TextObject[i]}
 			if !yield(&item) {
 				return
 			}
 		}
-		for _, object := range a.PathObject {
-			item := GraphicObject{Type: "PathObject", PathObject: object}
+		for i := range a.PathObject {
+			item := GraphicObject{Type: "PathObject", PathObject: &a.PathObject[i]}
 			if !yield(&item) {
 				return
 			}
 		}
-		for _, object := range a.ImageObject {
-			item := GraphicObject{Type: "ImageObject", ImageObject: object}
+		for i := range a.ImageObject {
+			item := GraphicObject{Type: "ImageObject", ImageObject: &a.ImageObject[i]}
 			if !yield(&item) {
 				return
 			}
 		}
-		for _, object := range a.CompositeObject {
-			item := GraphicObject{Type: "CompositeObject", CompositeObject: object}
+		for i := range a.CompositeObject {
+			item := GraphicObject{Type: "CompositeObject", CompositeObject: &a.CompositeObject[i]}
 			if !yield(&item) {
 				return
 			}
@@ -378,66 +490,6 @@ func (a *Appearance) objects() iter.Seq[*GraphicObject] {
 			}
 		}
 	}
-}
-
-// yieldPageBlockPtrs 递归按绘制顺序遍历页块中的图形对象指针
-// 入参: block 页块, prefix 父级页块标识栈, yield 回调函数
-// 返回: bool 是否继续遍历
-func yieldPageBlockPtrs(block *PageBlock, prefix []string, yield func(*GraphicObject) bool) bool {
-	stack := append(slices.Clone(prefix), block.ID)
-	if len(block.Objects) != 0 {
-		for i := range block.Objects {
-			item := block.Objects[i]
-			if len(item.pageBlocks) == 0 {
-				item.pageBlocks = stack
-			}
-			if !yield(&item) {
-				return false
-			}
-		}
-		return true
-	}
-	for _, object := range block.TextObject {
-		item := GraphicObject{Type: "TextObject", TextObject: object, pageBlocks: stack}
-		if !yield(&item) {
-			return false
-		}
-	}
-	for _, object := range block.PathObject {
-		item := GraphicObject{Type: "PathObject", PathObject: object, pageBlocks: stack}
-		if !yield(&item) {
-			return false
-		}
-	}
-	for _, object := range block.ImageObject {
-		item := GraphicObject{Type: "ImageObject", ImageObject: object, pageBlocks: stack}
-		if !yield(&item) {
-			return false
-		}
-	}
-	for _, object := range block.CompositeObject {
-		item := GraphicObject{Type: "CompositeObject", CompositeObject: object, pageBlocks: stack}
-		if !yield(&item) {
-			return false
-		}
-	}
-	for i := range block.PageBlock {
-		if !yieldPageBlockPtrs(&block.PageBlock[i], stack, yield) {
-			return false
-		}
-	}
-	return true
-}
-
-// annotationInfos 提取已加载页面的注释摘要列表
-// 入参: index 页面索引, pageID 页面标识
-// 返回: []AnnotationInfo 注释信息
-func (r *Reader) annotationInfos(index int, pageID string) []AnnotationInfo {
-	var infos []AnnotationInfo
-	for _, annotation := range r.annots[r.resolveAnnotPageID(pageID)] {
-		infos = append(infos, annotationInfo(index, pageID, annotation))
-	}
-	return infos
 }
 
 // ensureAnnotationIndexContext 按需读取文档注释入口索引，不解析分页外观内容
@@ -617,18 +669,21 @@ func (r *Reader) pageAnnotationsContext(ctx context.Context, pageID string) ([]A
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		af, err := r.openFile(annotPath)
+		raw, err := r.readFileViewContext(ctx, annotPath)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
 			return nil, fmt.Errorf("open page annotation %s: %w", annotPath, err)
 		}
-		var pageAnnot PageAnnot
-		err = xml.NewDecoder(imageInput{ReadCloser: af, ctx: ctx}).Decode(&pageAnnot)
-		_ = af.Close()
-		if err != nil {
-			return nil, fmt.Errorf("parse page annotation %s: %w", annotPath, err)
+		pageAnnot, fastOK, fastErr := decodePageAnnotFast(ctx, raw)
+		if fastErr != nil {
+			return nil, fastErr
+		}
+		if !fastOK {
+			if err := xml.NewDecoder(imageInput{ReadCloser: io.NopCloser(bytes.NewReader(raw)), ctx: ctx}).Decode(&pageAnnot); err != nil {
+				return nil, fmt.Errorf("parse page annotation %s: %w", annotPath, err)
+			}
 		}
 		loaded = append(loaded, pageAnnot.Annot...)
 	}
@@ -639,7 +694,11 @@ func (r *Reader) pageAnnotationsContext(ctx context.Context, pageID string) ([]A
 		r.annots = make(map[string][]Annotation)
 	}
 	if len(loaded) > 0 {
-		r.annots[resolvedID] = append(r.annots[resolvedID], loaded...)
+		if existing := r.annots[resolvedID]; len(existing) == 0 {
+			r.annots[resolvedID] = loaded
+		} else {
+			r.annots[resolvedID] = slices.Concat(existing, loaded)
+		}
 		if r.annotCanon != nil {
 			if canon := editorResourceID(resolvedID); canon != "" {
 				if prev, exists := r.annotCanon[canon]; !exists || resolvedID < prev {
@@ -683,13 +742,20 @@ func (r *Reader) annotationIndexContext(ctx context.Context, doc *Document) (Ann
 		return Annotations{}, nil
 	}
 	annPath := r.ResPath(doc.Annotations)
-	f, err := r.openFile(annPath)
+	data, release, err := r.readFileViewPooledContext(ctx, annPath)
 	if err != nil {
 		return Annotations{}, err
 	}
-	defer f.Close()
-	var annotations Annotations
-	if err := xml.NewDecoder(imageInput{ReadCloser: f, ctx: ctx}).Decode(&annotations); err != nil {
+	annotations, fastOK, fastErr := decodeAnnotationsFast(ctx, data)
+	if fastErr != nil {
+		release()
+		return Annotations{}, fastErr
+	}
+	if !fastOK {
+		err = xml.NewDecoder(imageInput{ReadCloser: io.NopCloser(bytes.NewReader(data)), ctx: ctx}).Decode(&annotations)
+	}
+	release()
+	if err != nil {
 		return Annotations{}, err
 	}
 	pageIDs := make(map[string]string, len(doc.Pages.Page))

@@ -22,6 +22,7 @@ import (
 	"maps"
 	"math"
 	"path"
+	"slices"
 	"strings"
 	"time"
 )
@@ -69,18 +70,22 @@ func NewImageStampAnnotation(options ImageStampOptions) (Annotation, error) {
 		value := *options.Alpha
 		alpha = &value
 	}
+	outerBox := options.Box
 	ctm := Matrix{a: options.Box.W, d: options.Box.H}
 	if options.Angle != 0 {
-		rad := options.Angle * math.Pi / 180
-		cos, sin := math.Cos(rad), math.Sin(rad)
-		rot := Matrix{a: cos, b: sin, c: -sin, d: cos}
-		ctm = TranslationMatrix(options.Box.W/2, options.Box.H/2).Multiply(rot).Multiply(TranslationMatrix(-options.Box.W/2, -options.Box.H/2)).Multiply(ctm)
+		rot, rotErr := editorRotationAngle(options.Angle)
+		if rotErr != nil {
+			return Annotation{}, rotErr
+		}
+		cx, cy := options.Box.X+options.Box.W/2, options.Box.Y+options.Box.H/2
+		outerBox = TranslationMatrix(cx, cy).Multiply(rot).Multiply(TranslationMatrix(-cx, -cy)).TransformBox(options.Box)
+		ctm = TranslationMatrix(outerBox.W/2, outerBox.H/2).Multiply(rot).Multiply(TranslationMatrix(-options.Box.W/2, -options.Box.H/2)).Multiply(ctm)
 	}
 	object := GraphicObject{
 		Type: "ImageObject",
-		ImageObject: ImageObject{
+		ImageObject: &ImageObject{
 			ResourceID: options.ResourceID,
-			Boundary:   editorBoxString(Box{W: options.Box.W, H: options.Box.H}),
+			Boundary:   editorBoxString(Box{W: outerBox.W, H: outerBox.H}),
 			CTM:        ctm.String(),
 			Alpha:      alpha,
 		},
@@ -90,7 +95,7 @@ func NewImageStampAnnotation(options ImageStampOptions) (Annotation, error) {
 		Creator: options.Creator,
 		Remark:  options.Remark,
 		Appearance: &Appearance{
-			Boundary: editorBoxString(options.Box),
+			Boundary: editorBoxString(outerBox),
 			Objects:  []GraphicObject{object},
 		},
 	}, nil
@@ -134,6 +139,11 @@ func (e *Editor) AddAnnotationsContext(ctx context.Context, pages []int, annotat
 	for _, page := range pages {
 		if page < 0 || page >= len(e.pages) {
 			return nil, fmt.Errorf("page index %d out of range", page)
+		}
+	}
+	if e.pendingImport != nil {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return nil, err
 		}
 	}
 	var ids []string
@@ -182,13 +192,27 @@ func (e *Editor) Annotations(index int) ([]AnnotationInfo, error) {
 	if index < 0 || index >= len(e.pages) {
 		return nil, fmt.Errorf("page index %d out of range", index)
 	}
+	if e.pendingImport != nil && !e.materializingPending {
+		if err := e.ensurePendingPageContext(context.Background(), index); err != nil {
+			return nil, err
+		}
+	}
 	if e.source == nil {
 		return nil, nil
 	}
 	if _, err := e.source.reader.docInternal(); err != nil {
 		return nil, err
 	}
-	return e.source.reader.annotationInfos(index, e.pages[index].ID), nil
+	pageID := e.pages[index].ID
+	annotations, err := e.source.reader.pageAnnotationsContext(context.Background(), pageID)
+	if err != nil {
+		return nil, err
+	}
+	infos := make([]AnnotationInfo, len(annotations))
+	for i, annotation := range annotations {
+		infos[i] = annotationInfo(index, pageID, annotation)
+	}
+	return infos, nil
 }
 
 // UpdateAnnotation 修改注解说明和作者，保留外观、动作、参数及扩展字段
@@ -441,10 +465,11 @@ func (e *Editor) TransformAnnotations(page int, ids []string, matrix Matrix) err
 	return e.Transaction(func(edit *Editor) error {
 		seen := make(map[string]bool)
 		for _, id := range ids {
-			if seen[id] {
+			key := editorResourceID(id)
+			if seen[key] {
 				return fmt.Errorf("duplicate annotation ID %q", id)
 			}
-			seen[id] = true
+			seen[key] = true
 			annotation, err := edit.Annotation(page, id)
 			if err != nil {
 				return err
@@ -459,16 +484,58 @@ func (e *Editor) TransformAnnotations(page int, ids []string, matrix Matrix) err
 			if err != nil {
 				return err
 			}
-			bounds := matrix.TransformBox(box)
-			if !finite(bounds.X) || !finite(bounds.Y) || !finite(bounds.W) || !finite(bounds.H) || bounds.W < 0 || bounds.H < 0 {
-				return fmt.Errorf("annotation transform exceeds finite range")
-			}
 			path := ObjectPath{Annotation: id}
-			reader, _, _, members, err := edit.compositeScope(page, path)
+			reader, renderer, _, members, err := edit.compositeScope(page, path)
 			if err != nil {
 				return err
 			}
+			bounds := matrix.TransformBox(box)
+			if !matrixAxisAligned(matrix) && len(members) > 0 {
+				var pts []Point
+				allTight := true
+				for _, m := range members {
+					rawB, rawCTM := editorGeometry(m.object)
+					mb, parseErr := ParseBox(rawB)
+					if parseErr != nil || mb.W <= 0 || mb.H <= 0 {
+						allTight = false
+						break
+					}
+					mCTM := NewMatrix(rawCTM)
+					if m.object.Type == "ImageObject" && rawCTM == "" {
+						mCTM = Matrix{a: mb.W, d: mb.H}
+					}
+					var unitExtent Box
+					if m.object.Type == "CompositeObject" && m.ref != nil && m.ref.unit != nil && m.ref.unit.Width > 0 && m.ref.unit.Height > 0 {
+						unitExtent = Box{W: m.ref.unit.Width, H: m.ref.unit.Height}
+					}
+					parentMat := matrix.Multiply(m.parent)
+					layerDP := ""
+					for i := len(m.drawParams) - 1; i >= 0; i-- {
+						if m.drawParams[i] != "" {
+							layerDP = m.drawParams[i]
+							break
+						}
+					}
+					intrinsic, clipped, _ := objectIntrinsicBounds(m.object, parentMat, renderer, layerDP, unitExtent)
+					tb := tightTransformedBoundsResolved(m.object, mb, mCTM, parentMat, intrinsic, true, clipped)
+					pts = append(pts, Point{tb.X, tb.Y}, Point{tb.X + tb.W, tb.Y + tb.H})
+				}
+				if allTight && len(pts) > 0 {
+					if tight, ok := pointsBounds(pts); ok && tight.W > 0 && tight.H > 0 {
+						ix1 := math.Max(bounds.X, tight.X)
+						iy1 := math.Max(bounds.Y, tight.Y)
+						ix2 := math.Min(bounds.X+bounds.W, tight.X+tight.W)
+						iy2 := math.Min(bounds.Y+bounds.H, tight.Y+tight.H)
+						if ix2 > ix1 && iy2 > iy1 {
+							bounds = Box{X: ix1, Y: iy1, W: ix2 - ix1, H: iy2 - iy1}
+						}
+					}
+				}
+			}
 			reader.Close()
+			if !finite(bounds.X) || !finite(bounds.Y) || !finite(bounds.W) || !finite(bounds.H) || bounds.W < 0 || bounds.H < 0 {
+				return fmt.Errorf("annotation transform exceeds finite range")
+			}
 			indexes := make([]int, len(members))
 			for i := range indexes {
 				indexes[i] = i
@@ -568,6 +635,11 @@ func (e *Editor) editAnnotations(index int, ids []string, edit func([]byte, *edi
 	if len(wanted) == 0 {
 		return nil
 	}
+	if e.pendingImport != nil && !e.materializingPending {
+		if err := e.EnsureComplete(context.Background()); err != nil {
+			return err
+		}
+	}
 	if e.source == nil || e.source.document.Annotations == "" {
 		return fmt.Errorf("page has no annotations")
 	}
@@ -587,6 +659,12 @@ func (e *Editor) editAnnotations(index int, ids []string, edit func([]byte, *edi
 	parts := make(map[string][]byte)
 	var patches []editorXMLPatch
 	found := make(map[string]bool, len(ids))
+	retiredFiles := make(map[string]bool)
+	deletedAnnots := make(map[string]bool)
+	deletedRawAnnots := make(map[string]bool)
+	deletedRichIDs := make(map[string]bool)
+	hasRichIndex := len(e.richTextMetadataIndex().entries) > 0 || len(e.tableMetadataIndex().entries) > 0 || len(e.barcodeMetadataIndex().entries) > 0
+	pageEmptied := false
 	remaining := 0
 	pageID := editorResourceID(e.pages[index].ID)
 	for _, ref := range root.children {
@@ -613,6 +691,23 @@ func (e *Editor) editAnnotations(index int, ids []string, edit func([]byte, *edi
 		if err != nil {
 			return err
 		}
+		var skipRes map[string]bool
+		if hasRichIndex {
+			restoreScope := e.bindPageIndex(index)
+			skipRes = e.pageActiveCompositeResources(index, nil)
+			if skipRes == nil {
+				skipRes = make(map[string]bool)
+			}
+			for _, other := range page.children {
+				if !other.matchesOFD("Annot") || wanted[editorResourceID(other.attr("ID"))] {
+					continue
+				}
+				if app := other.child("Appearance"); app != nil {
+					e.collectActiveCompositeResourcesFromXML(app, skipRes, make(map[string]bool))
+				}
+			}
+			restoreScope()
+		}
 		var changes []editorXMLPatch
 		count := 0
 		for _, node := range page.children {
@@ -620,7 +715,8 @@ func (e *Editor) editAnnotations(index int, ids []string, edit func([]byte, *edi
 				continue
 			}
 			count++
-			id := editorResourceID(node.attr("ID"))
+			rawID := node.attr("ID")
+			id := editorResourceID(rawID)
 			if !wanted[id] {
 				continue
 			}
@@ -634,6 +730,17 @@ func (e *Editor) editAnnotations(index int, ids []string, edit func([]byte, *edi
 			}
 			if value == nil {
 				count--
+				deletedAnnots[id] = true
+				if rawID != "" {
+					deletedRawAnnots[rawID] = true
+				}
+				if hasRichIndex {
+					if app := node.child("Appearance"); app != nil {
+						restoreScope := e.bindPageIndex(index)
+						e.collectCompositeXMLIDs(app, deletedRichIDs, make(map[string]bool), skipRes)
+						restoreScope()
+					}
+				}
 			}
 			if !bytes.Equal(value, content[node.start:node.end]) {
 				changes = append(changes, editorXMLPatch{node.start, node.end, value})
@@ -656,8 +763,9 @@ func (e *Editor) editAnnotations(index int, ids []string, edit func([]byte, *edi
 		if count == 0 {
 			patches = append(patches, editorXMLPatch{ref.start, ref.end, nil})
 			remaining--
+			pageEmptied = true
 			if !sharedFile {
-				parts[file] = editorPatchXML(content, changes)
+				retiredFiles[file] = true
 			}
 			continue
 		}
@@ -675,8 +783,8 @@ func (e *Editor) editAnnotations(index int, ids []string, edit func([]byte, *edi
 		}
 	}
 	if len(patches) != 0 {
-		parts[name] = editorPatchXML(data, patches)
 		if remaining == 0 {
+			retiredFiles[name] = true
 			docName, err := editorPageLocation(reader, nil, "", "/"+reader.documentRoot)
 			if err != nil {
 				return err
@@ -693,14 +801,129 @@ func (e *Editor) editAnnotations(index int, ids []string, edit func([]byte, *edi
 			if err != nil {
 				return err
 			}
+		} else {
+			parts[name] = editorPatchXML(data, patches)
 		}
 	}
 	if len(parts) == 0 {
 		return nil
 	}
-	base, err := e.annotationStructureSource(index, wanted)
-	if err != nil {
-		return err
+	commit := func(ed *Editor) error {
+		base, err := ed.annotationStructureSource(index, wanted)
+		if err != nil {
+			return err
+		}
+		next := *base
+		if len(retiredFiles) > 0 {
+			retired := maps.Clone(next.retiredAttachments)
+			if retired == nil {
+				retired = make(map[string]bool, len(retiredFiles))
+			}
+			maps.Copy(retired, retiredFiles)
+			next.retiredAttachments = retired
+		}
+		if len(deletedAnnots) > 0 && len(next.annotationStates) > 0 {
+			states := maps.Clone(next.annotationStates)
+			rawPageID := ed.pages[index].ID
+			for id := range deletedAnnots {
+				delete(states, rawPageID+"/"+id)
+				if pageID != rawPageID {
+					delete(states, pageID+"/"+id)
+				}
+			}
+			for rawID := range deletedRawAnnots {
+				if deletedAnnots[rawID] {
+					continue
+				}
+				delete(states, rawPageID+"/"+rawID)
+				if pageID != rawPageID {
+					delete(states, pageID+"/"+rawID)
+				}
+			}
+			next.annotationStates = states
+		}
+		if pageEmptied && next.annotationPages[ed.pages[index].ID] {
+			pages := maps.Clone(next.annotationPages)
+			delete(pages, ed.pages[index].ID)
+			next.annotationPages = pages
+		}
+		return ed.commitAnnotationParts(&next, parts)
 	}
-	return e.commitAnnotationParts(base, parts)
+	if len(deletedRichIDs) > 0 {
+		richIDs := slices.Collect(maps.Keys(deletedRichIDs))
+		return e.Transaction(func(ed *Editor) error {
+			if err := ed.cleanupRichTextMetadata(index, richIDs); err != nil {
+				return err
+			}
+			return commit(ed)
+		})
+	}
+	return commit(e)
+}
+
+// clipAnnotationToBox 将部分越界注解的外观边界裁交至目标矩形并同步平移外观成员坐标
+// 入参: page 零基页码, id 注解标识, box 目标裁剪矩形
+// 返回: error 裁剪或写入错误
+func (e *Editor) clipAnnotationToBox(page int, id string, box Box) error {
+	return e.Transaction(func(edit *Editor) error {
+		annotation, err := edit.Annotation(page, id)
+		if err != nil {
+			return err
+		}
+		if annotation.Appearance == nil {
+			return nil
+		}
+		before, err := ParseBox(annotation.Appearance.Boundary)
+		if err != nil {
+			return err
+		}
+		x1 := math.Max(before.X, box.X)
+		y1 := math.Max(before.Y, box.Y)
+		x2 := math.Min(before.X+before.W, box.X+box.W)
+		y2 := math.Min(before.Y+before.H, box.Y+box.H)
+		if x2 < x1 || y2 < y1 {
+			return nil
+		}
+		clipped := Box{X: x1, Y: y1, W: x2 - x1, H: y2 - y1}
+		if math.Abs(clipped.X-before.X) <= 1e-6 && math.Abs(clipped.Y-before.Y) <= 1e-6 && math.Abs(clipped.W-before.W) <= 1e-6 && math.Abs(clipped.H-before.H) <= 1e-6 {
+			return nil
+		}
+		if math.Abs(clipped.X-before.X) > 1e-6 || math.Abs(clipped.Y-before.Y) > 1e-6 {
+			path := ObjectPath{Annotation: id}
+			reader, _, _, members, err := edit.compositeScope(page, path)
+			if err != nil {
+				return err
+			}
+			reader.Close()
+			if len(members) > 0 {
+				indexes := make([]int, len(members))
+				for i := range indexes {
+					indexes[i] = i
+				}
+				shift := TranslationMatrix(before.X-clipped.X, before.Y-clipped.Y)
+				if err := edit.changeCompositeObjects(page, path, indexes, func(Box) Matrix { return shift }); err != nil {
+					return err
+				}
+			}
+		}
+		return edit.editAnnotations(page, []string{id}, func(data []byte, node *editorXML) ([]byte, error) {
+			fragment, err := editorXMLStandalone(data[node.start:node.end], node)
+			if err != nil {
+				return nil, err
+			}
+			root, err := parseEditorXML(fragment)
+			if err != nil {
+				return nil, err
+			}
+			appearance := root.child("Appearance")
+			if appearance == nil {
+				return fragment, nil
+			}
+			updated, err := editorXMLAttribute(fragment, appearance, "Boundary", editorBoxString(clipped))
+			if err != nil {
+				return nil, err
+			}
+			return editorAnnotationDate(editorPatchXML(fragment, []editorXMLPatch{{appearance.start, appearance.end, updated}}))
+		})
+	})
 }

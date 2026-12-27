@@ -26,7 +26,6 @@ import (
 	"image/color"
 	"io"
 	"maps"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -52,6 +51,8 @@ type richTextMetadata struct {
 // richTextSnapshot 保存对象及嵌套成员的不可变编辑语义，成员按绘制顺序定位
 type richTextSnapshot struct {
 	metadata *richTextMetadata
+	table    *tableMetadata
+	barcode  *barcodeMetadata
 	children map[int]*richTextSnapshot
 }
 
@@ -75,6 +76,7 @@ type richTextIndex struct {
 	revision      uint64
 	remaps        map[string]int
 	entries       map[string]richTextEntry
+	hasObj        map[string]bool
 	layouts       map[string]textLayoutEntry
 	objectLayouts map[string]textLayoutEntry
 	ambiguousObjs map[string]bool
@@ -85,6 +87,24 @@ type richTextIndex struct {
 type textLayoutGroup struct {
 	metadata string
 	refs     []StructureReference
+}
+
+// richTextMetadataItem 表示单条待批量写入聚合富文本标引的元数据条目
+type richTextMetadataItem struct {
+	page    int
+	pageID  string
+	id      string
+	payload []byte
+}
+
+// memberTemplateID 返回成员实际归属的模板标识，优先取嵌套子模板标识，其次取路径模板标识
+// 入参: member 复合成员快照, path 父容器路径
+// 返回: string 归属模板标识，非模板对象返回空字符串
+func memberTemplateID(member CompositeMember, path ObjectPath) string {
+	if member.templateID != "" {
+		return member.templateID
+	}
+	return path.Template
 }
 
 // isRichTextAggregateRoot 判断富文本标引根节点是否采用多条目聚合结构
@@ -149,31 +169,65 @@ func richTextPlacement(meta richTextMetadata, matrix Matrix) CompositeObject {
 	return CompositeObject{Boundary: editorBoxString(box), CTM: TranslationMatrix(-box.X, -box.Y).Multiply(matrix).String()}
 }
 
+// richTextAutoWidthOffset 计算固定宽切回自动贴合时的局部水平锚点补偿，保持居中或右齐文字原位不动
+// 入参: current 原富文本, next 新富文本, oldWidth 原局部框宽, newWidth 新局部框宽
+// 返回: float64 局部水平偏移补偿
+func richTextAutoWidthOffset(current, next RichText, oldWidth, newWidth float64) float64 {
+	if (current.AutoWidth && !current.Layout.Wrap) || !next.AutoWidth || next.Layout.Wrap || !finite(oldWidth) || !finite(newWidth) || oldWidth <= 0 || newWidth <= 0 || oldWidth == newWidth || (!current.Layout.Wrap && oldWidth < newWidth) {
+		return 0
+	}
+	align := next.ParagraphLayout(0).Align
+	if align != "center" && align != "right" {
+		return 0
+	}
+	for i := 1; i < len(next.Paragraphs); i++ {
+		if next.ParagraphLayout(i).Align != align {
+			return 0
+		}
+	}
+	if align == "center" {
+		return (oldWidth - newWidth) / 2
+	}
+	return oldWidth - newWidth
+}
+
 // richTextDigest 对已编码图元计算不含字体、颜色空间和字形编号的内容摘要
 // 入参: objects 标准子对象
 // 返回: string 稳定内容摘要
 func richTextDigest(objects []GraphicObject) string {
+	clearPaintSpace := func(paint *FillColor) {
+		if paint == nil {
+			return
+		}
+		paint.ColorSpace = ""
+		if paint.AxialShd != nil {
+			for i := range paint.AxialShd.Segment {
+				paint.AxialShd.Segment[i].Color.ColorSpace = ""
+			}
+		}
+		if paint.RadialShd != nil {
+			for i := range paint.RadialShd.Segment {
+				paint.RadialShd.Segment[i].Color.ColorSpace = ""
+			}
+		}
+	}
 	copy := cloneEditorData(objects)
 	for i := range copy {
 		o := &copy[i]
 		o.origin = nil
-		o.state = editorCompositeState{}
-		o.TextObject.ID = ""
-		o.TextObject.Font = ""
-		o.TextObject.CGTransform = nil
-		o.TextObject.layout = nil
-		o.PathObject.ID = ""
-		if o.TextObject.FillColor != nil {
-			o.TextObject.FillColor.ColorSpace = ""
+		o.state = nil
+		if o.TextObject != nil {
+			o.TextObject.ID = ""
+			o.TextObject.Font = ""
+			o.TextObject.CGTransform = nil
+			o.TextObject.layout = nil
+			clearPaintSpace(o.TextObject.FillColor)
+			clearPaintSpace((*FillColor)(o.TextObject.StrokeColor))
 		}
-		if o.TextObject.StrokeColor != nil {
-			o.TextObject.StrokeColor.ColorSpace = ""
-		}
-		if o.PathObject.FillColor != nil {
-			o.PathObject.FillColor.ColorSpace = ""
-		}
-		if o.PathObject.StrokeColor != nil {
-			o.PathObject.StrokeColor.ColorSpace = ""
+		if o.PathObject != nil {
+			o.PathObject.ID = ""
+			clearPaintSpace(o.PathObject.FillColor)
+			clearPaintSpace((*FillColor)(o.PathObject.StrokeColor))
 		}
 	}
 	data, _ := json.Marshal(copy)
@@ -197,96 +251,152 @@ func buildTextLayoutNode(group textLayoutGroup) StructureNode {
 	return StructureNode{Name: "Text", Namespace: textNamespace, Text: group.metadata, Children: children}
 }
 
-// richTextTagsFontSafe 仅允许完整识别且不含资源编号的本库标引通过字体重绑定检查
-// 入参: ctx 取消上下文, reader 包阅读器, index 文档索引
-// 返回: bool 是否可以排除字体引用, error 读取或取消错误
-func richTextTagsFontSafe(ctx context.Context, reader *Reader, index int) (bool, error) {
+// richTextTagsFontSafeTracked 零建树单遍流式校验自定义标引是否不含字体资源引用并收集涉及的标引文件路径
+// 入参: ctx 取消Context, reader 包阅读器, index 文档索引
+// 返回: bool 是否可以排除字体引用, map[string]bool 涉及的标引包内路径集合, error 读取或取消错误
+func richTextTagsFontSafeTracked(ctx context.Context, reader *Reader, index int) (bool, map[string]bool, error) {
 	view, err := editorDocumentViewContext(ctx, reader, index)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	defer view.Close()
 	tags, err := view.CustomTagsContext(ctx)
 	if err != nil {
-		return false, err
+		return false, nil, err
+	}
+	var tagFiles map[string]bool
+	recordFile := func(loc string) {
+		if strings.TrimSpace(loc) == "" {
+			return
+		}
+		if tagFiles == nil {
+			tagFiles = make(map[string]bool, len(tags)+1)
+		}
+		resolved := view.ResPath(loc)
+		tagFiles[resolved] = true
+		if actual := view.resolvePackagePath(resolved); actual != "" {
+			tagFiles[actual] = true
+		}
+	}
+	if doc, docErr := view.docContext(ctx); docErr == nil && doc != nil && strings.TrimSpace(doc.CustomTags.Path) != "" {
+		recordFile(doc.CustomTags.Path)
 	}
 	for _, tag := range tags {
 		if err := ctx.Err(); err != nil {
-			return false, err
+			return false, tagFiles, err
+		}
+		recordFile(tag.FileLoc)
+		if tag.SchemaLoc != "" {
+			recordFile(tag.SchemaLoc)
 		}
 		if tag.TypeID == textTagType && tag.NameSpace == textNamespace {
 			if tag.SchemaLoc != "" {
-				return false, nil
+				return false, tagFiles, nil
 			}
-			structure, err := view.readStructureContext(ctx, tag)
+			data, err := view.readFileViewContext(ctx, view.ResPath(tag.FileLoc))
 			if err != nil {
-				return false, err
+				return false, tagFiles, fmt.Errorf("read custom tag %s: %w", tag.FileLoc, err)
 			}
-			root := structure.Root
-			if root.Name != "Text" || root.Namespace != textNamespace || len(root.Attributes) != 0 || !textMetadataFontSafe(root.Text) {
-				return false, nil
+			safe, err := verifyStructureStream(ctx, data, tag, structureVerifyTextTag)
+			if err != nil {
+				return false, tagFiles, fmt.Errorf("read custom tag %s: %w", tag.FileLoc, err)
 			}
-			for _, child := range root.Children {
-				if child.Name != "ObjectRef" || child.Namespace != textNamespace || len(child.Children) != 0 || len(child.Attributes) != 1 || child.Attributes[0].Namespace != "" || child.Attributes[0].Name != "PageRef" {
-					return false, nil
-				}
+			if !safe {
+				return false, tagFiles, nil
 			}
 			continue
 		}
 		if tag.TypeID == richTextTagType && tag.NameSpace == richTextNamespace {
 			if tag.SchemaLoc != "" {
-				return false, nil
+				return false, tagFiles, nil
 			}
-			structure, err := view.readStructureContext(ctx, tag)
+			data, err := view.readFileViewContext(ctx, view.ResPath(tag.FileLoc))
 			if err != nil {
-				return false, err
+				return false, tagFiles, fmt.Errorf("read custom tag %s: %w", tag.FileLoc, err)
 			}
-			root := structure.Root
-			if root.Name != "RichText" || root.Namespace != richTextNamespace || len(root.Attributes) != 0 {
-				return false, nil
+			safe, err := verifyStructureStream(ctx, data, tag, structureVerifyRichTextTag)
+			if err != nil {
+				return false, tagFiles, fmt.Errorf("read custom tag %s: %w", tag.FileLoc, err)
 			}
-			if isRichTextAggregateRoot(root) {
-				for _, item := range root.Children {
-					if item.Name != "Entry" || item.Namespace != richTextNamespace || len(item.Attributes) != 0 || !richTextMetadataFontSafe(item.Text) {
-						return false, nil
-					}
-					for _, child := range item.Children {
-						if child.Name != "ObjectRef" || child.Namespace != richTextNamespace || len(child.Children) != 0 || len(child.Attributes) != 1 || child.Attributes[0].Namespace != "" || child.Attributes[0].Name != "PageRef" {
-							return false, nil
-						}
-					}
-				}
-				continue
+			if !safe {
+				return false, tagFiles, nil
 			}
-			if !richTextMetadataFontSafe(root.Text) {
-				return false, nil
+			continue
+		}
+		if tag.TypeID == tableTagType && tag.NameSpace == tableNamespace {
+			if tag.SchemaLoc != "" {
+				return false, tagFiles, nil
 			}
-			for _, child := range root.Children {
-				if child.Name != "ObjectRef" || child.Namespace != richTextNamespace || len(child.Children) != 0 || len(child.Attributes) != 1 || child.Attributes[0].Namespace != "" || child.Attributes[0].Name != "PageRef" {
-					return false, nil
-				}
+			data, err := view.readFileViewContext(ctx, view.ResPath(tag.FileLoc))
+			if err != nil {
+				return false, tagFiles, fmt.Errorf("read custom tag %s: %w", tag.FileLoc, err)
+			}
+			safe, err := verifyStructureStream(ctx, data, tag, structureVerifyTableTag)
+			if err != nil {
+				return false, tagFiles, fmt.Errorf("read custom tag %s: %w", tag.FileLoc, err)
+			}
+			if !safe {
+				return false, tagFiles, nil
+			}
+			continue
+		}
+		if tag.TypeID == headerFooterTagType && tag.NameSpace == headerFooterNamespace {
+			if tag.SchemaLoc != "" {
+				return false, tagFiles, nil
+			}
+			data, err := view.readFileViewContext(ctx, view.ResPath(tag.FileLoc))
+			if err != nil {
+				return false, tagFiles, fmt.Errorf("read custom tag %s: %w", tag.FileLoc, err)
+			}
+			safe, err := verifyStructureStream(ctx, data, tag, structureVerifyHeaderFooterTag)
+			if err != nil {
+				return false, tagFiles, fmt.Errorf("read custom tag %s: %w", tag.FileLoc, err)
+			}
+			if !safe {
+				return false, tagFiles, nil
+			}
+			continue
+		}
+		if tag.TypeID == barcodeTagType && tag.NameSpace == barcodeNamespace {
+			if tag.SchemaLoc != "" {
+				return false, tagFiles, nil
+			}
+			data, err := view.readFileViewContext(ctx, view.ResPath(tag.FileLoc))
+			if err != nil {
+				return false, tagFiles, fmt.Errorf("read custom tag %s: %w", tag.FileLoc, err)
+			}
+			safe, err := verifyStructureStream(ctx, data, tag, structureVerifyBarcodeTag)
+			if err != nil {
+				return false, tagFiles, fmt.Errorf("read custom tag %s: %w", tag.FileLoc, err)
+			}
+			if !safe {
+				return false, tagFiles, nil
 			}
 			continue
 		}
 		if strings.TrimSpace(tag.FileLoc) == "" || !isKnownResourceSafeTagMeta(tag) {
-			return false, nil
+			return false, tagFiles, nil
 		}
 		if tag.SchemaLoc != "" {
 			schemaFile, err := view.openFile(view.ResPath(tag.SchemaLoc))
 			if err != nil {
-				return false, nil
+				return false, tagFiles, nil
 			}
 			_ = schemaFile.Close()
 		}
-		structure, err := view.readStructureContext(ctx, tag)
+		data, err := view.readFileViewContext(ctx, view.ResPath(tag.FileLoc))
 		if err != nil {
-			return false, ctx.Err()
+			return false, tagFiles, ctx.Err()
 		}
-		if !knownResourceSafeCustomTag(tag, structure.Root) {
-			return false, nil
+		safe, err := verifyStructureStream(ctx, data, tag, structureVerifyKnownResource)
+		if err != nil {
+			return false, tagFiles, ctx.Err()
+		}
+		if !safe {
+			return false, tagFiles, nil
 		}
 	}
-	return true, ctx.Err()
+	return true, tagFiles, ctx.Err()
 }
 
 // textMetadataFontSafe 核对本库普通文字元数据不包含字体资源编号或未知字段
@@ -365,21 +475,42 @@ func (e *Editor) AddRichText(page int, box Box, value RichText) (string, error) 
 // 入参: page 页面索引, id 对象标识, value 完整富文本
 // 返回: error 识别、排版或提交错误
 func (e *Editor) UpdateRichText(page int, id string, value RichText) error {
-	return e.updateRichTextFrame(page, id, value, 0, 0, false)
+	return e.updateRichTextFrame(page, id, value, 0, 0, false, false)
+}
+
+// UpdateRichTextFlow 原子替换富文本内容并自动顺延或收拢下方同栏段落、表格、分隔线与配图，防止改稿叠字
+// 入参: page 页面索引, id 对象标识, value 完整富文本
+// 返回: error 识别、排版或提交错误
+func (e *Editor) UpdateRichTextFlow(page int, id string, value RichText) error {
+	return e.updateRichTextFrame(page, id, value, 0, 0, false, true)
 }
 
 // UpdateTargetRichText 一次提交正文或组合内富文本的内容和局部宽度，保留页面变换
 // 入参: page 页面索引, path 完整对象路径, value 富文本, offset 局部偏移, width 宽度，零值保留宽度模式
 // 返回: error 路径、尺寸或排版错误
 func (e *Editor) UpdateTargetRichText(page int, path ObjectPath, value RichText, offset, width float64) error {
+	return e.updateTargetRichText(page, path, value, offset, width, false)
+}
+
+// UpdateTargetRichTextFlow 一次提交正文或组合内富文本内容和局部宽度，顶层对象自动顺延下方同栏内容防叠字
+// 入参: page 页面索引, path 完整对象路径, value 富文本, offset 局部偏移, width 宽度，零值保留宽度模式
+// 返回: error 路径、尺寸或排版错误
+func (e *Editor) UpdateTargetRichTextFlow(page int, path ObjectPath, value RichText, offset, width float64) error {
+	return e.updateTargetRichText(page, path, value, offset, width, true)
+}
+
+// updateTargetRichText 统一分发正文或组合内富文本更新与可选下方顺延
+// 入参: page 页面索引, path 完整对象路径, value 富文本, offset 局部偏移, width 可选宽度, shiftFollowing 是否自动顺延下方内容
+// 返回: error 路径、尺寸或排版错误
+func (e *Editor) updateTargetRichText(page int, path ObjectPath, value RichText, offset, width float64, shiftFollowing bool) error {
 	if !finite(offset) || !finite(width) || width < 0 || width == 0 && offset != 0 {
 		return fmt.Errorf("invalid text frame")
 	}
 	if len(path.Children) == 0 {
-		if path.Annotation != "" {
+		if path.Annotation != "" || path.Template != "" {
 			return ErrNotRichText
 		}
-		return e.updateRichTextFrame(page, path.ID, value, offset, width, false)
+		return e.updateRichTextFrame(page, path.ID, value, offset, width, false, shiftFollowing)
 	}
 	index := path.Children[len(path.Children)-1]
 	path.Children = path.Children[:len(path.Children)-1]
@@ -397,7 +528,7 @@ func (e *Editor) ResizeRichTextFrame(page int, id string, offset, width float64)
 	if err != nil {
 		return err
 	}
-	return e.updateRichTextFrame(page, id, value, offset, width, false)
+	return e.updateRichTextFrame(page, id, value, offset, width, false, false)
 }
 
 // DeleteRichText 原子删除富文本及其标引，不删除其他实例引用的共享资源
@@ -475,7 +606,11 @@ func (e *Editor) AddCompositeRichText(page int, path ObjectPath, box Box, value 
 		if _, err := e.page(page); err != nil {
 			return err
 		}
-		defer e.bindPageIndex(page)()
+		restore, err := e.bindObjectPathScope(context.Background(), page, path)
+		if err != nil {
+			return err
+		}
+		defer restore()
 		if _, err := creationBox(editorBoxString(box)); err != nil {
 			return err
 		}
@@ -491,7 +626,7 @@ func (e *Editor) AddCompositeRichText(page int, path ObjectPath, box Box, value 
 		if err != nil {
 			return err
 		}
-		return e.putCompositeRichTextMetadata(page, member.Object, meta, -1)
+		return e.putCompositeRichTextMetadata(page, e.richTextScopePageID(page, memberTemplateID(member, path)), member.Object, meta, -1)
 	})
 	return index, err
 }
@@ -503,15 +638,21 @@ func (e *Editor) CompositeRichText(page int, member CompositeMember) (RichText, 
 	if _, err := e.page(page); err != nil {
 		return RichText{}, Box{}, Matrix{}, err
 	}
-	defer e.bindPageIndex(page)()
+	if member.templateID != "" || len(member.pageScope) > 0 {
+		prev := e.pageScope
+		e.pageScope = member.pageScope
+		defer func() { e.pageScope = prev }()
+	} else if len(e.pageScope) == 0 {
+		defer e.bindPageIndex(page)()
+	}
 	if member.Object.Type != "CompositeObject" {
 		return RichText{}, Box{}, Matrix{}, ErrNotRichText
 	}
-	value, err := e.richTextObject(page, member.Object)
+	value, err := e.richTextObjectForTemplate(page, member.templateID, member.Object)
 	if err != nil {
 		return RichText{}, Box{}, Matrix{}, err
 	}
-	entry, err := e.richTextEntry(page, editorObjectID(member.Object))
+	entry, err := e.richTextEntryForTemplate(page, member.templateID, editorObjectID(member.Object))
 	if err != nil {
 		return RichText{}, Box{}, Matrix{}, err
 	}
@@ -538,11 +679,15 @@ func (e *Editor) TargetRichText(page int, path ObjectPath) (RichText, error) {
 // 入参: page 页面索引, path 完整对象路径, reflow 是否允许重排普通文字
 // 返回: RichText 内容, Box 局部编辑框, Matrix 页面变换, error 路径、外观或排版错误
 func (e *Editor) PrepareRichText(page int, path ObjectPath, reflow bool) (RichText, Box, Matrix, error) {
-	defer e.bindPageIndex(page)()
+	restore, err := e.bindObjectPathScope(context.Background(), page, path)
+	if err != nil {
+		return RichText{}, Box{}, Matrix{}, err
+	}
+	defer restore()
 	var text TextObject
 	var matrix Matrix
 	if len(path.Children) == 0 {
-		if path.Annotation != "" {
+		if path.Annotation != "" || path.Template != "" {
 			return RichText{}, Box{}, Matrix{}, ErrNotRichText
 		}
 		object, err := e.Object(page, path.ID)
@@ -568,7 +713,7 @@ func (e *Editor) PrepareRichText(page int, path ObjectPath, reflow bool) (RichTe
 		if err != nil {
 			return RichText{}, Box{}, Matrix{}, err
 		}
-		text = object.TextObject
+		text = *object.TextObject
 		box, err := creationBox(text.Boundary)
 		if err != nil {
 			return RichText{}, Box{}, Matrix{}, err
@@ -584,7 +729,7 @@ func (e *Editor) PrepareRichText(page int, path ObjectPath, reflow bool) (RichTe
 		if member.Object.Type != "TextObject" {
 			return e.CompositeRichText(page, member)
 		}
-		text, matrix = member.Object.TextObject, member.Matrix
+		text, matrix = *member.Object.TextObject, member.Matrix
 	}
 	frame, err := text.TextFrame()
 	if err != nil {
@@ -622,10 +767,10 @@ func (e *Editor) PrepareRichText(page int, path ObjectPath, reflow bool) (RichTe
 // 返回: error 路径、排版或提交错误
 func (e *Editor) ReflowRichText(page int, path ObjectPath, value RichText) error {
 	if len(path.Children) == 0 {
-		if path.Annotation != "" {
+		if path.Annotation != "" || path.Template != "" {
 			return ErrNotRichText
 		}
-		return e.updateRichTextFrame(page, path.ID, value, 0, 0, true)
+		return e.updateRichTextFrame(page, path.ID, value, 0, 0, true, false)
 	}
 	index := path.Children[len(path.Children)-1]
 	path.Children = path.Children[:len(path.Children)-1]
@@ -644,25 +789,30 @@ func (e *Editor) LayoutTextFrame(page int, path ObjectPath, options TextLayout, 
 	if err != nil {
 		return err
 	}
+	prevWrap := value.Layout.Wrap
 	value.Layout, value.Paragraphs = options, nil
+	if width == 0 && options.Wrap != prevWrap {
+		value.AutoWidth = !options.Wrap
+	}
 	if len(path.Children) == 0 {
-		return e.updateRichTextFrame(page, path.ID, value, offset, width, true)
+		return e.updateRichTextFrame(page, path.ID, value, offset, width, true, false)
 	}
 	index := path.Children[len(path.Children)-1]
 	path.Children = path.Children[:len(path.Children)-1]
 	return e.updateCompositeRichText(page, path, index, value, offset, width, true)
 }
 
-// updateRichTextFrame 统一提交正文或编辑框变化，width为零时沿用原宽度模式
-// 入参: page 页面索引, id 对象标识, value 新内容, offset 局部偏移, width 可选宽度, reflow 是否显式重排原文
+// updateRichTextFrame 统一提交正文或编辑框变化，width为零时沿用原宽度模式，可选自动顺延下方同栏内容
+// 入参: page 页面索引, id 对象标识, value 新内容, offset 局部偏移, width 可选宽度, reflow 是否显式重排原文, shiftFollowing 是否自动顺延下方内容
 // 返回: error 校验或提交错误
-func (e *Editor) updateRichTextFrame(page int, id string, value RichText, offset, width float64, reflow bool) error {
-	return e.Transaction(func(e *Editor) error {
+func (e *Editor) updateRichTextFrame(page int, id string, value RichText, offset, width float64, reflow, shiftFollowing bool) error {
+	err := e.Transaction(func(e *Editor) error {
 		defer e.bindPageIndex(page)()
 		old, err := e.Object(page, id)
 		if err != nil {
 			return err
 		}
+		oldBox, hasOldBox := objectBoundaryBox(old)
 		current, frame, matrix, err := e.PrepareRichText(page, ObjectPath{ID: id}, reflow)
 		if err != nil {
 			return err
@@ -673,7 +823,7 @@ func (e *Editor) updateRichTextFrame(page int, id string, value RichText, offset
 		if width > 0 {
 			value.AutoWidth = false
 		}
-		if old.Type == "CompositeObject" && offset == 0 && (width == 0 || width == frame.W) && reflect.DeepEqual(normalizeRichText(current), normalizeRichText(value)) {
+		if old.Type == "CompositeObject" && offset == 0 && (width == 0 || width == frame.W) && richTextEqual(normalizeRichText(current), normalizeRichText(value)) {
 			return nil
 		}
 		if width > 0 {
@@ -683,6 +833,11 @@ func (e *Editor) updateRichTextFrame(page int, id string, value RichText, offset
 		object, meta, err := e.prepareRichText(Box{W: frame.W, H: frame.H}, value)
 		if err != nil {
 			return err
+		}
+		if offset == 0 && width == 0 {
+			if shift := richTextAutoWidthOffset(current, value, frame.W, meta.Frame.W); shift != 0 {
+				matrix = matrix.Multiply(TranslationMatrix(shift, 0))
+			}
 		}
 		object.CompositeObject.ID = id
 		placement := richTextPlacement(meta, matrix)
@@ -709,21 +864,41 @@ func (e *Editor) updateRichTextFrame(page int, id string, value RichText, offset
 		if err := e.updateObjects(page, []GraphicObject{object}, true); err != nil {
 			return err
 		}
-		return e.putRichTextMetadata(page, id, meta, index)
+		if err := e.putRichTextMetadata(page, id, meta, index); err != nil {
+			return err
+		}
+		if shiftFollowing && hasOldBox {
+			if newBox, ok := objectBoundaryBox(object); ok {
+				lh := value.Layout.LineHeight
+				if lh <= 0 && len(value.Runs) > 0 {
+					lh = value.Runs[0].Format.Size * 1.4
+				}
+				return e.shiftFollowingParagraphs(page, nil, id, -1, oldBox, newBox, lh)
+			}
+		}
+		return nil
 	})
+	return e.enrichMissingGlyphError(err, "")
 }
 
 // richTextObject 读取对象的编辑标引并校验标准内容
 // 入参: page 页面索引, object 当前对象
 // 返回: RichText 编辑内容, error 识别或持久化错误
 func (e *Editor) richTextObject(page int, object GraphicObject) (RichText, error) {
+	return e.richTextObjectForTemplate(page, "", object)
+}
+
+// richTextObjectForTemplate 按指定模板或页面作用域读取对象富文本标引并校验标准内容
+// 入参: page 页面索引, templateID 归属模板标识，非模板对象为空, object 当前对象
+// 返回: RichText 编辑内容, error 识别或持久化错误
+func (e *Editor) richTextObjectForTemplate(page int, templateID string, object GraphicObject) (RichText, error) {
 	if object.Type == "TextObject" {
 		return e.promoteRichText(page, object)
 	}
 	if object.Type != "CompositeObject" {
 		return RichText{}, ErrNotRichText
 	}
-	entry, err := e.richTextEntry(page, editorObjectID(object))
+	entry, err := e.richTextEntryForTemplate(page, templateID, editorObjectID(object))
 	if err != nil {
 		return RichText{}, err
 	}
@@ -762,7 +937,11 @@ func (e *Editor) updateCompositeRichText(page int, path ObjectPath, index int, v
 		value.AutoWidth = false
 	}
 	return e.Transaction(func(e *Editor) error {
-		defer e.bindPageIndex(page)()
+		restore, err := e.bindObjectPathScope(context.Background(), page, path)
+		if err != nil {
+			return err
+		}
+		defer restore()
 		member, err := e.CompositeObject(page, path, index)
 		if err != nil {
 			return err
@@ -782,13 +961,13 @@ func (e *Editor) updateCompositeRichText(page int, path ObjectPath, index int, v
 			if err := value.Validate(); err != nil {
 				return err
 			}
-			if offset == 0 && (width == 0 || width == frame.W) && reflect.DeepEqual(normalizeRichText(current), normalizeRichText(value)) {
+			if offset == 0 && (width == 0 || width == frame.W) && richTextEqual(normalizeRichText(current), normalizeRichText(value)) {
 				return nil
 			}
 			if node.object.CompositeObject.Clips != nil {
 				return fmt.Errorf("clipped rich text requires explicit clip removal before reflow")
 			}
-			entry, err := e.richTextEntry(page, editorObjectID(node.object))
+			entry, err := e.richTextEntryForTemplate(page, memberTemplateID(members[0], path), editorObjectID(node.object))
 			if err != nil {
 				return fmt.Errorf("read composite node %s: %w", editorObjectID(node.object), err)
 			}
@@ -796,7 +975,7 @@ func (e *Editor) updateCompositeRichText(page int, path ObjectPath, index int, v
 			if !node.boundaryInCTM {
 				object = compositeBoundary(object, node.parent, true)
 			}
-			unit := &object.CompositeObject
+			unit := object.CompositeObject
 			box, err := creationBox(unit.Boundary)
 			if err != nil {
 				return err
@@ -808,6 +987,11 @@ func (e *Editor) updateCompositeRichText(page int, path ObjectPath, index int, v
 			next, meta, err := e.prepareRichText(frame, value)
 			if err != nil {
 				return err
+			}
+			if offset == 0 && width == 0 {
+				if shift := richTextAutoWidthOffset(current, value, frame.W, meta.Frame.W); shift != 0 {
+					matrix = matrix.Multiply(TranslationMatrix(shift, 0))
+				}
 			}
 			placement := richTextPlacement(meta, matrix)
 			unit.ResourceID, unit.Boundary, unit.CTM = next.CompositeObject.ResourceID, placement.Boundary, placement.CTM
@@ -824,28 +1008,42 @@ func (e *Editor) updateCompositeRichText(page int, path ObjectPath, index int, v
 		if err != nil {
 			return err
 		}
-		if entry, err := e.richTextEntry(page, editorObjectID(member.Object)); err == nil {
+		tplID := memberTemplateID(member, path)
+		if entry, err := e.richTextEntryForTemplate(page, tplID, editorObjectID(member.Object)); err == nil {
 			entryIndex = entry.index
 		} else if !errors.Is(err, ErrNotRichText) {
 			return err
 		}
-		return e.putCompositeRichTextMetadata(page, member.Object, metadata, entryIndex)
+		return e.putCompositeRichTextMetadata(page, e.richTextScopePageID(page, tplID), member.Object, metadata, entryIndex)
 	})
 }
 
+// richTextScopePageID 返回普通页或模板路径写入CustomTags PageRef的规范化标识
+// 入参: page 页面索引, templateID 模板标识，为空时使用页面标识
+// 返回: string 规范化PageRef标识
+func (e *Editor) richTextScopePageID(page int, templateID string) string {
+	if templateID != "" {
+		if key := editorResourceID(templateID); key != "" {
+			return key
+		}
+		return templateID
+	}
+	return e.pages[page].ID
+}
+
 // putCompositeRichTextMetadata 在容器坐标规范化后更新标准内容摘要和编辑标引
-// 入参: page 页面索引, object 当前成员, meta 编辑信息, index 原入口或-1
+// 入参: page 页面索引, scopePageID 目标CustomTags PageRef标识，为空使用普通页标识, object 当前成员, meta 编辑信息, index 原入口或-1
 // 返回: error 资源或提交错误
-func (e *Editor) putCompositeRichTextMetadata(page int, object GraphicObject, meta richTextMetadata, index int) error {
+func (e *Editor) putCompositeRichTextMetadata(page int, scopePageID string, object GraphicObject, meta richTextMetadata, index int) error {
 	unit, err := e.compositeDefinition(object.CompositeObject.ResourceID)
 	if err != nil || unit.unit == nil {
 		return err
 	}
 	meta.Digest = richTextDigest(unit.unit.Objects)
-	return e.putRichTextMetadata(page, editorObjectID(object), meta, index)
+	return e.putRichTextMetadataForPage(page, scopePageID, editorObjectID(object), meta, index)
 }
 
-// putCompositeRichTextCopies 一次读取复制后的选区，按对象顺序恢复富文本标引
+// putCompositeRichTextCopies 一次读取复制后的选区，按对象顺序恢复富文本与表格标引
 // 入参: page 页面索引, path 父路径, indexes 新成员序号, metadata 选区位置对应的编辑语义
 // 返回: error 读取或提交错误
 func (e *Editor) putCompositeRichTextCopies(page int, path ObjectPath, indexes []int, metadata map[int]*richTextSnapshot) error {
@@ -864,12 +1062,18 @@ func (e *Editor) putCompositeRichTextCopies(page int, path ObjectPath, indexes [
 	if err != nil {
 		return err
 	}
+	var tableItems []tableMetadataItem
+	var barcodeItems []barcodeMetadataItem
 	for i, member := range members {
-		if err := e.putRichTextSnapshot(page, member.Object, values[i]); err != nil {
+		scopePageID := e.richTextScopePageID(page, memberTemplateID(member, path))
+		if err := e.putRichTextSnapshotInto(page, scopePageID, member.Object, values[i], &tableItems, &barcodeItems); err != nil {
 			return err
 		}
 	}
-	return nil
+	if err := e.putTableMetadataBatch(context.Background(), page, tableItems); err != nil {
+		return err
+	}
+	return e.putBarcodeMetadataBatch(context.Background(), page, barcodeItems)
 }
 
 // prepareRichText 构造独立组合资源和不含字体编号的编辑标引，高度随排版内容自适应
@@ -886,6 +1090,13 @@ func (e *Editor) prepareRichText(box Box, value RichText) (GraphicObject, richTe
 	if err != nil {
 		return GraphicObject{}, richTextMetadata{}, err
 	}
+	return e.prepareRichTextFromLayout(box, value, result)
+}
+
+// prepareRichTextFromLayout 基于已完成的富文本排版结果构建标准复合对象与标引，避免重复排版
+// 入参: box 目标外框, value 富文本内容, result 已计算的排版结果
+// 返回: GraphicObject 标准组合, richTextMetadata 标引, error 准备错误
+func (e *Editor) prepareRichTextFromLayout(box Box, value RichText, result richLayout) (GraphicObject, richTextMetadata, error) {
 	box.W, box.H = result.width, result.bounds.Y+result.bounds.H
 	padX, padY := -min(0, result.bounds.X), -min(0, result.bounds.Y)
 	extent := Box{W: max(box.W, result.bounds.X+result.bounds.W) + padX, H: box.H + padY}
@@ -922,7 +1133,8 @@ func (e *Editor) prepareRichText(box Box, value RichText) (GraphicObject, richTe
 	for i := range meta.Value.Runs {
 		meta.Value.Runs[i].Format.Font = ""
 	}
-	object := GraphicObject{Type: "CompositeObject", CompositeObject: richTextPlacement(meta, TranslationMatrix(box.X, box.Y))}
+	placement := richTextPlacement(meta, TranslationMatrix(box.X, box.Y))
+	object := GraphicObject{Type: "CompositeObject", CompositeObject: &placement}
 	object.CompositeObject.ResourceID = resource
 	return object, meta, nil
 }
@@ -931,11 +1143,93 @@ func (e *Editor) prepareRichText(box Box, value RichText) (GraphicObject, richTe
 // 入参: page 页面索引, id 组合标识
 // 返回: richTextEntry 标引, error 缺失或损坏错误
 func (e *Editor) richTextEntry(page int, id string) (richTextEntry, error) {
+	return e.richTextEntryForTemplate(page, "", id)
+}
+
+// richTextEntryForTemplate 按模板优先或页面优先顺序从文档标引缓存定位富文本对象
+// 入参: page 页面索引, templateID 优先匹配的模板标识，为空时按普通页优先, id 组合标识
+// 返回: richTextEntry 标引, error 缺失或损坏错误
+func (e *Editor) richTextEntryForTemplate(page int, templateID, id string) (richTextEntry, error) {
+	if page < 0 || page >= len(e.pages) {
+		return richTextEntry{}, ErrNotRichText
+	}
 	index := e.richTextMetadataIndex()
 	if index.err != nil {
 		return richTextEntry{}, index.err
 	}
-	entry, ok := index.entries[editorResourceID(e.pages[page].ID)+"/"+editorResourceID(id)]
+	if len(index.entries) == 0 {
+		return richTextEntry{}, ErrNotRichText
+	}
+	objKey := editorResourceID(id)
+	if objKey == "" || !index.hasObj[objKey] {
+		return richTextEntry{}, ErrNotRichText
+	}
+	var entry richTextEntry
+	ok := false
+	lookupTemplateTree := func(roots []string) bool {
+		if e.source == nil || e.source.document == nil {
+			for _, tid := range roots {
+				if key := editorResourceID(tid); key != "" {
+					if candidate, exists := index.entries[key+"/"+objKey]; exists {
+						entry, ok = candidate, true
+						return true
+					}
+				}
+			}
+			return false
+		}
+		tplByID := make(map[string]TemplatePage, len(e.source.document.CommonData.TemplatePage))
+		for _, def := range e.source.document.CommonData.TemplatePage {
+			if key := editorResourceID(def.ID); key != "" {
+				tplByID[key] = def
+			}
+		}
+		seen := make(map[string]bool)
+		queue := make([]string, 0, len(roots))
+		for _, tid := range roots {
+			if key := editorResourceID(tid); key != "" && !seen[key] {
+				seen[key] = true
+				queue = append(queue, key)
+			}
+		}
+		for len(queue) != 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			if candidate, exists := index.entries[cur+"/"+objKey]; exists {
+				entry, ok = candidate, true
+				return true
+			}
+			def, exists := tplByID[cur]
+			if !exists {
+				continue
+			}
+			if header, err := e.source.reader.readPageHeaderContext(context.Background(), Page{ID: def.ID, BaseLoc: def.BaseLoc}); err == nil {
+				for _, ref := range header.Template {
+					if subKey := editorResourceID(ref.TemplateID); subKey != "" && !seen[subKey] {
+						seen[subKey] = true
+						queue = append(queue, subKey)
+					}
+				}
+			}
+		}
+		return false
+	}
+	if templateID != "" {
+		if !lookupTemplateTree([]string{templateID}) {
+			entry, ok = index.entries[editorResourceID(e.pages[page].ID)+"/"+objKey]
+		}
+	} else {
+		entry, ok = index.entries[editorResourceID(e.pages[page].ID)+"/"+objKey]
+		if !ok {
+			if templates, err := e.PageTemplates(page); err == nil && len(templates) != 0 {
+				roots := make([]string, 0, len(templates))
+				for _, tpl := range templates {
+					roots = append(roots, tpl.TemplateID)
+				}
+				lookupTemplateTree(roots)
+			}
+		}
+	}
 	if !ok {
 		return richTextEntry{}, ErrNotRichText
 	}
@@ -957,7 +1251,7 @@ func (e *Editor) richTextMetadataIndex() *richTextIndex {
 			return index
 		}
 	}
-	index := &richTextIndex{source: e.source, revision: e.revision, remaps: e.structureRemapStarts(), entries: make(map[string]richTextEntry), layouts: make(map[string]textLayoutEntry), objectLayouts: make(map[string]textLayoutEntry), ambiguousObjs: make(map[string]bool)}
+	index := &richTextIndex{source: e.source, revision: e.revision, remaps: e.structureRemapStarts(), entries: make(map[string]richTextEntry), hasObj: make(map[string]bool), layouts: make(map[string]textLayoutEntry), objectLayouts: make(map[string]textLayoutEntry), ambiguousObjs: make(map[string]bool)}
 	e.richIndex = index
 	if e.source == nil {
 		return index
@@ -1020,8 +1314,12 @@ func (e *Editor) richTextMetadataIndex() *richTextIndex {
 			for _, child := range root.Children {
 				for _, ref := range child.References {
 					for _, id := range ref.ObjectIDs {
-						key := editorResourceID(ref.PageID) + "/" + editorResourceID(id)
+						objKey := editorResourceID(id)
+						key := editorResourceID(ref.PageID) + "/" + objKey
 						index.entries[key] = entry
+						if objKey != "" {
+							index.hasObj[objKey] = true
+						}
 					}
 				}
 			}
@@ -1038,11 +1336,15 @@ func (e *Editor) richTextMetadataIndex() *richTextIndex {
 				for _, child := range item.Children {
 					for _, ref := range child.References {
 						for _, id := range ref.ObjectIDs {
-							key := editorResourceID(ref.PageID) + "/" + editorResourceID(id)
+							objKey := editorResourceID(id)
+							key := editorResourceID(ref.PageID) + "/" + objKey
 							if _, exists := index.entries[key]; exists {
 								entry.err = fmt.Errorf("ambiguous rich text metadata")
 							}
 							index.entries[key] = entry
+							if objKey != "" {
+								index.hasObj[objKey] = true
+							}
 						}
 					}
 				}
@@ -1054,32 +1356,43 @@ func (e *Editor) richTextMetadataIndex() *richTextIndex {
 		for _, child := range root.Children {
 			for _, ref := range child.References {
 				for _, id := range ref.ObjectIDs {
-					key := editorResourceID(ref.PageID) + "/" + editorResourceID(id)
+					objKey := editorResourceID(id)
+					key := editorResourceID(ref.PageID) + "/" + objKey
 					if _, exists := index.entries[key]; exists {
 						entry.err = fmt.Errorf("ambiguous rich text metadata")
 					}
 					index.entries[key] = entry
+					if objKey != "" {
+						index.hasObj[objKey] = true
+					}
 				}
 			}
 		}
 	}
 	for page, remaps := range e.structureRemaps {
-		for _, ids := range remaps {
+		for step, ids := range remaps {
 			for from, to := range ids {
 				if _, exists := index.entries[page+"/"+to]; !exists {
 					if entry, ok := index.entries[page+"/"+from]; ok {
-						index.entries[page+"/"+to] = entry
+						if step >= e.source.structureStarts[entry.index][page] {
+							index.entries[page+"/"+to] = entry
+							if to != "" {
+								index.hasObj[to] = true
+							}
+						}
 					}
 				}
 				if _, exists := index.layouts[page+"/"+to]; !exists {
 					if entry, ok := index.layouts[page+"/"+from]; ok {
-						index.layouts[page+"/"+to] = entry
-						if !index.ambiguousObjs[to] {
-							if prev, has := index.objectLayouts[to]; has && prev.metadata != entry.metadata {
-								delete(index.objectLayouts, to)
-								index.ambiguousObjs[to] = true
-							} else {
-								index.objectLayouts[to] = entry
+						if step >= e.source.structureStarts[entry.index][page] {
+							index.layouts[page+"/"+to] = entry
+							if !index.ambiguousObjs[to] {
+								if prev, has := index.objectLayouts[to]; has && prev.metadata != entry.metadata {
+									delete(index.objectLayouts, to)
+									index.ambiguousObjs[to] = true
+								} else {
+									index.objectLayouts[to] = entry
+								}
 							}
 						}
 					}
@@ -1094,37 +1407,54 @@ func (e *Editor) richTextMetadataIndex() *richTextIndex {
 // 入参: page 页面索引, id 对象标识, meta 编辑信息, index 原入口或-1
 // 返回: error 编码或提交错误
 func (e *Editor) putRichTextMetadata(page int, id string, meta richTextMetadata, index int) error {
+	return e.putRichTextMetadataForPage(page, e.pages[page].ID, id, meta, index)
+}
+
+// putRichTextMetadataForPage 按指定PageRef添加或替换富文本标引，支持模板标识与普通页标识
+// 入参: page 页面索引, pageID 目标PageRef标识，为空使用当前页标识, id 对象标识, meta 编辑信息, index 原入口或-1
+// 返回: error 编码或提交错误
+func (e *Editor) putRichTextMetadataForPage(page int, pageID, id string, meta richTextMetadata, index int) error {
+	if pageID == "" {
+		pageID = e.pages[page].ID
+	}
 	data, err := json.Marshal(meta)
 	if err != nil {
 		return err
 	}
+	targetKey := editorResourceID(pageID)
+	curPageKey := editorResourceID(e.pages[page].ID)
 	if index >= 0 {
-		if handled, err := e.updateRichTextAggregateMetadata(page, id, data, index); err != nil || handled {
+		if handled, err := e.updateRichTextAggregateMetadata(page, pageID, id, data, index); err != nil || handled {
 			return err
 		}
 		root := StructureNode{Name: "RichText", Namespace: richTextNamespace, Text: string(data)}
 		separate := false
+		migrated := false
 		err := e.editStructure(index, func(raw []byte, node *editorXML, tag CustomTag) ([]byte, error) {
-			updated, err := rewriteStructureReferences(context.Background(), raw, tag, func(pageID string, ids []string) (string, []string, error) {
+			updated, err := rewriteStructureReferences(context.Background(), raw, tag, func(refPageID string, ids []string) (string, []string, error) {
+				refKey := editorResourceID(refPageID)
 				var remaining []string
 				for _, objectID := range ids {
-					if editorResourceID(pageID) != editorResourceID(e.pages[page].ID) || editorResourceID(objectID) != editorResourceID(id) {
+					matched := (refKey == targetKey || targetKey != curPageKey && refKey == curPageKey) && editorResourceID(objectID) == editorResourceID(id)
+					if !matched {
 						remaining = append(remaining, objectID)
 						separate = true
+					} else if refKey != targetKey {
+						migrated = true
 					}
 				}
-				return pageID, remaining, nil
+				return refPageID, remaining, nil
 			})
-			if err != nil || separate {
+			if err != nil || separate || migrated {
 				return updated, err
 			}
 			return updateStructureNodeXML(raw, node, root)
 		})
-		if err != nil || !separate {
+		if err != nil || !separate && !migrated {
 			return err
 		}
 	}
-	return e.appendRichTextAggregateMetadata(page, id, data)
+	return e.appendRichTextAggregateMetadataBatch(context.Background(), []richTextMetadataItem{{page: page, pageID: pageID, id: id, payload: data}})
 }
 
 // findRichTextAggregateTag 查找并缓存当前文档的统一内部富文本聚合标引文件
@@ -1233,11 +1563,13 @@ func (e *Editor) updateRichTextTagCache(ctx context.Context, tagPath string, tag
 	e.source.richTextTagKnown = true
 }
 
-// appendRichTextAggregateMetadata 将单条富文本语义追加到统一内部富文本标引文件，避免碎片XML
-// 入参: page 页面索引, id 对象标识, payload 元数据JSON
+// appendRichTextAggregateMetadataBatch 将多条富文本语义一次性追加到统一内部富文本标引文件
+// 入参: ctx 取消Context, items 待写入的富文本标引条目
 // 返回: error 编码或提交错误
-func (e *Editor) appendRichTextAggregateMetadata(page int, id string, payload []byte) error {
-	ctx := context.Background()
+func (e *Editor) appendRichTextAggregateMetadataBatch(ctx context.Context, items []richTextMetadataItem) error {
+	if len(items) == 0 {
+		return nil
+	}
 	base := e.source
 	var err error
 	if base == nil {
@@ -1246,18 +1578,31 @@ func (e *Editor) appendRichTextAggregateMetadata(page int, id string, payload []
 			return err
 		}
 	}
-	pageID := e.pages[page].ID
-	fragment, err := encodeRichTextEntryFragment(pageID, id, payload)
-	if err != nil {
-		return err
+	var fragBuf bytes.Buffer
+	objects := make(map[string]map[string]bool, len(items))
+	for _, item := range items {
+		pageID := item.pageID
+		if pageID == "" {
+			pageID = e.pages[item.page].ID
+		}
+		fragment, encErr := encodeRichTextEntryFragment(pageID, item.id, item.payload)
+		if encErr != nil {
+			return encErr
+		}
+		fragBuf.Write(fragment)
+		pageKey := editorResourceID(pageID)
+		if objects[pageKey] == nil {
+			objects[pageKey] = make(map[string]bool)
+		}
+		objects[pageKey][editorResourceID(item.id)] = true
 	}
-	objects := map[string]map[string]bool{editorResourceID(pageID): {editorResourceID(id): true}}
+	fragment := fragBuf.Bytes()
 	tagPath, tagIndex, found, err := e.findRichTextAggregateTag(ctx, base)
 	if err != nil {
 		return err
 	}
 	if found {
-		existing, err := base.reader.readFileViewContext(ctx, tagPath)
+		existing, err := e.readStructureTagMaterialized(ctx, base, tagIndex, tagPath)
 		if err != nil {
 			return err
 		}
@@ -1273,7 +1618,7 @@ func (e *Editor) appendRichTextAggregateMetadata(page int, id string, payload []
 				updated = editorPatchXML(existing, []editorXMLPatch{{root.close, root.close, fragment}})
 			}
 		}
-		if err := e.commitStructurePartsContext(ctx, base, map[string][]byte{tagPath: updated}, objects, tagIndex); err != nil {
+		if err := e.commitStructurePartsContext(ctx, base, map[string][]byte{tagPath: updated}, objects, tagIndex, true); err != nil {
 			return err
 		}
 		e.updateRichTextTagCache(ctx, tagPath, tagIndex)
@@ -1288,7 +1633,7 @@ func (e *Editor) appendRichTextAggregateMetadata(page int, id string, payload []
 	docBuf.Write(fragment)
 	docBuf.WriteString("</RichText>")
 	tagData := docBuf.Bytes()
-	filePath := e.packageName("Tags/RichText.xml")
+	filePath := packageAvailableName(base.reader, nil, e.packageName("Tags/RichText.xml"))
 	attrs := ofdAttrs{}
 	attrs.add("TypeID", richTextTagType)
 	attrs.add("NameSpace", richTextNamespace)
@@ -1301,7 +1646,7 @@ func (e *Editor) appendRichTextAggregateMetadata(page int, id string, payload []
 				if patched, ok := appendOFDXMLBeforeClosing(existing, "CustomTags", entry); ok {
 					idx := base.customTagCount
 					parts := map[string][]byte{filePath: tagData, indexName: patched}
-					if err := e.commitStructurePartsContext(ctx, base, parts, objects, idx); err != nil {
+					if err := e.commitStructurePartsContext(ctx, base, parts, objects, idx, false); err != nil {
 						return err
 					}
 					e.invalidateCustomTagsCache()
@@ -1344,7 +1689,7 @@ func (e *Editor) appendRichTextAggregateMetadata(page int, id string, payload []
 		}
 	}
 	idx := len(entries)
-	if err := e.commitStructurePartsContext(ctx, base, parts, objects, idx); err != nil {
+	if err := e.commitStructurePartsContext(ctx, base, parts, objects, idx, false); err != nil {
 		return err
 	}
 	e.invalidateCustomTagsCache()
@@ -1357,9 +1702,9 @@ func (e *Editor) appendRichTextAggregateMetadata(page int, id string, payload []
 }
 
 // updateRichTextAggregateMetadata 更新聚合富文本标引文件中的指定条目，共享引用时自动拆出独立条目
-// 入参: page 页面索引, id 对象标识, payload 新元数据JSON, index 标引入口序号
+// 入参: page 页面索引, pageID 目标PageRef标识，为空使用页面标识, id 对象标识, payload 新元数据JSON, index 标引入口序号
 // 返回: bool 是否由聚合格式处理, error 读取或提交错误
-func (e *Editor) updateRichTextAggregateMetadata(page int, id string, payload []byte, index int) (bool, error) {
+func (e *Editor) updateRichTextAggregateMetadata(page int, pageID, id string, payload []byte, index int) (bool, error) {
 	if e.source == nil {
 		return false, nil
 	}
@@ -1370,7 +1715,7 @@ func (e *Editor) updateRichTextAggregateMetadata(page int, id string, payload []
 	}
 	tag := tags[index]
 	name := e.source.reader.ResPath(tag.FileLoc)
-	raw, err := e.source.reader.readFileViewContext(ctx, name)
+	raw, err := e.readStructureTagMaterialized(ctx, e.source, index, name)
 	if err != nil {
 		return false, err
 	}
@@ -1388,7 +1733,10 @@ func (e *Editor) updateRichTextAggregateMetadata(page int, id string, payload []
 	if !hasEntry {
 		return false, nil
 	}
-	pageID := e.pages[page].ID
+	if pageID == "" {
+		pageID = e.pages[page].ID
+	}
+	curPageKey := editorResourceID(e.pages[page].ID)
 	targetPage, targetObj := editorResourceID(pageID), editorResourceID(id)
 	fragment, err := encodeRichTextEntryFragment(pageID, id, payload)
 	if err != nil {
@@ -1408,11 +1756,12 @@ func (e *Editor) updateRichTextAggregateMetadata(page int, id string, payload []
 				continue
 			}
 			refPage := child.attr("PageRef")
+			refKey := editorResourceID(refPage)
 			ids := structureObjectIDs(editorImportText(raw, child))
 			var kept []string
 			changed := false
 			for _, objID := range ids {
-				if editorResourceID(refPage) == targetPage && editorResourceID(objID) == targetObj {
+				if (refKey == targetPage || targetPage != curPageKey && refKey == curPageKey) && editorResourceID(objID) == targetObj {
 					hasTarget = true
 					changed = true
 				} else {
@@ -1444,26 +1793,13 @@ func (e *Editor) updateRichTextAggregateMetadata(page int, id string, payload []
 	}
 	updated := editorPatchXML(raw, patches)
 	parts := make(map[string][]byte)
-	for i, other := range tags {
-		if i != index && e.source.reader.ResPath(other.FileLoc) == name {
-			indexName, indexData, _, entries, idxErr := editorStructureIndexContext(ctx, e.source, nil)
-			if idxErr != nil {
-				return true, idxErr
-			}
-			name = e.packageName("Tags/RichText.xml")
-			loc := entries[index].child("FileLoc")
-			if loc == nil {
-				return true, fmt.Errorf("custom tag requires FileLoc")
-			}
-			var value bytes.Buffer
-			_ = xml.EscapeText(&value, []byte("/"+name))
-			parts[indexName] = editorPatchXML(indexData, []editorXMLPatch{editorXMLContent(indexData, loc, value.Bytes())})
-			break
-		}
+	name, err = e.isolateSharedTagFile(ctx, tags, index, name, "Tags/RichText.xml", parts)
+	if err != nil {
+		return true, err
 	}
 	parts[name] = updated
 	objects := map[string]map[string]bool{targetPage: {targetObj: true}}
-	if err := e.commitStructurePartsContext(ctx, e.source, parts, objects, index); err != nil {
+	if err := e.commitStructurePartsContext(ctx, e.source, parts, objects, index, true); err != nil {
 		return true, err
 	}
 	e.updateRichTextTagCache(ctx, name, index)
@@ -1519,7 +1855,7 @@ func (e *Editor) deleteRichTextMetadata(page int, id string, entry richTextEntry
 	}
 	tag := tags[entry.index]
 	name := e.source.reader.ResPath(tag.FileLoc)
-	raw, err := e.source.reader.readFileViewContext(ctx, name)
+	raw, err := e.readStructureTagMaterialized(ctx, e.source, entry.index, name)
 	if err != nil {
 		return err
 	}
@@ -1583,25 +1919,12 @@ func (e *Editor) deleteRichTextMetadata(page int, id string, entry richTextEntry
 	}
 	updated := editorPatchXML(raw, patches)
 	parts := make(map[string][]byte)
-	for i, other := range tags {
-		if i != entry.index && e.source.reader.ResPath(other.FileLoc) == name {
-			indexName, indexData, _, entries, idxErr := editorStructureIndexContext(ctx, e.source, nil)
-			if idxErr != nil {
-				return idxErr
-			}
-			name = e.packageName("Tags/RichText.xml")
-			loc := entries[entry.index].child("FileLoc")
-			if loc == nil {
-				return fmt.Errorf("custom tag requires FileLoc")
-			}
-			var value bytes.Buffer
-			_ = xml.EscapeText(&value, []byte("/"+name))
-			parts[indexName] = editorPatchXML(indexData, []editorXMLPatch{editorXMLContent(indexData, loc, value.Bytes())})
-			break
-		}
+	name, err = e.isolateSharedTagFile(ctx, tags, entry.index, name, "Tags/RichText.xml", parts)
+	if err != nil {
+		return err
 	}
 	parts[name] = updated
-	if err := e.commitStructurePartsContext(ctx, e.source, parts, nil, entry.index); err != nil {
+	if err := e.commitStructurePartsContext(ctx, e.source, parts, nil, entry.index, true); err != nil {
 		return err
 	}
 	e.updateRichTextTagCache(ctx, name, entry.index)
@@ -1710,7 +2033,7 @@ func (e *Editor) restoreCompositeNodeTextLayout(n *editorCompositeNode) {
 	}
 	state := n.states[id]
 	state.layout = layout
-	if origin, err := e.textLayoutOrigin(n.object.TextObject); err == nil {
+	if origin, err := e.textLayoutOrigin(*n.object.TextObject); err == nil {
 		state.origin = origin
 	}
 	n.states[id] = state
@@ -1757,7 +2080,7 @@ func (e *Editor) collectCompositeStates(obj CompositeObject) map[string]editorCo
 	visitUnit = func(unit CompositeGraphicUnit) {
 		for child := range unit.objects() {
 			if child.Type == "CompositeObject" {
-				visitComposite(child.CompositeObject)
+				visitComposite(*child.CompositeObject)
 			}
 		}
 	}
@@ -1874,9 +2197,9 @@ func (e *Editor) restoreObjectTextLayouts(pageID string, object *GraphicObject, 
 			for i := range unit.Objects {
 				switch unit.Objects[i].Type {
 				case "TextObject":
-					recordText(&unit.Objects[i].TextObject)
+					recordText(unit.Objects[i].TextObject)
 				case "CompositeObject":
-					visitObject(&unit.Objects[i].CompositeObject)
+					visitObject(unit.Objects[i].CompositeObject)
 				}
 			}
 			for i := range unit.TextObject {
@@ -1886,7 +2209,7 @@ func (e *Editor) restoreObjectTextLayouts(pageID string, object *GraphicObject, 
 				visitObject(&unit.CompositeObject[i])
 			}
 		}
-		visitObject(&object.CompositeObject)
+		visitObject(object.CompositeObject)
 		if len(states) != 0 {
 			object.CompositeObject.states = states
 		}
@@ -2018,18 +2341,18 @@ func (e *Editor) collectTextLayoutGroups(ctx context.Context, pages []PageConten
 						layout = e.lookupTextLayout(altPageID, child.TextObject.ID, digest)
 					}
 				}
-				if err := recordText(pageID, child.TextObject, layout); err != nil {
+				if err := recordText(pageID, *child.TextObject, layout); err != nil {
 					return err
 				}
 			case "CompositeObject":
-				if err := visitComposite(pageID, altPageID, child.CompositeObject, states, visiting); err != nil {
+				if err := visitComposite(pageID, altPageID, *child.CompositeObject, states, visiting); err != nil {
 					return err
 				}
 			}
 		}
 		return nil
 	}
-	visitObjects := func(pageID, altPageID string, objects []GraphicObject) error {
+	visitObjects := func(pageID, altPageID string, objects []GraphicObject, states map[string]editorCompositeState) error {
 		for i := range objects {
 			if ctx != nil {
 				if err := ctx.Err(); err != nil {
@@ -2039,8 +2362,13 @@ func (e *Editor) collectTextLayoutGroups(ctx context.Context, pages []PageConten
 			switch objects[i].Type {
 			case "TextObject":
 				layout := objects[i].TextObject.layout
-				if layout == nil && objects[i].state.layout != nil {
+				if layout == nil && objects[i].state != nil && objects[i].state.layout != nil {
 					layout = objects[i].state.layout
+				}
+				if layout == nil && len(states) != 0 {
+					if st, ok := resourceValue(states, objects[i].TextObject.ID); ok && st.layout != nil {
+						layout = st.layout
+					}
 				}
 				if layout == nil && e != nil {
 					digest := objects[i].TextObject.textDigest()
@@ -2049,11 +2377,15 @@ func (e *Editor) collectTextLayoutGroups(ctx context.Context, pages []PageConten
 						layout = e.lookupTextLayout(altPageID, objects[i].TextObject.ID, digest)
 					}
 				}
-				if err := recordText(pageID, objects[i].TextObject, layout); err != nil {
+				if err := recordText(pageID, *objects[i].TextObject, layout); err != nil {
 					return err
 				}
 			case "CompositeObject":
-				if err := visitComposite(pageID, altPageID, objects[i].CompositeObject, objects[i].CompositeObject.states, make(map[string]bool)); err != nil {
+				compStates := objects[i].CompositeObject.states
+				if len(compStates) == 0 && len(states) != 0 {
+					compStates = states
+				}
+				if err := visitComposite(pageID, altPageID, *objects[i].CompositeObject, compStates, make(map[string]bool)); err != nil {
 					return err
 				}
 			}
@@ -2071,12 +2403,29 @@ func (e *Editor) collectTextLayoutGroups(ctx context.Context, pages []PageConten
 			continue
 		}
 		for _, layer := range page.Content.Layer {
-			if err := visitObjects(page.ID, "", layer.Objects); err != nil {
+			if err := visitObjects(page.ID, "", layer.Objects, nil); err != nil {
 				return nil, err
 			}
 		}
-		if e != nil && e.source != nil && len(page.Template) != 0 {
-			for _, tplRef := range page.Template {
+		pageTemplates := page.Template
+		if len(pageTemplates) == 0 && e != nil && e.source != nil {
+			if src := e.source.pages[page.ID]; src != nil && src.original == nil {
+				readCtx := ctx
+				if readCtx == nil {
+					readCtx = context.Background()
+				}
+				header, hdrErr := e.source.reader.readPageHeaderContext(readCtx, src.ref)
+				if hdrErr != nil {
+					if readCtx.Err() != nil {
+						return nil, readCtx.Err()
+					}
+				} else {
+					pageTemplates = header.Template
+				}
+			}
+		}
+		if e != nil && e.source != nil && len(pageTemplates) != 0 {
+			for _, tplRef := range pageTemplates {
 				tplKey := editorResourceID(tplRef.TemplateID)
 				if tplKey == "" {
 					continue
@@ -2106,8 +2455,12 @@ func (e *Editor) collectTextLayoutGroups(ctx context.Context, pages []PageConten
 					}
 				}
 				if tplContent != nil {
+					tplStates := e.source.templateStates[tplKey]
+					if tplStates == nil && tplID != "" {
+						tplStates = e.source.templateStates[tplID]
+					}
 					for _, layer := range tplContent.Content.Layer {
-						if err := visitObjects(page.ID, tplID, layer.Objects); err != nil {
+						if err := visitObjects(page.ID, tplID, layer.Objects, tplStates); err != nil {
 							return nil, err
 						}
 					}
@@ -2198,6 +2551,59 @@ func (e *Editor) syncSourceTextMetadata(ctx context.Context, parts map[string][]
 			}
 		}
 	}
+	dirtyTemplates := make(map[string]bool, len(e.source.templateStates))
+	for key := range e.source.templateStates {
+		dirtyTemplates[key] = true
+	}
+	if e.source.document != nil && e.source.reader != nil {
+		dirtyPaths := make(map[string]bool, len(parts))
+		for name := range parts {
+			dirtyPaths[cleanPackagePath(e.source.reader.resolvePackagePath(name))] = true
+		}
+		for name, data := range e.source.reader.files {
+			clean := cleanPackagePath(e.source.reader.resolvePackagePath(name))
+			if initial, ok := e.source.initialFiles[clean]; !ok || !sameByteSlice(initial, data) {
+				dirtyPaths[clean] = true
+			}
+		}
+		if len(dirtyPaths) != 0 {
+			for _, tpl := range e.source.document.CommonData.TemplatePage {
+				tplPath := cleanPackagePath(e.source.reader.resolvePackagePath(e.source.reader.ResPath(tpl.BaseLoc)))
+				if dirtyPaths[tplPath] {
+					dirtyTemplates[templateStateKey(tpl.ID)] = true
+				}
+			}
+		}
+	}
+	templateChangedPages := make(map[string]bool)
+	if len(dirtyTemplates) != 0 {
+		for _, page := range e.pages {
+			pageKey := editorResourceID(page.ID)
+			if pageKey == "" || !activePages[pageKey] {
+				continue
+			}
+			templates := page.Template
+			if len(templates) == 0 {
+				if src := e.source.pages[page.ID]; src != nil && src.original == nil {
+					header, hdrErr := e.source.reader.readPageHeaderContext(ctx, src.ref)
+					if hdrErr != nil {
+						if ctx.Err() != nil {
+							return nil, ctx.Err()
+						}
+					} else {
+						templates = header.Template
+					}
+				}
+			}
+			for _, tplRef := range templates {
+				if dirtyTemplates[templateStateKey(tplRef.TemplateID)] {
+					collectPages[pageKey] = true
+					templateChangedPages[pageKey] = true
+					break
+				}
+			}
+		}
+	}
 	groups, err := e.collectTextLayoutGroups(ctx, e.pages, collectPages)
 	if err != nil {
 		return nil, err
@@ -2220,7 +2626,7 @@ func (e *Editor) syncSourceTextMetadata(ctx context.Context, parts map[string][]
 		for key := range existing.layouts {
 			if slash := strings.IndexByte(key, '/'); slash > 0 {
 				pKey := key[:slash]
-				if loadedPages[pKey] || annotChangedPages[pKey] {
+				if loadedPages[pKey] || annotChangedPages[pKey] || templateChangedPages[pKey] || dirtyTemplates[pKey] || !activePages[pKey] || e.pruneComposites {
 					hasExistingTouched = true
 					break
 				}
@@ -2228,7 +2634,7 @@ func (e *Editor) syncSourceTextMetadata(ctx context.Context, parts map[string][]
 		}
 	}
 	if len(groups) == 0 && !hasExistingTouched {
-		return nil, nil
+		return e.collectRetiredBarcodeTags(ctx, parts, nil)
 	}
 	indexName, indexData, container, entries, err := editorStructureIndexContext(ctx, e.source, parts)
 	if err != nil {
@@ -2244,6 +2650,7 @@ func (e *Editor) syncSourceTextMetadata(ctx context.Context, parts map[string][]
 	}
 	var patches []editorXMLPatch
 	var retired map[string]bool
+	var liveObjects map[string]map[string]bool
 	baseDir := indexName
 	for _, entry := range entries {
 		if entry.attr("TypeID") != textTagType || entry.attr("NameSpace") != textNamespace {
@@ -2272,10 +2679,50 @@ func (e *Editor) syncSourceTextMetadata(ctx context.Context, parts map[string][]
 		keptCount := 0
 		updatedTag, rwErr := rewriteStructureReferences(ctx, tagData, tagMeta, func(pageID string, ids []string) (string, []string, error) {
 			pKey := editorResourceID(pageID)
-			if loadedPages[pKey] {
+			if loadedPages[pKey] || !activePages[pKey] {
 				return pageID, nil, nil
 			}
-			if len(collectedObjects[pKey]) == 0 && len(e.source.structureObjects[pKey]) == 0 {
+			var live map[string]bool
+			needLive := e.pruneComposites || templateChangedPages[pKey]
+			if needLive {
+				if liveObjects == nil {
+					liveObjects = make(map[string]map[string]bool)
+				}
+				var loaded bool
+				if live, loaded = liveObjects[pKey]; !loaded {
+					var srcPage *editorSourcePage
+					if sp := e.source.pages[pageID]; sp != nil {
+						srcPage = sp
+					} else {
+						for id, sp := range e.source.pages {
+							if editorResourceID(id) == pKey {
+								srcPage = sp
+								break
+							}
+						}
+					}
+					if srcPage != nil {
+						var liveErr error
+						live, liveErr = structurePageObjectIDs(ctx, e.source.reader, srcPage.ref)
+						if liveErr != nil {
+							return pageID, nil, liveErr
+						}
+					} else {
+						for _, tpl := range e.source.reader.currentTemplates() {
+							if editorResourceID(tpl.ID) == pKey {
+								var liveErr error
+								live, liveErr = structurePageObjectIDs(ctx, e.source.reader, Page{ID: tpl.ID, BaseLoc: tpl.BaseLoc})
+								if liveErr != nil {
+									return pageID, nil, liveErr
+								}
+								break
+							}
+						}
+					}
+					liveObjects[pKey] = live
+				}
+			}
+			if !needLive && len(collectedObjects[pKey]) == 0 && len(e.source.structureObjects[pKey]) == 0 {
 				keptCount += len(ids)
 				return pageID, ids, nil
 			}
@@ -2283,6 +2730,9 @@ func (e *Editor) syncSourceTextMetadata(ctx context.Context, parts map[string][]
 			for _, id := range ids {
 				oKey := editorResourceID(id)
 				if collectedObjects[pKey][oKey] || e.source.structureObjects[pKey][oKey] {
+					continue
+				}
+				if needLive && !live[oKey] {
 					continue
 				}
 				remaining = append(remaining, id)
@@ -2330,7 +2780,7 @@ func (e *Editor) syncSourceTextMetadata(ctx context.Context, parts map[string][]
 		addedEntries = append(addedEntries, bytes.TrimPrefix(entryBytes, []byte(xml.Header))...)
 	}
 	if len(patches) == 0 && len(addedEntries) == 0 {
-		return retired, nil
+		return e.collectRetiredBarcodeTags(ctx, parts, retired)
 	}
 	if len(patches) > 0 {
 		indexData = editorPatchXML(indexData, patches)
@@ -2369,7 +2819,68 @@ func (e *Editor) syncSourceTextMetadata(ctx context.Context, parts map[string][]
 		}
 	}
 	parts[indexName] = indexData
-	return retired, nil
+	return e.collectRetiredBarcodeTags(ctx, parts, retired)
+}
+
+// collectRetiredBarcodeTags 收集已被移除出标引索引且无其他入口引用的空OFDGo.Barcode标引文件路径
+// 入参: ctx 取消Context, parts 输出覆盖条目, retired 已有淘汰路径集合
+// 返回: map[string]bool 更新后的淘汰路径集合, error 读取或取消错误
+func (e *Editor) collectRetiredBarcodeTags(ctx context.Context, parts map[string][]byte, retired map[string]bool) (map[string]bool, error) {
+	if e.source == nil || e.source.document == nil {
+		return retired, ctx.Err()
+	}
+	if e.source.document.CustomTags.Path == "" && len(e.source.document.CustomTags.CustomTag) == 0 {
+		return retired, ctx.Err()
+	}
+	indexName := e.source.reader.documentRoot
+	if e.source.document.CustomTags.Path != "" {
+		indexName = e.source.reader.ResPath(e.source.document.CustomTags.Path)
+	}
+	if _, changed := parts[indexName]; !changed {
+		return retired, ctx.Err()
+	}
+	origTags, err := e.source.reader.CustomTagsContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var origBarcodePaths []string
+	for _, tag := range origTags {
+		if tag.TypeID != barcodeTagType || tag.NameSpace != barcodeNamespace {
+			continue
+		}
+		if p := cleanPackagePath(e.source.reader.ResPath(tag.FileLoc)); p != "" && p != "." {
+			origBarcodePaths = append(origBarcodePaths, p)
+		}
+	}
+	if len(origBarcodePaths) == 0 {
+		return retired, ctx.Err()
+	}
+	curName, curData, _, curEntries, err := editorStructureIndexContext(ctx, e.source, parts)
+	if err != nil {
+		return nil, err
+	}
+	livePaths := make(map[string]bool, len(curEntries))
+	for _, entry := range curEntries {
+		if locNode := entry.child("FileLoc"); locNode != nil {
+			if locText := strings.TrimSpace(editorImportText(curData, locNode)); locText != "" {
+				livePaths[cleanPackagePath(resolveResourcePath(curName, "", locText))] = true
+				livePaths[cleanPackagePath(e.source.reader.ResPath(locText))] = true
+			}
+		}
+	}
+	for _, tagPath := range origBarcodePaths {
+		if livePaths[tagPath] {
+			continue
+		}
+		if _, inParts := parts[tagPath]; inParts {
+			continue
+		}
+		if retired == nil {
+			retired = make(map[string]bool)
+		}
+		retired[tagPath] = true
+	}
+	return retired, ctx.Err()
 }
 
 // promoteRichText 仅提升已有明确排版或可验证单行定位的普通文字
@@ -2387,7 +2898,7 @@ func (e *Editor) promoteRichText(page int, object GraphicObject) (RichText, erro
 	if err != nil {
 		return RichText{}, err
 	}
-	return e.promoteTextValue(object.TextObject)
+	return e.promoteTextValue(*object.TextObject)
 }
 
 // promoteTextValue 校验普通文字是否可无损提升，保留明确段落或可验证单行布局
@@ -2416,7 +2927,7 @@ func (e *Editor) promoteTextValue(t TextObject) (RichText, error) {
 		if actual.Index != "" || len(textCodeRunes(actual.Value)) != len(textCodeRunes(expected.Value)) {
 			return unsupported()
 		}
-		if !reflect.DeepEqual(parseFloatsWithG(actual.DeltaX), parseFloatsWithG(expected.DeltaX)) {
+		if !equalSliceStrict(parseFloatsWithG(actual.DeltaX), parseFloatsWithG(expected.DeltaX)) {
 			return unsupported()
 		}
 		for _, dy := range parseFloatsWithG(actual.DeltaY) {
@@ -2489,6 +3000,12 @@ func (e *Editor) copyRichTextMetadata(ctx context.Context, source *Editor, sourc
 	if err := e.copyImportedTextLayouts(ctx, source, sourcePage, ids, annotations, page, copied, copiedNotes); err != nil {
 		return err
 	}
+	if err := e.copyTableMetadata(ctx, source, sourcePage, ids, annotations, page, copied, copiedNotes); err != nil {
+		return err
+	}
+	if err := e.copyBarcodeMetadata(ctx, source, sourcePage, ids, annotations, page, copied, copiedNotes); err != nil {
+		return err
+	}
 	metadata := source.richTextMetadataIndex()
 	if metadata.err != nil || len(metadata.entries) == 0 {
 		return metadata.err
@@ -2497,7 +3014,7 @@ func (e *Editor) copyRichTextMetadata(ctx context.Context, source *Editor, sourc
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		snapshot, err := source.captureRichTextSnapshot(sourcePage, before)
+		snapshot, err := source.captureRichTextSnapshotMode(sourcePage, before, false)
 		if err != nil || snapshot == nil {
 			return err
 		}
@@ -2534,7 +3051,7 @@ func (e *Editor) copyRichTextMetadata(ctx context.Context, source *Editor, sourc
 		if before.Appearance == nil || after.Appearance == nil {
 			continue
 		}
-		snapshot, err := source.captureRichTextSnapshotObjects(sourcePage, before.Appearance.Objects)
+		snapshot, err := source.captureRichTextSnapshotObjectsMode(sourcePage, before.Appearance.Objects, false)
 		if err != nil {
 			return err
 		}
@@ -2564,6 +3081,26 @@ func (e *Editor) richTextColors(object *GraphicObject) error {
 		if paint == nil {
 			continue
 		}
+		if paint.AxialShd != nil {
+			rgb, err := e.RGBColor(color.NRGBA{R: 0, G: 0, B: 0, A: 255})
+			if err != nil {
+				return err
+			}
+			for i := range paint.AxialShd.Segment {
+				paint.AxialShd.Segment[i].Color.ColorSpace = rgb.ColorSpace
+			}
+			continue
+		}
+		if paint.RadialShd != nil {
+			rgb, err := e.RGBColor(color.NRGBA{R: 0, G: 0, B: 0, A: 255})
+			if err != nil {
+				return err
+			}
+			for i := range paint.RadialShd.Segment {
+				paint.RadialShd.Segment[i].Color.ColorSpace = rgb.ColorSpace
+			}
+			continue
+		}
 		var r, g, b float64
 		if _, err := fmt.Sscan(paint.Value, &r, &g, &b); err != nil {
 			return err
@@ -2577,11 +3114,14 @@ func (e *Editor) richTextColors(object *GraphicObject) error {
 	return nil
 }
 
-// copiedRichTextMetadata 检查当前文档对象快照的标引，不将外部同号对象误认成本地对象
+// copiedRichTextMetadata 检查当前文档对象快照的富文本、表格与条码标引，不将外部同号对象误认成本地对象
 // 入参: objects 待复制快照
 // 返回: map[int]*richTextSnapshot 需要复制的语义, error 损坏诊断
 func (e *Editor) copiedRichTextMetadata(objects []GraphicObject) (map[int]*richTextSnapshot, error) {
 	result := make(map[int]*richTextSnapshot)
+	var richIndex *richTextIndex
+	var tableIndex *tableIndex
+	var barcodeIndex *barcodeIndex
 	for i, object := range objects {
 		if object.Type != "CompositeObject" {
 			continue
@@ -2593,11 +3133,21 @@ func (e *Editor) copiedRichTextMetadata(objects []GraphicObject) (map[int]*richT
 			result[i] = object.richText
 			continue
 		}
-		index := e.richTextMetadataIndex()
-		if index.err != nil {
-			return nil, index.err
+		if richIndex == nil {
+			richIndex = e.richTextMetadataIndex()
+			if richIndex.err != nil {
+				return nil, richIndex.err
+			}
+			tableIndex = e.tableMetadataIndex()
+			if tableIndex.err != nil {
+				return nil, tableIndex.err
+			}
+			barcodeIndex = e.barcodeMetadataIndex()
+			if barcodeIndex.err != nil {
+				return nil, barcodeIndex.err
+			}
 		}
-		if len(index.entries) == 0 {
+		if len(richIndex.entries) == 0 && len(tableIndex.entries) == 0 && len(barcodeIndex.entries) == 0 {
 			continue
 		}
 		for page := range e.pages {
@@ -2623,33 +3173,89 @@ func (e *Editor) attachRichTextSnapshot(page int, object *GraphicObject) error {
 	return err
 }
 
-// captureRichTextSnapshot 捕获组合树内的富文本标引，不复制共享二进制资源
+// captureRichTextSnapshot 捕获组合树内的富文本与表格标引，不复制共享二进制资源
 // 入参: page 页面索引, object 根对象
 // 返回: *richTextSnapshot 不可变快照，无标引时为空, error 标引或资源错误
 func (e *Editor) captureRichTextSnapshot(page int, object GraphicObject) (*richTextSnapshot, error) {
-	if object.Type != "CompositeObject" {
+	return e.captureRichTextSnapshotMode(page, object, true)
+}
+
+// captureRichTextSnapshotMode 按需捕获组合树内的富文本、表格与条码标引，不复制共享二进制资源
+// 入参: page 页面索引, object 根对象, includeTable 是否包含表格与条码标引
+// 返回: *richTextSnapshot 不可变快照，无标引时为空, error 标引或资源错误
+func (e *Editor) captureRichTextSnapshotMode(page int, object GraphicObject, includeTable bool) (*richTextSnapshot, error) {
+	if object.Type != "CompositeObject" || object.CompositeObject == nil {
 		return nil, nil
 	}
-	index := e.richTextMetadataIndex()
-	if index.err != nil || len(index.entries) == 0 {
-		return nil, index.err
+	richIndex := e.richTextMetadataIndex()
+	if richIndex.err != nil {
+		return nil, richIndex.err
+	}
+	var tableEntries int
+	var barcodeEntries int
+	if includeTable {
+		tableIndex := e.tableMetadataIndex()
+		if tableIndex.err != nil {
+			return nil, tableIndex.err
+		}
+		tableEntries = len(tableIndex.entries)
+		barcodeIndex := e.barcodeMetadataIndex()
+		if barcodeIndex.err != nil {
+			return nil, barcodeIndex.err
+		}
+		barcodeEntries = len(barcodeIndex.entries)
+	}
+	if len(richIndex.entries) == 0 && tableEntries == 0 && barcodeEntries == 0 {
+		return nil, nil
 	}
 	active := make(map[string]bool)
 	var capture func(GraphicObject) (*richTextSnapshot, error)
 	capture = func(object GraphicObject) (*richTextSnapshot, error) {
-		if object.Type != "CompositeObject" {
+		if object.Type != "CompositeObject" || object.CompositeObject == nil {
 			return nil, nil
 		}
-		entry, err := e.richTextEntry(page, editorObjectID(object))
-		if err == nil {
-			if _, err := e.richTextObject(page, object); err != nil {
+		if len(richIndex.entries) > 0 {
+			entry, err := e.richTextEntry(page, editorObjectID(object))
+			if err == nil {
+				if _, err := e.richTextObject(page, object); err != nil {
+					return nil, err
+				}
+				meta := cloneEditorData(entry.metadata)
+				return &richTextSnapshot{metadata: &meta}, nil
+			}
+			if !errors.Is(err, ErrNotRichText) {
 				return nil, err
 			}
-			meta := cloneEditorData(entry.metadata)
-			return &richTextSnapshot{metadata: &meta}, nil
 		}
-		if !errors.Is(err, ErrNotRichText) {
-			return nil, err
+		if includeTable && tableEntries > 0 {
+			entry, err := e.tableEntry(page, editorObjectID(object))
+			if err == nil {
+				if _, _, err := e.verifyTableObject(object, entry); err != nil {
+					return nil, err
+				}
+				meta := cloneTableMetadata(entry.metadata)
+				return &richTextSnapshot{table: &meta}, nil
+			}
+			if !errors.Is(err, ErrNotTable) {
+				return nil, err
+			}
+		}
+		if includeTable && barcodeEntries > 0 {
+			entry, err := e.barcodeEntry(page, editorObjectID(object))
+			if err == nil {
+				if _, err := e.verifyBarcodeObject(object, entry); err != nil {
+					return nil, err
+				}
+				meta := barcodeMetadata{
+					Version: entry.metadata.Version,
+					Options: cloneBarcodeOptions(entry.metadata.Options),
+					Digest:  entry.metadata.Digest,
+				}
+				return &richTextSnapshot{barcode: &meta}, nil
+			}
+			if !errors.Is(err, errNotBarcode) {
+				return nil, err
+			}
 		}
 		resID := object.CompositeObject.ResourceID
 		if resID == "" {
@@ -2664,7 +3270,7 @@ func (e *Editor) captureRichTextSnapshot(page int, object GraphicObject) (*richT
 		if err != nil {
 			return nil, err
 		}
-		if definition.unit == nil {
+		if definition == nil || definition.unit == nil {
 			return nil, nil
 		}
 		var snapshot *richTextSnapshot
@@ -2687,17 +3293,41 @@ func (e *Editor) captureRichTextSnapshot(page int, object GraphicObject) (*richT
 	return capture(object)
 }
 
-// captureRichTextSnapshotObjects 捕获对象列表内的富文本标引快照
+// captureRichTextSnapshotObjects 捕获对象列表内的富文本、表格与条码标引快照
 // 入参: page 页面索引, objects 图形对象列表
 // 返回: *richTextSnapshot 不可变快照，无标引时为空, error 标引或资源错误
 func (e *Editor) captureRichTextSnapshotObjects(page int, objects []GraphicObject) (*richTextSnapshot, error) {
-	index := e.richTextMetadataIndex()
-	if index.err != nil || len(index.entries) == 0 {
-		return nil, index.err
+	return e.captureRichTextSnapshotObjectsMode(page, objects, true)
+}
+
+// captureRichTextSnapshotObjectsMode 按需捕获对象列表内的富文本、表格与条码标引快照
+// 入参: page 页面索引, objects 图形对象列表, includeTable 是否包含表格与条码标引
+// 返回: *richTextSnapshot 不可变快照，无标引时为空, error 标引或资源错误
+func (e *Editor) captureRichTextSnapshotObjectsMode(page int, objects []GraphicObject, includeTable bool) (*richTextSnapshot, error) {
+	richIndex := e.richTextMetadataIndex()
+	if richIndex.err != nil {
+		return nil, richIndex.err
+	}
+	var tableEntries int
+	var barcodeEntries int
+	if includeTable {
+		tableIndex := e.tableMetadataIndex()
+		if tableIndex.err != nil {
+			return nil, tableIndex.err
+		}
+		tableEntries = len(tableIndex.entries)
+		barcodeIndex := e.barcodeMetadataIndex()
+		if barcodeIndex.err != nil {
+			return nil, barcodeIndex.err
+		}
+		barcodeEntries = len(barcodeIndex.entries)
+	}
+	if len(richIndex.entries) == 0 && tableEntries == 0 && barcodeEntries == 0 {
+		return nil, nil
 	}
 	var snapshot *richTextSnapshot
 	for i, child := range objects {
-		value, err := e.captureRichTextSnapshot(page, child)
+		value, err := e.captureRichTextSnapshotMode(page, child, includeTable)
 		if err != nil {
 			return nil, err
 		}
@@ -2711,18 +3341,65 @@ func (e *Editor) captureRichTextSnapshotObjects(page int, objects []GraphicObjec
 	return snapshot, nil
 }
 
-// putRichTextSnapshot 恢复复制后的嵌套标引，按目标标准内容更新摘要和字体映射
+// putRichTextSnapshot 恢复复制后的嵌套富文本、表格与条码标引，按目标标准内容更新摘要和字体映射
 // 入参: page 目标页, object 复制后的对象, snapshot 来源不可变语义
 // 返回: error 结构或标引错误
 func (e *Editor) putRichTextSnapshot(page int, object GraphicObject, snapshot *richTextSnapshot) error {
+	var tableItems []tableMetadataItem
+	var barcodeItems []barcodeMetadataItem
+	if err := e.putRichTextSnapshotInto(page, "", object, snapshot, &tableItems, &barcodeItems); err != nil {
+		return err
+	}
+	if err := e.putTableMetadataBatch(context.Background(), page, tableItems); err != nil {
+		return err
+	}
+	return e.putBarcodeMetadataBatch(context.Background(), page, barcodeItems)
+}
+
+// putRichTextSnapshotInto 递归写入富文本标引并将表格与条码标引收集到批处理切片
+// 入参: page 目标页, scopePageID 目标PageRef标识，为空使用当前页标识, object 复制后的对象, snapshot 来源不可变语义, tableItems 表格待写批次, barcodeItems 条码待写批次
+// 返回: error 结构或标引错误
+func (e *Editor) putRichTextSnapshotInto(page int, scopePageID string, object GraphicObject, snapshot *richTextSnapshot, tableItems *[]tableMetadataItem, barcodeItems *[]barcodeMetadataItem) error {
 	if snapshot.metadata != nil {
 		index := -1
-		if entry, err := e.richTextEntry(page, editorObjectID(object)); err == nil {
+		templateID := ""
+		if scopePageID != "" && !sameResourceID(scopePageID, e.pages[page].ID) {
+			templateID = scopePageID
+		}
+		if entry, err := e.richTextEntryForTemplate(page, templateID, editorObjectID(object)); err == nil {
 			index = entry.index
 		} else if !errors.Is(err, ErrNotRichText) {
 			return err
 		}
-		return e.putCompositeRichTextMetadata(page, object, *snapshot.metadata, index)
+		return e.putCompositeRichTextMetadata(page, scopePageID, object, *snapshot.metadata, index)
+	}
+	if snapshot.table != nil {
+		item, err := e.prepareTableMetadataItem(object, *snapshot.table)
+		if err != nil {
+			return err
+		}
+		if scopePageID != "" && !sameResourceID(scopePageID, e.pages[page].ID) {
+			item.scopeID = scopePageID
+		}
+		*tableItems = append(*tableItems, item)
+		return nil
+	}
+	if snapshot.barcode != nil {
+		item, err := e.prepareBarcodeMetadataItem(page, object, *snapshot.barcode)
+		if err != nil {
+			return err
+		}
+		if scopePageID != "" && !sameResourceID(scopePageID, e.pages[page].ID) {
+			item.scopeID = scopePageID
+		}
+		*barcodeItems = append(*barcodeItems, item)
+		return nil
+	}
+	if object.Type != "CompositeObject" || object.CompositeObject == nil {
+		if len(snapshot.children) != 0 {
+			return fmt.Errorf("copied composite structure differs")
+		}
+		return nil
 	}
 	resID := object.CompositeObject.ResourceID
 	if resID == "" {
@@ -2735,7 +3412,7 @@ func (e *Editor) putRichTextSnapshot(page int, object GraphicObject, snapshot *r
 	if err != nil {
 		return err
 	}
-	if definition.unit == nil {
+	if definition == nil || definition.unit == nil {
 		if len(snapshot.children) != 0 {
 			return fmt.Errorf("copied composite structure differs")
 		}
@@ -2744,7 +3421,7 @@ func (e *Editor) putRichTextSnapshot(page int, object GraphicObject, snapshot *r
 	i, count := 0, 0
 	for child := range definition.unit.objects() {
 		if value := snapshot.children[i]; value != nil {
-			if err := e.putRichTextSnapshot(page, child, value); err != nil {
+			if err := e.putRichTextSnapshotInto(page, scopePageID, child, value, tableItems, barcodeItems); err != nil {
 				return err
 			}
 			count++
@@ -2757,14 +3434,16 @@ func (e *Editor) putRichTextSnapshot(page int, object GraphicObject, snapshot *r
 	return nil
 }
 
-// putRichTextSnapshotObjects 恢复对象列表中的嵌套富文本标引
+// putRichTextSnapshotObjects 恢复对象列表中的嵌套富文本、表格与条码标引
 // 入参: page 目标页, objects 目标图形对象列表, snapshot 来源不可变语义
 // 返回: error 结构或标引错误
 func (e *Editor) putRichTextSnapshotObjects(page int, objects []GraphicObject, snapshot *richTextSnapshot) error {
+	var tableItems []tableMetadataItem
+	var barcodeItems []barcodeMetadataItem
 	count := 0
 	for i, child := range objects {
 		if value := snapshot.children[i]; value != nil {
-			if err := e.putRichTextSnapshot(page, child, value); err != nil {
+			if err := e.putRichTextSnapshotInto(page, "", child, value, &tableItems, &barcodeItems); err != nil {
 				return err
 			}
 			count++
@@ -2773,14 +3452,17 @@ func (e *Editor) putRichTextSnapshotObjects(page int, objects []GraphicObject, s
 	if count != len(snapshot.children) {
 		return fmt.Errorf("copied composite structure differs")
 	}
-	return nil
+	if err := e.putTableMetadataBatch(context.Background(), page, tableItems); err != nil {
+		return err
+	}
+	return e.putBarcodeMetadataBatch(context.Background(), page, barcodeItems)
 }
 
 // formatCompositeText 修改内部富文本格式，普通文字安全提升后保留原实例变换
 // 入参: page 页面索引, path 父路径, index 成员序号, patch 格式增量, reflow 显式重排
 // 返回: error 识别、排版或提交错误
 func (e *Editor) formatCompositeText(page int, path ObjectPath, index int, patch TextFormatPatch, reflow bool) error {
-	value, _, _, err := e.PrepareRichText(page, ObjectPath{ID: path.ID, Annotation: path.Annotation, Children: append(slices.Clone(path.Children), index)}, reflow)
+	value, _, _, err := e.PrepareRichText(page, ObjectPath{ID: path.ID, Template: path.Template, Annotation: path.Annotation, Children: append(slices.Clone(path.Children), index)}, reflow)
 	if err != nil {
 		return err
 	}
@@ -2794,8 +3476,8 @@ func (e *Editor) formatCompositeText(page int, path ObjectPath, index int, patch
 // 入参: page 页面索引, path 父路径, index 成员序号, value 富文本内容, offset 局部偏移, width 可选宽度, reflow 是否显式重排
 // 返回: error 校验或提交错误
 func (e *Editor) updateCompositePlainRichText(page int, path ObjectPath, index int, value RichText, offset, width float64, reflow bool) error {
-	target := ObjectPath{ID: path.ID, Annotation: path.Annotation, Children: append(slices.Clone(path.Children), index)}
-	_, frame, matrix, err := e.PrepareRichText(page, target, reflow)
+	target := ObjectPath{ID: path.ID, Template: path.Template, Annotation: path.Annotation, Children: append(slices.Clone(path.Children), index)}
+	current, frame, matrix, err := e.PrepareRichText(page, target, reflow)
 	if err != nil {
 		return err
 	}
@@ -2817,9 +3499,15 @@ func (e *Editor) updateCompositePlainRichText(page int, path ObjectPath, index i
 		if err != nil {
 			return err
 		}
-		unit := richTextPlacement(meta, inverse.Multiply(matrix))
+		targetMatrix := matrix
+		if offset == 0 && width == 0 {
+			if shift := richTextAutoWidthOffset(current, value, frame.W, meta.Frame.W); shift != 0 {
+				targetMatrix = targetMatrix.Multiply(TranslationMatrix(shift, 0))
+			}
+		}
+		unit := richTextPlacement(meta, inverse.Multiply(targetMatrix))
 		unit.ID, unit.ResourceID = node.object.TextObject.ID, next.CompositeObject.ResourceID
-		next.CompositeObject = unit
+		next.CompositeObject = &unit
 		if !node.boundaryInCTM {
 			next = compositeBoundary(next, node.parent, false)
 		}
@@ -2832,7 +3520,7 @@ func (e *Editor) updateCompositePlainRichText(page int, path ObjectPath, index i
 	if err != nil {
 		return err
 	}
-	return e.putCompositeRichTextMetadata(page, member.Object, metadata, -1)
+	return e.putCompositeRichTextMetadata(page, e.richTextScopePageID(page, memberTemplateID(member, path)), member.Object, metadata, -1)
 }
 
 // copyImportedTextLayouts 在跨文档迁移选区后同步递归恢复正文、复合资源及注解内部的普通文字排版语义
@@ -2902,7 +3590,7 @@ func (e *Editor) copyImportedTextLayouts(ctx context.Context, source *Editor, so
 					}
 					list = append(list, capturedText{digest: digest, layout: layout})
 				case "CompositeObject":
-					visitComposite(child.CompositeObject, states)
+					visitComposite(*child.CompositeObject, states)
 				}
 			}
 		}
@@ -2957,14 +3645,14 @@ func (e *Editor) copyImportedTextLayouts(ctx context.Context, source *Editor, so
 							}
 							st := states[child.TextObject.ID]
 							st.layout = item.layout
-							if origin, err := e.textLayoutOrigin(child.TextObject); err == nil {
+							if origin, err := e.textLayoutOrigin(*child.TextObject); err == nil {
 								st.origin = origin
 							}
 							states[child.TextObject.ID] = st
 						}
 					}
 				case "CompositeObject":
-					visitComposite(child.CompositeObject)
+					visitComposite(*child.CompositeObject)
 				}
 			}
 		}
@@ -2980,7 +3668,11 @@ func (e *Editor) copyImportedTextLayouts(ctx context.Context, source *Editor, so
 		if err != nil {
 			return err
 		}
-		captured := captureTree(source, srcPageID, before, before.CompositeObject.states)
+		var beforeStates map[string]editorCompositeState
+		if before.Type == "CompositeObject" {
+			beforeStates = before.CompositeObject.states
+		}
+		captured := captureTree(source, srcPageID, before, beforeStates)
 		hasAny := slices.ContainsFunc(captured, func(c capturedText) bool { return c.layout != nil })
 		if !hasAny {
 			continue
@@ -2989,19 +3681,26 @@ func (e *Editor) copyImportedTextLayouts(ctx context.Context, source *Editor, so
 		if !ok {
 			continue
 		}
+		e.cowPreparePage(page)
 		target := &e.pages[page].Content.Layer[pos.layer].Objects[pos.index]
 		if target.Type == "TextObject" && len(captured) == 1 && captured[0].layout != nil && target.TextObject.textDigest() == captured[0].digest {
 			target.TextObject.layout = captured[0].layout
 			if origin := e.origins[copied[i]]; origin != nil {
 				copiedOrigin := *origin
-				copiedOrigin.object.TextObject.layout = captured[0].layout
+				copiedOrigin.object = copyEditorGraphicObject(origin.object)
+				if copiedOrigin.object.Type == "TextObject" {
+					copiedOrigin.object.TextObject.layout = captured[0].layout
+				}
 				e.origins[copied[i]] = &copiedOrigin
 			}
 		} else if target.Type == "CompositeObject" {
 			target.CompositeObject.states = applyUnitStates(CompositeGraphicUnit{Objects: []GraphicObject{*target}}, captured, target.CompositeObject.states)
 			if origin := e.origins[copied[i]]; origin != nil {
 				copiedOrigin := *origin
-				copiedOrigin.object.CompositeObject.states = target.CompositeObject.states
+				copiedOrigin.object = copyEditorGraphicObject(origin.object)
+				if copiedOrigin.object.Type == "CompositeObject" {
+					copiedOrigin.object.CompositeObject.states = target.CompositeObject.states
+				}
 				e.origins[copied[i]] = &copiedOrigin
 			}
 		}

@@ -15,13 +15,14 @@
 package ofdgo
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/xml"
 	"fmt"
 	"maps"
-	"reflect"
 	"slices"
+	"strings"
 )
 
 // ObjectPosition 对象在图层或页块直接成员中的位置，Index从0开始，Count不含嵌套页块的对象
@@ -34,8 +35,28 @@ type ObjectPosition struct {
 
 // ObjectInfo 对象的编辑能力及直接容器位置
 type ObjectInfo struct {
+	ID           string
 	Capabilities ObjectCapabilities
 	Position     ObjectPosition
+}
+
+// PageHitObject 描述页面图元的轻量拾取摘要，零深拷贝提取边界、变换与基础属性
+type PageHitObject struct {
+	ID         string  `json:"id"`
+	Type       string  `json:"type"`
+	Layer      int     `json:"layer"`
+	LayerID    string  `json:"layerId,omitempty"`
+	LayerType  string  `json:"layerType,omitempty"`
+	Order      int     `json:"order"`
+	Boundary   Box     `json:"boundary"`
+	CTM        Matrix  `json:"ctm"`
+	HasCTM     bool    `json:"hasCtm,omitempty"`
+	Visible    bool    `json:"visible"`
+	Alpha      int     `json:"alpha"`
+	Font       string  `json:"font,omitempty"`
+	Size       float64 `json:"size,omitempty"`
+	Text       string  `json:"text,omitempty"`
+	ResourceID string  `json:"resourceId,omitempty"`
 }
 
 // editorObjectPosition 对象所属图层及层内索引
@@ -251,6 +272,7 @@ func (e *Editor) Objects(page int, ids []string) ([]GraphicObject, error) {
 		if err := e.attachRichTextSnapshot(page, &objects[i]); err != nil {
 			return nil, err
 		}
+		e.captureBarcodeClipboard(page, objects[i])
 	}
 	return objects, nil
 }
@@ -274,7 +296,11 @@ func (e *Editor) CopyObjectsContext(ctx context.Context, page int, objects []Gra
 	if err != nil {
 		return nil, err
 	}
-	if len(metadata) == 0 {
+	barcodes, err := e.copiedBarcodeMetadata(objects)
+	if err != nil {
+		return nil, err
+	}
+	if len(metadata) == 0 && len(barcodes) == 0 {
 		return e.copyObjectsContext(ctx, page, objects, dx, dy)
 	}
 	var ids []string
@@ -284,19 +310,42 @@ func (e *Editor) CopyObjectsContext(ctx context.Context, page int, objects []Gra
 		if err != nil {
 			return err
 		}
+		defer e.bindPageIndex(page)()
+		var tableItems []tableMetadataItem
+		var barcodeItems []barcodeMetadataItem
 		for i := range objects {
 			if meta, ok := metadata[i]; ok {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
-				object, err := e.Object(page, ids[i])
+				layer, idx, err := e.findObject(page, ids[i])
 				if err != nil {
 					return err
 				}
-				if err := e.putRichTextSnapshot(page, object, meta); err != nil {
+				if err := e.putRichTextSnapshotInto(page, "", layer.Objects[idx], meta, &tableItems, &barcodeItems); err != nil {
 					return err
 				}
 			}
+			if bmeta, ok := barcodes[i]; ok && (metadata[i] == nil || metadata[i].barcode == nil) {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				layer, idx, err := e.findObject(page, ids[i])
+				if err != nil {
+					return err
+				}
+				item, err := e.prepareBarcodeMetadataItem(page, layer.Objects[idx], bmeta)
+				if err != nil {
+					return err
+				}
+				barcodeItems = append(barcodeItems, item)
+			}
+		}
+		if err := e.putTableMetadataBatch(ctx, page, tableItems); err != nil {
+			return err
+		}
+		if err := e.putBarcodeMetadataBatch(ctx, page, barcodeItems); err != nil {
+			return err
 		}
 		return ctx.Err()
 	})
@@ -306,28 +355,163 @@ func (e *Editor) CopyObjectsContext(ctx context.Context, page int, objects []Gra
 	return ids, nil
 }
 
-// PageObjectInfo 批量获取页面对象能力与位置，不重复扫描同一容器
-// 每次按当前页面计算，变更和撤销后无需失效旧缓存
-// 入参: page 页面索引
-// 返回: map[string]ObjectInfo 对象标识与信息, error 错误信息
-func (e *Editor) PageObjectInfo(page int) (map[string]ObjectInfo, error) {
-	content, err := e.page(page)
+// PageHitObjectsContext 按绘制顺序零深拷贝提取页面图元的轻量拾取摘要，不执行对象复制、样式校验与路径轮廓计算
+// 入参: ctx 取消Context, index 零基页面索引
+// 返回: []PageHitObject 轻量拾取对象列表, error 索引、读取或取消错误
+func (e *Editor) PageHitObjectsContext(ctx context.Context, index int) ([]PageHitObject, error) {
+	if e == nil {
+		return nil, fmt.Errorf("editor is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	content, err := e.pageContext(ctx, index)
 	if err != nil {
 		return nil, err
 	}
-	defer e.bindPageIndex(page)()
-	result := make(map[string]ObjectInfo)
+	total := 0
+	for i := range content.Content.Layer {
+		total += len(content.Content.Layer[i].Objects)
+	}
+	hits := make([]PageHitObject, 0, total)
+	order := 0
+	for drawOrder := range 3 {
+		for layerIdx := range content.Content.Layer {
+			layer := &content.Content.Layer[layerIdx]
+			if layerOrder(layer.Type) != drawOrder {
+				continue
+			}
+			for objIdx := range layer.Objects {
+				if order&255 == 0 {
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
+				}
+				object := layer.Objects[objIdx]
+				hit := PageHitObject{
+					Type:      object.Type,
+					Layer:     layerIdx,
+					LayerID:   layer.ID,
+					LayerType: layer.Type,
+					Order:     order,
+					CTM:       IdentityMatrix(),
+					Visible:   true,
+					Alpha:     255,
+				}
+				var boundary, ctm string
+				var visible *bool
+				var alpha *int
+				switch object.Type {
+				case "TextObject":
+					if obj := object.TextObject; obj != nil {
+						hit.ID = obj.ID
+						boundary, ctm = obj.Boundary, obj.CTM
+						visible, alpha = obj.Visible, obj.Alpha
+						hit.Font = obj.Font
+						hit.Size = obj.Size
+						if len(obj.TextCode) == 1 {
+							hit.Text = obj.TextCode[0].Value
+						} else if len(obj.TextCode) > 1 {
+							var b strings.Builder
+							for _, code := range obj.TextCode {
+								b.WriteString(code.Value)
+							}
+							hit.Text = b.String()
+						}
+					}
+				case "PathObject":
+					if obj := object.PathObject; obj != nil {
+						hit.ID = obj.ID
+						boundary, ctm = obj.Boundary, obj.CTM
+						visible, alpha = obj.Visible, obj.Alpha
+					}
+				case "ImageObject":
+					if obj := object.ImageObject; obj != nil {
+						hit.ID = obj.ID
+						boundary, ctm = obj.Boundary, obj.CTM
+						visible, alpha = obj.Visible, obj.Alpha
+						hit.ResourceID = obj.ResourceID
+					}
+				case "CompositeObject":
+					if obj := object.CompositeObject; obj != nil {
+						hit.ID = obj.ID
+						boundary, ctm = obj.Boundary, obj.CTM
+						visible, alpha = obj.Visible, obj.Alpha
+						hit.ResourceID = obj.ResourceID
+					}
+				}
+				if boundary != "" {
+					if box, boxErr := ParseBox(boundary); boxErr == nil {
+						hit.Boundary = box
+					}
+				}
+				if ctm != "" {
+					hit.CTM = NewMatrix(ctm)
+					hit.HasCTM = true
+				}
+				if visible != nil {
+					hit.Visible = *visible
+				}
+				if alpha != nil {
+					hit.Alpha = clampColor(*alpha)
+				}
+				hits = append(hits, hit)
+				order++
+			}
+		}
+	}
+	return hits, ctx.Err()
+}
+
+// PageObjectInfoContext 按取消上下文批量获取页面全部对象的编辑能力及直接容器位置
+// 入参: ctx 取消Context, index 零基页面索引
+// 返回: []ObjectInfo 按图层顺序排列的对象信息列表, error 读取或取消错误
+func (e *Editor) PageObjectInfoContext(ctx context.Context, index int) ([]ObjectInfo, error) {
+	if e == nil {
+		return nil, fmt.Errorf("editor is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	content, err := e.pageContext(ctx, index)
+	if err != nil {
+		return nil, err
+	}
+	if e.originalPage(index) {
+		if err := e.ensureSourcePageXMLContext(ctx, index); err != nil {
+			return nil, err
+		}
+		content = &e.pages[index]
+	}
+	defer e.bindPageIndex(index)()
+	total := 0
+	for i := range content.Content.Layer {
+		total += len(content.Content.Layer[i].Objects)
+	}
+	result := make([]ObjectInfo, 0, total)
+	indexByID := make(map[string]int, total)
 	orderable := make(map[*editorXML]bool)
 	for i := range content.Content.Layer {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		layer := &content.Content.Layer[i]
-		nodes := e.objectOrderNodes(page, layer)
+		nodes := e.objectOrderNodes(index, layer)
 		groups := make(map[*editorXML][]string)
 		for _, object := range layer.Objects {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			id := editorObjectID(object)
 			parent := e.objectOrderParent(nodes, id)
 			groups[parent] = append(groups[parent], id)
 			if id != "" {
-				result[id] = ObjectInfo{Capabilities: e.objectCapabilities(object, orderable)}
+				if pos, exists := indexByID[id]; exists {
+					result[pos] = ObjectInfo{ID: id, Capabilities: e.objectCapabilities(object, orderable)}
+				} else {
+					indexByID[id] = len(result)
+					result = append(result, ObjectInfo{ID: id, Capabilities: e.objectCapabilities(object, orderable)})
+				}
 			}
 		}
 		for parent, ids := range groups {
@@ -335,15 +519,64 @@ func (e *Editor) PageObjectInfo(page int) (map[string]ObjectInfo, error) {
 			if parent != nil {
 				container = parent.attr("ID")
 			}
-			for index, id := range ids {
+			for orderIdx, id := range ids {
 				if id == "" {
 					continue
 				}
-				info := result[id]
-				info.Position = ObjectPosition{Layer: layer.ID, Container: container, Index: index, Count: len(ids)}
-				result[id] = info
+				if pos, exists := indexByID[id]; exists {
+					result[pos].Position = ObjectPosition{Layer: layer.ID, Container: container, Index: orderIdx, Count: len(ids)}
+				}
 			}
 		}
+	}
+	return result, ctx.Err()
+}
+
+// ObjectInfoContext 仅对单个目标对象按需计算完整编辑能力与容器位置，避免全页空算未选中对象
+// 入参: ctx 取消Context, index 零基页面索引, id 目标对象标识
+// 返回: ObjectInfo 单个对象的完整信息, error 查找或取消错误
+func (e *Editor) ObjectInfoContext(ctx context.Context, index int, id string) (ObjectInfo, error) {
+	if e == nil {
+		return ObjectInfo{}, fmt.Errorf("editor is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	layer, objIdx, err := e.findObjectContext(ctx, index, id)
+	if err != nil {
+		return ObjectInfo{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return ObjectInfo{}, err
+	}
+	defer e.bindPageIndex(index)()
+	capInfo := e.objectCapabilities(layer.Objects[objIdx], make(map[*editorXML]bool))
+	parent, siblings := e.objectOrderIndexes(index, layer, id)
+	pos := ObjectPosition{Layer: layer.ID, Container: layer.ID, Count: len(siblings)}
+	if parent != nil {
+		pos.Container = parent.attr("ID")
+	}
+	for i, siblingIdx := range siblings {
+		if editorObjectID(layer.Objects[siblingIdx]) == id {
+			pos.Index = i
+			break
+		}
+	}
+	return ObjectInfo{ID: id, Capabilities: capInfo, Position: pos}, ctx.Err()
+}
+
+// PageObjectInfo 批量获取页面对象能力与位置，不重复扫描同一容器
+// 每次按当前页面计算，变更和撤销后无需失效旧缓存
+// 入参: page 页面索引
+// 返回: map[string]ObjectInfo 对象标识与信息, error 错误信息
+func (e *Editor) PageObjectInfo(page int) (map[string]ObjectInfo, error) {
+	items, err := e.PageObjectInfoContext(context.Background(), page)
+	if err != nil {
+		return nil, err
+	}
+	result := make(map[string]ObjectInfo, len(items))
+	for _, item := range items {
+		result[item.ID] = item
 	}
 	return result, nil
 }
@@ -529,12 +762,24 @@ func (e *Editor) DeleteObjects(page int, ids []string) error {
 	if _, _, err := e.selectedObjects(page, ids); err != nil {
 		return err
 	}
-	if !e.hasRichTextMetadata(page, ids) {
+	hasRich := e.hasRichTextMetadata(page, ids)
+	hasHF, err := e.HasHeaderFooterRules(context.Background())
+	if err != nil {
+		return err
+	}
+	if !hasRich && !hasHF {
 		return e.deleteObjects(page, ids)
 	}
 	return e.Transaction(func(e *Editor) error {
-		if err := e.cleanupRichTextMetadata(page, ids); err != nil {
-			return err
+		if hasRich {
+			if err := e.cleanupRichTextMetadata(page, ids); err != nil {
+				return err
+			}
+		}
+		if hasHF {
+			if err := e.detachHeaderFooterObjects(context.Background(), page, ids); err != nil {
+				return err
+			}
 		}
 		return e.deleteObjects(page, ids)
 	})
@@ -617,6 +862,16 @@ func (e *Editor) copyObjectsContext(ctx context.Context, page int, objects []Gra
 		if origin := e.snapshotOrigin(object); origin != nil && origin.page != nil && origin.page.original != nil {
 			srcScope = origin.page.original.pageResources
 			restoreOrigin = e.bindPageResources(origin.page.original)
+		} else if e.source != nil && object.Type == "ImageObject" && object.ImageObject != nil && strings.TrimSpace(object.ImageObject.ResourceID) != "" {
+			if !e.hasScopedImage(dstScope, object.ImageObject.ResourceID) {
+				mapped, promErr := e.ensureSharedImageResource(ctx, object.ImageObject.ResourceID)
+				if promErr != nil {
+					return nil, promErr
+				}
+				imgCopy := *object.ImageObject
+				imgCopy.ResourceID = mapped
+				object.ImageObject = &imgCopy
+			}
 		}
 		result[i] = formatUnitID(baseMaxID + uint64(i) + 1)
 		copied, err := validation.prepareCopiedObject(result[i], object)
@@ -701,83 +956,6 @@ func (e *Editor) copyObjectsContext(ctx context.Context, page int, objects []Gra
 	return result, nil
 }
 
-// appendOwnedObjects 在资源不变的构建会话内复用校验结果，接收对象所有权
-// 入参: ctx 取消上下文, page 目标页, objects 无原文和标识的独立对象
-// 返回: error 校验或取消错误
-func (v *editorValidation) appendOwnedObjects(ctx context.Context, page int, objects []GraphicObject) error {
-	e := v.Editor
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if _, err := e.page(page); err != nil {
-		return err
-	}
-	if len(objects) == 0 {
-		return nil
-	}
-	if err := e.prepareSourceIDs(); err != nil {
-		return err
-	}
-	defer e.bindPageIndex(page)()
-	for i, object := range objects {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if object.origin != nil || editorObjectID(object) != "" {
-			return fmt.Errorf("owned objects must not have identifiers or original content")
-		}
-		prepared, err := v.prepareObject("", object)
-		if err != nil {
-			return err
-		}
-		objects[i] = prepared
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if e.maxID+uint64(len(objects))+1 > maxUnitID {
-		return fmt.Errorf("MaxUnitID %d exceeds uint32 range", e.maxID+uint64(len(objects)))
-	}
-	for i := range objects {
-		id := formatUnitID(e.maxID + uint64(i) + 1)
-		switch objects[i].Type {
-		case "TextObject":
-			objects[i].TextObject.ID = id
-		case "PathObject":
-			objects[i].PathObject.ID = id
-		case "ImageObject":
-			objects[i].ImageObject.ID = id
-		case "CompositeObject":
-			objects[i].CompositeObject.ID = id
-		}
-	}
-	layers := copyEditorPage(e.pages[page]).Content.Layer
-	target := 0
-	if e.originalPage(page) {
-		target = len(e.source.pages[e.pages[page].ID].original.Content.Layer)
-	}
-	if target < len(layers) {
-		target = len(layers) - 1
-	}
-	e.maxID += uint64(len(objects))
-	if target == len(layers) || layers[target].DrawParam != "" {
-		layerID, err := e.nextID()
-		if err != nil {
-			e.maxID -= uint64(len(objects))
-			return err
-		}
-		layers = append(layers, Layer{ID: layerID, Type: "Body"})
-		target = len(layers) - 1
-	}
-	if len(layers[target].Objects) == 0 {
-		layers[target].Objects = objects[:len(objects):len(objects)]
-	} else {
-		layers[target].Objects = append(layers[target].Objects, objects...)
-	}
-	e.replacePreparedLayers(page, layers)
-	return nil
-}
-
 // deleteObjects 删除已选择图元，由上层同步必要的富文本标引
 // 入参: page 页面索引, ids 对象标识
 // 返回: error 校验或删除错误
@@ -825,7 +1003,11 @@ func (e *Editor) objectOrderIndexes(page int, layer *Layer, id string) (*editorX
 func (e *Editor) objectOrderNodes(page int, layer *Layer) map[string]*editorXML {
 	if e.originalPage(page) {
 		source := e.source.pages[e.pages[page].ID]
-		if slices.ContainsFunc(source.original.Content.Layer, func(original Layer) bool { return original.ID == layer.ID }) {
+		if source != nil && source.original != nil && source.root == nil {
+			_ = e.ensureSourcePageXMLContext(context.Background(), page)
+			source = e.source.pages[e.pages[page].ID]
+		}
+		if source != nil && source.original != nil && slices.ContainsFunc(source.original.Content.Layer, func(original Layer) bool { return original.ID == layer.ID }) {
 			return source.nodes
 		}
 	}
@@ -850,7 +1032,7 @@ func (e *Editor) objectOrderParent(nodes map[string]*editorXML, id string) *edit
 // 入参: page 页面索引, layers 新图层列表
 func (e *Editor) replaceLayers(page int, layers []Layer) {
 	before := e.pages[page].Content.Layer
-	if reflect.DeepEqual(before, layers) {
+	if layersEqual(before, layers) {
 		return
 	}
 	after := copyEditorPage(PageContent{Content: Content{Layer: layers}}).Content.Layer
@@ -862,6 +1044,7 @@ func (e *Editor) replaceLayers(page int, layers []Layer) {
 // 入参: page 页面索引, after 已准备且不再由调用方修改的图层列表
 func (e *Editor) replacePreparedLayers(page int, after []Layer) {
 	if e.historyLimit == 0 {
+		e.cowPreparePage(page)
 		e.pages[page].Content.Layer = after
 		e.recordChange(page)
 		return
@@ -873,6 +1056,10 @@ func (e *Editor) replacePreparedLayers(page int, after []Layer) {
 	if e.source != nil {
 		reader, source = e.source.reader, e.source.pages[before.ID]
 		if source != nil && source.original != nil {
+			if source.root == nil {
+				_ = e.ensureSourcePageXMLContext(context.Background(), page)
+				source = e.source.pages[before.ID]
+			}
 			origins = make(map[string]*editorObjectOrigin, len(source.nodes))
 			for id := range source.nodes {
 				origins[id] = e.source.origins[id]
@@ -886,9 +1073,11 @@ func (e *Editor) replacePreparedLayers(page int, after []Layer) {
 				for id, origin := range origins {
 					e.source.origins[id] = origin
 				}
+				e.cowPreparePage(page)
 				e.pages[page] = copyEditorPage(before)
 			}
 		}
+		e.cowPreparePage(page)
 		e.pages[page].Content.Layer = copyEditorPage(PageContent{Content: Content{Layer: layers}}).Content.Layer
 	}
 	apply(e, after)
@@ -978,8 +1167,11 @@ func (e *Editor) updateObjectOrigins(page int, objects []GraphicObject, preserve
 				}
 			}
 		}
-		if !preserveContent && after[i].Type == "ImageObject" && after[i].state.crop != nil && (before[i].Type != "ImageObject" || after[i].ImageObject.Clips == nil || !reflect.DeepEqual(before[i].ImageObject.Clips, after[i].ImageObject.Clips)) {
+		if !preserveContent && after[i].Type == "ImageObject" && after[i].state != nil && after[i].state.crop != nil && (before[i].Type != "ImageObject" || after[i].ImageObject.Clips == nil || !clipsPtrEqual(before[i].ImageObject.Clips, after[i].ImageObject.Clips)) {
 			after[i].state.crop = nil
+			if *after[i].state == (editorCompositeState{}) {
+				after[i].state = nil
+			}
 		}
 		if next := origins[ids[i]]; next != nil {
 			if beforeOrigins == nil {
@@ -989,7 +1181,7 @@ func (e *Editor) updateObjectOrigins(page int, objects []GraphicObject, preserve
 			beforeOrigins[ids[i]], afterOrigins[ids[i]] = origin, next
 		}
 	}
-	if reflect.DeepEqual(before, after) && len(afterOrigins) == 0 {
+	if graphicObjectsEqual(before, after) && len(afterOrigins) == 0 {
 		return nil
 	}
 	apply := func(e *Editor, objects []GraphicObject, origins map[string]*editorObjectOrigin) {
@@ -1004,6 +1196,7 @@ func (e *Editor) updateObjectOrigins(page int, objects []GraphicObject, preserve
 				cloned[index.layer] = true
 			}
 		}
+		e.cowPreparePage(page)
 		e.pages[page].Content.Layer = layers
 		for i, index := range indexes {
 			e.pages[page].Content.Layer[index.layer].Objects[index.index] = objects[i]
@@ -1102,86 +1295,475 @@ func (e *Editor) objectBounds(page int, objects []GraphicObject) ([]Box, error) 
 	return boxes, nil
 }
 
-// hasRichTextMetadata 判断指定页面的图元列表是否关联富文本标引
+// collectActiveCompositeResourcesFromXML 递归收集存活XML节点及其引用的复合资源规范化标识
+// 入参: node 存活XML节点, active 收集结果集合, visiting 防循环集合
+func (e *Editor) collectActiveCompositeResourcesFromXML(node *editorXML, active, visiting map[string]bool) {
+	if node == nil {
+		return
+	}
+	if node.name.Local == "CompositeObject" {
+		if resID := node.attr("ResourceID"); resID != "" {
+			resKey := editorResourceID(resID)
+			if resKey == "" {
+				resKey = resID
+			}
+			active[resKey] = true
+			if !visiting[resKey] {
+				visiting[resKey] = true
+				if def, err := e.compositeDefinition(resID); err == nil && def != nil {
+					e.collectActiveCompositeResourcesFromXML(def.node, active, visiting)
+				}
+				delete(visiting, resKey)
+			}
+		}
+	}
+	for _, child := range node.children {
+		e.collectActiveCompositeResourcesFromXML(child, active, visiting)
+	}
+}
+
+// pageActiveCompositeResources 收集同页除指定排除对象外仍存活对象引用的复合资源规范化标识，防止误删共享资源标引
+// 入参: page 页面索引, excludeIDs 排除的规范化顶层对象标识集合
+// 返回: map[string]bool 存活对象引用的复合资源规范化标识集合
+func (e *Editor) pageActiveCompositeResources(page int, excludeIDs map[string]bool) map[string]bool {
+	if page < 0 || page >= len(e.pages) {
+		return nil
+	}
+	active := make(map[string]bool)
+	visiting := make(map[string]bool)
+	if !isUnloadedSourcePage(e.pages[page]) {
+		for _, layer := range e.pages[page].Content.Layer {
+			for _, obj := range layer.Objects {
+				if obj.Type != "CompositeObject" || obj.CompositeObject == nil {
+					continue
+				}
+				if excludeIDs[editorResourceID(obj.CompositeObject.ID)] {
+					continue
+				}
+				if resID := obj.CompositeObject.ResourceID; resID != "" {
+					resKey := editorResourceID(resID)
+					if resKey == "" {
+						resKey = resID
+					}
+					active[resKey] = true
+					if !visiting[resKey] {
+						visiting[resKey] = true
+						if def, err := e.compositeDefinition(resID); err == nil && def != nil {
+							e.collectActiveCompositeResourcesFromXML(def.node, active, visiting)
+						}
+						delete(visiting, resKey)
+					}
+				}
+				if origin := e.objectOrigin(obj.CompositeObject.ID); origin != nil && origin.node != nil {
+					e.collectActiveCompositeResourcesFromXML(origin.node, active, visiting)
+				}
+			}
+		}
+		return active
+	}
+	if e.source != nil && e.source.reader != nil {
+		if srcPage := e.source.pages[e.pages[page].ID]; srcPage != nil {
+			if raw, err := e.source.reader.readFileView(e.source.reader.ResPath(srcPage.ref.BaseLoc)); err == nil && bytes.Contains(raw, []byte("CompositeObject")) {
+				if root, parseErr := parseEditorXML(raw); parseErr == nil {
+					var walk func(*editorXML)
+					walk = func(n *editorXML) {
+						if n.name.Local == "CompositeObject" && excludeIDs[editorResourceID(n.attr("ID"))] {
+							return
+						}
+						if n.name.Local == "CompositeObject" {
+							e.collectActiveCompositeResourcesFromXML(n, active, visiting)
+							return
+						}
+						for _, child := range n.children {
+							walk(child)
+						}
+					}
+					walk(root)
+				}
+			}
+		}
+	}
+	return active
+}
+
+// collectCompositeXMLIDs 递归收集复合XML节点及其引用复合资源中的全部图元标识
+// 入参: node XML节点, collected 已收集的规范化标识, visiting 防循环访问的资源集合, skipRes 仍被存活对象共享的复合资源集合
+func (e *Editor) collectCompositeXMLIDs(node *editorXML, collected, visiting, skipRes map[string]bool) {
+	if node == nil {
+		return
+	}
+	if id := editorResourceID(node.attr("ID")); id != "" {
+		collected[id] = true
+	}
+	if node.name.Local == "CompositeObject" {
+		if resID := node.attr("ResourceID"); resID != "" {
+			resKey := editorResourceID(resID)
+			if resKey == "" {
+				resKey = resID
+			}
+			if !skipRes[resKey] && !visiting[resKey] {
+				visiting[resKey] = true
+				if def, err := e.compositeDefinition(resID); err == nil && def != nil {
+					e.collectCompositeXMLIDs(def.node, collected, visiting, skipRes)
+				}
+				delete(visiting, resKey)
+			}
+		}
+	}
+	for _, child := range node.children {
+		e.collectCompositeXMLIDs(child, collected, visiting, skipRes)
+	}
+}
+
+// expandRichTextObjectIDs 递归展开对象列表及其嵌套复合图元中包含的全部规范化标识
+// 入参: page 页面索引, ids 外层或内部图元标识列表
+// 返回: []string 含嵌套子图元在内的去重规范化标识列表
+func (e *Editor) expandRichTextObjectIDs(page int, ids []string) []string {
+	if e.source == nil || len(ids) == 0 {
+		return nil
+	}
+	richIndex := e.richTextMetadataIndex()
+	tableIndex := e.tableMetadataIndex()
+	barcodeIndex := e.barcodeMetadataIndex()
+	if len(richIndex.entries) == 0 && len(tableIndex.entries) == 0 && len(barcodeIndex.entries) == 0 {
+		return nil
+	}
+	defer e.bindPageIndex(page)()
+	direct := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if key := editorResourceID(id); key != "" {
+			direct[key] = true
+		}
+	}
+	if len(direct) == 0 {
+		return nil
+	}
+	skipRes := e.pageActiveCompositeResources(page, direct)
+	var pageContent *PageContent
+	var positions map[string]editorObjectPosition
+	var normPositions map[string]editorObjectPosition
+	if page >= 0 && page < len(e.pages) && !isUnloadedSourcePage(e.pages[page]) {
+		pageContent = &e.pages[page]
+		positions = e.objectPositions(pageContent)
+	}
+	lookupPosition := func(id, key string) (editorObjectPosition, bool) {
+		if pos, ok := positions[id]; ok {
+			return pos, true
+		}
+		if key != id {
+			if pos, ok := positions[key]; ok {
+				return pos, true
+			}
+		}
+		if normPositions == nil && len(positions) != 0 {
+			normPositions = make(map[string]editorObjectPosition, len(positions))
+			for pid, pos := range positions {
+				if norm := editorResourceID(pid); norm != "" {
+					if _, exists := normPositions[norm]; !exists {
+						normPositions[norm] = pos
+					}
+				}
+			}
+		}
+		pos, ok := normPositions[key]
+		return pos, ok
+	}
+	collected := make(map[string]bool, len(direct))
+	visiting := make(map[string]bool)
+	for _, id := range ids {
+		key := editorResourceID(id)
+		if key == "" {
+			continue
+		}
+		collected[key] = true
+		if origin := e.objectOrigin(id); origin != nil && origin.node != nil && origin.node.name.Local == "CompositeObject" {
+			e.collectCompositeXMLIDs(origin.node, collected, visiting, skipRes)
+		}
+		if pageContent != nil {
+			if pos, ok := lookupPosition(id, key); ok {
+				obj := pageContent.Content.Layer[pos.layer].Objects[pos.index]
+				if obj.Type == "CompositeObject" && obj.CompositeObject != nil && obj.CompositeObject.ResourceID != "" {
+					resID := obj.CompositeObject.ResourceID
+					resKey := editorResourceID(resID)
+					if resKey == "" {
+						resKey = resID
+					}
+					if !skipRes[resKey] && !visiting[resKey] {
+						visiting[resKey] = true
+						if def, err := e.compositeDefinition(resID); err == nil && def != nil {
+							e.collectCompositeXMLIDs(def.node, collected, visiting, skipRes)
+						}
+						delete(visiting, resKey)
+					}
+				}
+			}
+		}
+	}
+	return slices.Collect(maps.Keys(collected))
+}
+
+// hasRichTextMetadata 判断指定页面的图元列表及其嵌套复合对象是否关联富文本或表格标引
 // 入参: page 页面索引, ids 图元标识列表
-// 返回: bool 是否存在富文本标引
+// 返回: bool 是否存在富文本或表格标引
 func (e *Editor) hasRichTextMetadata(page int, ids []string) bool {
 	if e.source == nil {
 		return false
 	}
+	expanded := e.expandRichTextObjectIDs(page, ids)
+	if len(expanded) == 0 {
+		return false
+	}
 	pageKey := editorResourceID(e.pages[page].ID)
-	index := e.richTextMetadataIndex()
-	for _, id := range ids {
-		if _, ok := index.entries[pageKey+"/"+editorResourceID(id)]; ok {
+	richIndex := e.richTextMetadataIndex()
+	tableIndex := e.tableMetadataIndex()
+	barcodeIndex := e.barcodeMetadataIndex()
+	for _, key := range expanded {
+		refKey := pageKey + "/" + key
+		if _, ok := richIndex.entries[refKey]; ok {
+			return true
+		}
+		if _, ok := tableIndex.entries[refKey]; ok {
+			return true
+		}
+		if _, ok := barcodeIndex.entries[refKey]; ok {
 			return true
 		}
 	}
 	return false
 }
 
-// cleanupRichTextMetadata 级联清理被销毁或解组图元关联的富文本标引
-// 入参: page 页面索引, ids 被移除或解组的外层图元标识列表
+// cleanupRichTextMetadata 级联清理被销毁或脱敏图元及其嵌套子对象关联的富文本、表格与条码标引
+// 入参: page 页面索引, ids 受影响的图元标识列表
 // 返回: error 标引编辑或删除错误
 func (e *Editor) cleanupRichTextMetadata(page int, ids []string) error {
-	if e.source == nil {
+	return e.cleanupRichTextMetadataMode(page, ids, false)
+}
+
+// cleanupUngroupRichTextMetadata 清理被解组容器关联的富文本与表格标引，条码仅清理外层自身以保留释放的子条码
+// 入参: page 页面索引, ids 外层图元标识列表
+// 返回: error 标引编辑或删除错误
+func (e *Editor) cleanupUngroupRichTextMetadata(page int, ids []string) error {
+	return e.cleanupRichTextMetadataMode(page, ids, true)
+}
+
+// cleanupRichTextMetadataMode 按模式清理受影响图元关联的富文本、表格与条码标引
+// 入参: page 页面索引, ids 受影响的图元标识列表, preserveNestedBarcode 是否保留嵌套子条码标引
+// 返回: error 标引编辑或删除错误
+func (e *Editor) cleanupRichTextMetadataMode(page int, ids []string, preserveNestedBarcode bool) error {
+	if e.source == nil || len(ids) == 0 {
 		return nil
 	}
-	pageKey := editorResourceID(e.pages[page].ID)
-	index := e.richTextMetadataIndex()
-	removed := make(map[string]bool, len(ids))
-	entries := make(map[int]bool)
+	expanded := e.expandRichTextObjectIDs(page, ids)
+	if len(expanded) == 0 {
+		return nil
+	}
+	directRemoved := make(map[string]bool, len(ids))
 	for _, id := range ids {
-		objKey := editorResourceID(id)
-		if objKey == "" {
-			continue
+		if key := editorResourceID(id); key != "" {
+			directRemoved[key] = true
 		}
-		removed[objKey] = true
-		if entry, ok := index.entries[pageKey+"/"+objKey]; ok {
+	}
+	pageKey := editorResourceID(e.pages[page].ID)
+	richIndex := e.richTextMetadataIndex()
+	tableIndex := e.tableMetadataIndex()
+	barcodeIndex := e.barcodeMetadataIndex()
+	baseRemoved := make(map[string]bool, len(expanded))
+	entries := make(map[int]bool)
+	for _, objKey := range expanded {
+		baseRemoved[objKey] = true
+		refKey := pageKey + "/" + objKey
+		if entry, ok := richIndex.entries[refKey]; ok {
 			entries[entry.index] = true
+		}
+		if entry, ok := tableIndex.entries[refKey]; ok {
+			entries[entry.index] = true
+		}
+		if !preserveNestedBarcode || directRemoved[objKey] {
+			if entry, ok := barcodeIndex.entries[refKey]; ok {
+				entries[entry.index] = true
+			}
 		}
 	}
 	if len(entries) == 0 {
 		return nil
 	}
-	links, err := structureRemapLinks(context.Background(), e.structureRemaps[pageKey])
-	if err != nil {
-		return err
-	}
+	ctx := context.Background()
 	order := slices.Sorted(maps.Keys(entries))
 	for _, tagIdx := range slices.Backward(order) {
-		empty := false
-		if err := e.editStructure(tagIdx, func(data []byte, _ *editorXML, tag CustomTag) ([]byte, error) {
-			kept := 0
-			updated, rwErr := rewriteStructureReferences(context.Background(), data, tag, func(pageID string, objIDs []string) (string, []string, error) {
-				if editorResourceID(pageID) != pageKey {
-					kept += len(objIDs)
-					return pageID, objIDs, nil
-				}
-				var remaining []string
-				for _, objectID := range objIDs {
-					if !richTextObjectRemoved(editorResourceID(objectID), links, removed) {
-						remaining = append(remaining, objectID)
-					}
-				}
-				kept += len(remaining)
-				return pageID, remaining, nil
-			})
-			if rwErr != nil {
-				return nil, rwErr
+		tags, tagErr := e.source.reader.CustomTagsContext(ctx)
+		if tagErr != nil {
+			return tagErr
+		}
+		if tagIdx < 0 || tagIdx >= len(tags) {
+			continue
+		}
+		var remaps []map[string]string
+		if pageRemaps := e.structureRemaps[pageKey]; len(pageRemaps) > 0 {
+			start := e.source.structureStarts[tagIdx][pageKey]
+			if start < len(pageRemaps) {
+				remaps = pageRemaps[start:]
 			}
-			if kept == 0 {
-				empty = true
-				return data, nil
-			}
-			return updated, nil
-		}); err != nil {
+		}
+		links, err := structureRemapLinks(ctx, remaps)
+		if err != nil {
 			return err
 		}
-		if empty {
+		tag := tags[tagIdx]
+		isTable := tag.TypeID == tableTagType && tag.NameSpace == tableNamespace
+		isBarcode := tag.TypeID == barcodeTagType && tag.NameSpace == barcodeNamespace
+		removed := maps.Clone(baseRemoved)
+		if isBarcode && preserveNestedBarcode {
+			removed = maps.Clone(directRemoved)
+		}
+		queue := slices.Collect(maps.Keys(removed))
+		for len(queue) != 0 {
+			cur := queue[len(queue)-1]
+			queue = queue[:len(queue)-1]
+			for _, target := range links[cur] {
+				if !removed[target] {
+					removed[target] = true
+					queue = append(queue, target)
+				}
+			}
+		}
+		name := e.source.reader.ResPath(tag.FileLoc)
+		data, readErr := e.source.reader.readFileViewContext(ctx, name)
+		if readErr != nil {
+			return readErr
+		}
+		kept := 0
+		updated, rwErr := rewriteStructureReferences(ctx, data, tag, func(pageID string, objIDs []string) (string, []string, error) {
+			if editorResourceID(pageID) != pageKey {
+				kept += len(objIDs)
+				return pageID, objIDs, nil
+			}
+			var remaining []string
+			for _, objectID := range objIDs {
+				if !richTextObjectRemoved(editorResourceID(objectID), links, removed) {
+					remaining = append(remaining, objectID)
+				}
+			}
+			kept += len(remaining)
+			return pageID, remaining, nil
+		})
+		if rwErr != nil {
+			return rwErr
+		}
+		if kept == 0 {
 			if err := e.DeleteStructure(tagIdx); err != nil {
 				return err
 			}
+			e.invalidateCustomTagsCache()
+			if isBarcode {
+				e.enableBarcodeCompositePrune()
+			}
+			continue
+		}
+		if bytes.Equal(data, updated) {
+			continue
+		}
+		defaultFile := "Tags/RichText.xml"
+		if isTable {
+			defaultFile = "Tags/Table.xml"
+		} else if isBarcode {
+			defaultFile = barcodeTagFile
+		}
+		parts := make(map[string][]byte)
+		name, err = e.isolateSharedTagFile(ctx, tags, tagIdx, name, defaultFile, parts)
+		if err != nil {
+			return err
+		}
+		parts[name] = updated
+		if err := e.commitAnnotationPartsContext(ctx, e.source, parts); err != nil {
+			return err
+		}
+		if isTable {
+			e.updateTableTagCache(ctx, name, tagIdx)
+		} else if tag.TypeID == richTextTagType && tag.NameSpace == richTextNamespace {
+			e.updateRichTextTagCache(ctx, name, tagIdx)
+		} else {
+			e.invalidateCustomTagsCache()
+		}
+		if isBarcode {
+			e.enableBarcodeCompositePrune()
 		}
 	}
+	return nil
+}
+
+// appendOwnedObjects 在资源不变的构建会话内复用校验结果，接收对象所有权
+// 入参: ctx 取消Context, page 目标页, objects 无原文和标识的独立对象
+// 返回: error 校验或取消错误
+func (v *editorValidation) appendOwnedObjects(ctx context.Context, page int, objects []GraphicObject) error {
+	e := v.Editor
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if _, err := e.page(page); err != nil {
+		return err
+	}
+	if len(objects) == 0 {
+		return nil
+	}
+	if err := e.prepareSourceIDs(); err != nil {
+		return err
+	}
+	defer e.bindPageIndex(page)()
+	for i, object := range objects {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if object.origin != nil || editorObjectID(object) != "" {
+			return fmt.Errorf("owned objects must not have identifiers or original content")
+		}
+		prepared, err := v.prepareObject("", object)
+		if err != nil {
+			return err
+		}
+		objects[i] = prepared
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if e.maxID+uint64(len(objects))+1 > maxUnitID {
+		return fmt.Errorf("MaxUnitID %d exceeds uint32 range", e.maxID+uint64(len(objects)))
+	}
+	for i := range objects {
+		id := formatUnitID(e.maxID + uint64(i) + 1)
+		switch objects[i].Type {
+		case "TextObject":
+			objects[i].TextObject.ID = id
+		case "PathObject":
+			objects[i].PathObject.ID = id
+		case "ImageObject":
+			objects[i].ImageObject.ID = id
+		case "CompositeObject":
+			objects[i].CompositeObject.ID = id
+		}
+	}
+	layers := copyEditorPage(e.pages[page]).Content.Layer
+	target := 0
+	if e.originalPage(page) {
+		target = len(e.source.pages[e.pages[page].ID].original.Content.Layer)
+	}
+	if target < len(layers) {
+		target = len(layers) - 1
+	}
+	e.maxID += uint64(len(objects))
+	if target == len(layers) || layers[target].DrawParam != "" {
+		layerID, err := e.nextID()
+		if err != nil {
+			e.maxID -= uint64(len(objects))
+			return err
+		}
+		layers = append(layers, Layer{ID: layerID, Type: "Body"})
+		target = len(layers) - 1
+	}
+	if len(layers[target].Objects) == 0 {
+		layers[target].Objects = objects[:len(objects):len(objects)]
+	} else {
+		layers[target].Objects = append(layers[target].Objects, objects...)
+	}
+	e.replacePreparedLayers(page, layers)
 	return nil
 }

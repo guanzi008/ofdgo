@@ -91,7 +91,26 @@ type signatureTimestampEvidence struct {
 // 入参: token DER编码TimeStampToken, data 被时间戳保护的原始字节, options 验证选项
 // 返回: SignatureTimestampReport 验证报告
 func VerifySignatureTimestamp(token, data []byte, options SignatureTimestampOptions) (report SignatureTimestampReport) {
-	return verifyTimestampToken(token, data, nil, options, false, &SignaturePolicy{RejectWeakAlgorithms: true})
+	return VerifySignatureTimestampContext(context.Background(), token, data, options)
+}
+
+// VerifySignatureTimestampContext 按取消上下文验证RFC3161令牌与原始字节的绑定
+// 入参: ctx 取消上下文，nil使用后台上下文, token DER编码TimeStampToken, data 被时间戳保护的原始字节, options 验证选项
+// 返回: SignatureTimestampReport 验证报告
+func VerifySignatureTimestampContext(ctx context.Context, token, data []byte, options SignatureTimestampOptions) (report SignatureTimestampReport) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		report.Error = err.Error()
+		return report
+	}
+	report = verifyTimestampToken(token, data, nil, options, false, &SignaturePolicy{RejectWeakAlgorithms: true})
+	if err := ctx.Err(); err != nil {
+		report.Valid = false
+		report.Error = err.Error()
+	}
+	return report
 }
 
 // WithSignatureTimestamp 设置离线时间戳验证
@@ -231,7 +250,7 @@ func verifySignatureTimestamp(token, data []byte, altData [][]byte, o SignatureT
 	if cert == nil {
 		return fmt.Errorf("TSA certificate not found")
 	}
-	if err := verifyTimestampESS(attrs, cert); err != nil {
+	if err := verifyTimestampESS(attrs, cert, policy); err != nil {
 		return err
 	}
 	c, err := parseSignatureCertificate(cert)
@@ -473,9 +492,9 @@ func signatureAuthenticatedAttributes(data []byte) (map[string]asn1.RawValue, er
 }
 
 // verifyTimestampESS 验证ESS证书摘要及颁发者序列号绑定
-// 入参: attrs 签名属性, cert TSA证书DER
+// 入参: attrs 签名属性, cert TSA证书DER, policy 算法策略
 // 返回: error 绑定错误
-func verifyTimestampESS(attrs map[string]asn1.RawValue, cert []byte) error {
+func verifyTimestampESS(attrs map[string]asn1.RawValue, cert []byte, policy *SignaturePolicy) error {
 	found := false
 	for _, oid := range []string{signAttrESS, signAttrESSV2} {
 		value, exists := attrs[oid]
@@ -506,6 +525,9 @@ func verifyTimestampESS(attrs map[string]asn1.RawValue, cert []byte) error {
 					return err
 				}
 				idx++
+			}
+			if err := signatureAlgorithmPolicy(policy, "", method); err != nil {
+				return err
 			}
 		}
 		if len(fields) < idx+1 || len(fields) > idx+2 {
@@ -608,6 +630,11 @@ func (report *SignatureVerifyReport) applySignatureTimestamps(ctx context.Contex
 	}
 	allowUntrusted := len(options.TrustCerts) == 0 && !options.Required && o.Timestamp == nil
 	policy := &SignaturePolicy{RejectWeakAlgorithms: true}
+	if o.Policy != nil {
+		copied := *o.Policy
+		copied.RejectWeakAlgorithms = true
+		policy = &copied
+	}
 	evidence := append([]signatureTimestampEvidence(nil), embedded...)
 	for _, token := range options.Tokens {
 		evidence = append(evidence, signatureTimestampEvidence{Token: token, Data: signedValue})

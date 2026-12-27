@@ -1,11 +1,54 @@
 const CACHE_PREFIX = `ofdgo:${self.registration.scope}:app:`;
 const META_CACHE = `${CACHE_PREFIX}meta`;
-const ASSETS = ["./", "ofdgo.css", "ofdgo.ico", "ofdgo.js", "ofdgo.json", "ofdgo.png", "ofdgo.svg", "ofdgo.wasm", "ofdgo_edit.js", "ofdgo_font.js", "ofdgo_host.js", "ofdgo_print.js", "ofdgo_theme.js", "ofdgo_util.js", "ofdgo_view.js", "ofdgo_wasm.js", "ofdgo_work.js", "wasm_exec.js"]
+const ASSETS = ["./", "ofdgo.css", "ofdgo.ico", "ofdgo.js", "ofdgo.json", "ofdgo.png", "ofdgo.svg", "ofdgo.wasm", "ofdgo_ai.js", "ofdgo_edit.js", "ofdgo_font.js", "ofdgo_host.js", "ofdgo_print.js", "ofdgo_table.js", "ofdgo_theme.js", "ofdgo_util.js", "ofdgo_view.js", "ofdgo_wasm.js", "ofdgo_work.js", "wasm_exec.js"]
 	.map((path) => new URL(path, self.registration.scope).href);
 const CLIENT_PREFIX = new URL("__client/", self.registration.scope).href;
+let metaCachePromise = null;
+let activeBundle = null;
+const clientBundles = new Map();
+const openedCaches = new Map();
+
+function hydrateBundle(bundle) {
+	if (!bundle) return null;
+	if (!bundle.assetSet) bundle.assetSet = new Set(bundle.assets);
+	return bundle;
+}
+
+function openBundleCache(name) {
+	let pending = openedCaches.get(name);
+	if (!pending) {
+		pending = caches.open(name).catch((err) => {
+			if (openedCaches.get(name) === pending) openedCaches.delete(name);
+			throw err;
+		});
+		openedCaches.set(name, pending);
+	}
+	return pending;
+}
+
+function invalidateBundleCache() {
+	clientBundles.clear();
+	activeBundle = null;
+	openedCaches.clear();
+}
+
+function openMetaCache() {
+	if (!metaCachePromise) {
+		metaCachePromise = caches.open(META_CACHE).catch((err) => {
+			metaCachePromise = null;
+			throw err;
+		});
+	}
+	return metaCachePromise;
+}
 
 self.addEventListener("install", (event) => {
-	event.waitUntil(caches.open(META_CACHE));
+	invalidateBundleCache();
+	event.waitUntil(openMetaCache());
+});
+
+self.addEventListener("activate", () => {
+	invalidateBundleCache();
 });
 
 self.addEventListener("fetch", (event) => {
@@ -15,9 +58,24 @@ self.addEventListener("fetch", (event) => {
 		return;
 	}
 	event.respondWith((async () => {
+		if (!navigation && !event.resultingClientId) {
+			const cachedBundle = event.clientId ? clientBundles.get(event.clientId) : activeBundle;
+			if (cachedBundle) {
+				if (!cachedBundle.assetSet.has(url)) return fetch(event.request);
+				try {
+					const cache = await openBundleCache(cachedBundle.name);
+					const response = await cache.match(url);
+					if (response) return response;
+				} catch {}
+				if (event.clientId) clientBundles.delete(event.clientId);
+				if (activeBundle === cachedBundle) activeBundle = null;
+				openedCaches.delete(cachedBundle.name);
+			}
+			return readResource(event, false);
+		}
 		if (navigation) {
 			try {
-				await currentBundle(await caches.open(META_CACHE));
+				await currentBundle(await openMetaCache());
 			} catch {
 				return fetch(event.request);
 			}
@@ -35,7 +93,7 @@ self.addEventListener("message", (event) => {
 	event.waitUntil((async () => {
 		try {
 			const result = await navigator.locks.request(`${CACHE_PREFIX}update`, async () => {
-				const meta = await caches.open(META_CACHE);
+				const meta = await openMetaCache();
 				await navigator.locks.request(CACHE_PREFIX, () => cleanBundles(meta));
 				if (type === "refresh") {
 					await updateBundle(meta);
@@ -45,7 +103,7 @@ self.addEventListener("message", (event) => {
 				if (await isBundleComplete(bundle)) {
 					const cache = await caches.open(bundle.name);
 					const response = await cache.match(self.registration.scope);
-					return { reload: false, checksum: response.headers.get("X-OFDGo-Checksum") };
+					return { reload: false, checksum: response?.headers.get("X-OFDGo-Checksum") || "" };
 				}
 				if (!await isBundleComplete(await readBundle(meta, self.registration.scope))) await updateBundle(meta);
 				return { reload: true };
@@ -74,7 +132,13 @@ function resourceURL(value) {
 
 async function readBundle(meta, key) {
 	const response = await meta.match(key);
-	return response ? response.json() : null;
+	if (!response) return null;
+	try {
+		const bundle = await response.json();
+		return bundle && typeof bundle.name === "string" && Array.isArray(bundle.assets) ? bundle : null;
+	} catch {
+		return null;
+	}
 }
 
 async function isBundleComplete(bundle) {
@@ -97,22 +161,25 @@ async function currentBundle(meta) {
 }
 
 async function readResource(event, navigation) {
-	const meta = await caches.open(META_CACHE);
-	let bundle = await readBundle(meta, navigation ? self.registration.scope : CLIENT_PREFIX + event.clientId);
+	const meta = await openMetaCache();
+	const url = resourceURL(event.request.url);
+	let bundle = hydrateBundle(await readBundle(meta, navigation ? self.registration.scope : CLIENT_PREFIX + event.clientId));
 	if (!bundle || !await caches.has(bundle.name)) {
-		const fallback = navigation ? null : await readBundle(meta, self.registration.scope);
+		const fallback = navigation ? null : hydrateBundle(await readBundle(meta, self.registration.scope));
 		if (!await isBundleComplete(fallback)) return fetch(event.request);
 		bundle = fallback;
-		if (event.clientId) await meta.put(CLIENT_PREFIX + event.clientId, Response.json(bundle));
+		if (event.clientId) await meta.put(CLIENT_PREFIX + event.clientId, Response.json({ name: bundle.name, assets: bundle.assets }));
 	}
+	if (navigation) activeBundle = bundle;
+	if (event.clientId) clientBundles.set(event.clientId, bundle);
 	if (event.resultingClientId) {
-		await meta.put(CLIENT_PREFIX + event.resultingClientId, Response.json(bundle));
+		clientBundles.set(event.resultingClientId, bundle);
+		await meta.put(CLIENT_PREFIX + event.resultingClientId, Response.json({ name: bundle.name, assets: bundle.assets }));
 	}
-	const url = resourceURL(event.request.url);
-	if (!bundle.assets.includes(url)) {
+	if (!bundle.assetSet.has(url)) {
 		return fetch(event.request);
 	}
-	const cache = await caches.open(bundle.name);
+	const cache = await openBundleCache(bundle.name);
 	return await cache.match(url) || fetch(event.request);
 }
 
@@ -127,52 +194,91 @@ function randomID() {
 }
 
 async function updateBundle(meta) {
-	const signal = AbortSignal.timeout(120000);
-	const resources = await Promise.all(ASSETS.map(async (url) => {
-		const response = await fetch(new Request(url, { cache: "no-store", signal }));
-		if (!response.ok || response.redirected) {
-			throw new Error("资源下载失败");
-		}
-		return { url, response };
-	}));
 	const expected = typeof BUNDLE_CHECKSUM === "string" ? BUNDLE_CHECKSUM : "";
-	if (!expected || resources.some(({ response }) => response.headers.get("X-OFDGo-Checksum") !== expected)) {
+	if (!expected) {
 		throw new Error("资源校验失败");
 	}
+	const controller = new AbortController();
+	const timer = setTimeout(() => controller.abort(new DOMException("资源下载超时", "TimeoutError")), 120000);
 	const bundle = { name: CACHE_PREFIX + randomID(), assets: ASSETS };
 	try {
 		const cache = await caches.open(bundle.name);
-		for (const { url, response } of resources) {
+		const fetchAndStore = async (url) => {
+			let response = await fetch(new Request(url, { cache: "default", signal: controller.signal }));
+			if (!response.ok || response.redirected) {
+				response.body?.cancel?.().catch(() => {});
+				throw new Error("资源下载失败");
+			}
+			if (response.headers.get("X-OFDGo-Checksum") !== expected) {
+				response.body?.cancel?.().catch(() => {});
+				response = await fetch(new Request(url, { cache: "reload", signal: controller.signal }));
+				if (!response.ok || response.redirected) {
+					response.body?.cancel?.().catch(() => {});
+					throw new Error("资源下载失败");
+				}
+				if (response.headers.get("X-OFDGo-Checksum") !== expected) {
+					response.body?.cancel?.().catch(() => {});
+					throw new Error("资源校验失败");
+				}
+			}
 			await cache.put(url, response);
-		}
+		};
+		let cursor = 0;
+		const worker = async () => {
+			while (cursor < ASSETS.length) {
+				const index = cursor++;
+				await fetchAndStore(ASSETS[index]);
+			}
+		};
+		await Promise.all(Array.from({ length: Math.min(3, ASSETS.length) }, worker));
 		await navigator.locks.request(CACHE_PREFIX, async () => {
 			await cleanBundles(meta, bundle.name);
 			await meta.put(self.registration.scope, Response.json(bundle));
 		});
+		const hydrated = hydrateBundle(bundle);
+		activeBundle = hydrated;
+		openedCaches.set(bundle.name, Promise.resolve(cache));
 	} catch (err) {
+		controller.abort(err);
+		openedCaches.delete(bundle.name);
 		await caches.delete(bundle.name);
 		throw err;
+	} finally {
+		clearTimeout(timer);
 	}
 	return bundle;
 }
 
 async function cleanBundles(meta, pending) {
 	const current = await readBundle(meta, self.registration.scope);
-	const keep = new Set([META_CACHE, current?.name, pending]);
+	const keep = new Set([META_CACHE, current?.name, pending].filter(Boolean));
 	for (const key of await meta.keys()) {
 		if (!key.url.startsWith(CLIENT_PREFIX)) {
 			continue;
 		}
-		const client = await self.clients.get(key.url.slice(CLIENT_PREFIX.length));
+		const clientId = key.url.slice(CLIENT_PREFIX.length);
+		const client = await self.clients.get(clientId);
 		if (client) {
-			keep.add((await readBundle(meta, key)).name);
+			const bundle = await readBundle(meta, key);
+			if (bundle?.name) {
+				keep.add(bundle.name);
+			} else {
+				clientBundles.delete(clientId);
+				await meta.delete(key);
+			}
 		} else {
+			clientBundles.delete(clientId);
 			await meta.delete(key);
 		}
 	}
 	for (const name of await caches.keys()) {
 		if (name.startsWith(CACHE_PREFIX) && !keep.has(name)) {
+			openedCaches.delete(name);
 			await caches.delete(name);
 		}
 	}
+	for (const name of [...openedCaches.keys()]) {
+		if (!keep.has(name)) openedCaches.delete(name);
+	}
+	if (activeBundle && !keep.has(activeBundle.name)) activeBundle = null;
 }

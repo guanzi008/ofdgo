@@ -26,6 +26,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // PageImportOptions 页面导入选项，零值仅导入页面及其关联资源
@@ -46,9 +47,10 @@ type ObjectImportOptions struct {
 	OnProgress     func(stage string, completed, total int) error
 }
 
-// ExternalImportOptions 配置跨格式外部输入（OFD、PDF、XPS或OpenXPS）的识别、解密与导入选项
+// ExternalImportOptions 配置跨格式外部输入（OFD、PDF、XPS、OpenXPS或Office）的识别、解密与导入选项
 // InputFormat为空时自动识别输入格式；DocumentIndex用于按页导入时指定目标文档，按文档导入时自动保留全包全部文档
-// Credentials同时用于受保护OFD与PDF解密，PasswordUTF8控制PDF口令的UTF-8标准编码
+// Credentials同时用于受保护OFD、PDF与Office解密，PasswordUTF8控制PDF口令的UTF-8标准编码
+// SkipHiddenSlides为true时跳过PPTX隐藏幻灯片；OOXImport配置Office修订视图、批注显示、Excel分页与签名校验
 // Compatibility同时作用于格式识别、OFD阅读与渲染兼容控制，零值严格遵循标准
 type ExternalImportOptions struct {
 	InputFormat       string
@@ -56,9 +58,11 @@ type ExternalImportOptions struct {
 	PasswordUTF8      bool
 	DocumentIndex     int
 	Strict            bool
+	SkipHiddenSlides  bool
 	FallbackRasterDPI float64
 	Compatibility     CompatibilityOptions
 	Compression       CompressionOptions
+	OOXImport         OOXImportOptions
 	Runtime           *Runtime
 	Backends          *RenderBackends
 	ReaderOptions     []ReaderOption
@@ -161,10 +165,16 @@ func editorImportKey(value string) string {
 	return value
 }
 
-// editorImportText 获取节点直接文本，解码XML实体
+// editorImportText 获取节点直接文本，纯文本叶子零解码直取，含实体或子节点时解码XML实体
 // 入参: data XML, node 节点
 // 返回: string 文本
 func editorImportText(data []byte, node *editorXML) string {
+	if node.open < node.close && node.close <= len(data) && len(node.children) == 0 {
+		raw := data[node.open:node.close]
+		if bytes.IndexByte(raw, '&') < 0 && bytes.IndexByte(raw, '<') < 0 && bytes.IndexByte(raw, '\r') < 0 {
+			return string(raw)
+		}
+	}
 	var value struct {
 		Text string `xml:",chardata"`
 	}
@@ -173,7 +183,7 @@ func editorImportText(data []byte, node *editorXML) string {
 }
 
 // mergeImportIndex 向原索引追加条目，不移动原条目的相对路径基准
-// 入参: ctx 取消Context, reader 目标输入包, files 新条目, loc 原索引, fallback 新索引路径, rootName 根节点名称, entries 新条目
+// 入参: ctx 取消上下文, reader 目标输入包, files 新条目, loc 原索引, fallback 新索引路径, rootName 根节点名称, entries 新条目
 // 返回: string 索引绝对路径, error 错误信息
 func mergeImportIndex(ctx context.Context, reader *Reader, files map[string][]byte, loc, fallback, rootName string, entries []byte) (string, error) {
 	name := fallback
@@ -262,7 +272,7 @@ func collectImportedSignatureFiles(listPath string, entries []byte, files map[st
 }
 
 // syncVersionSignatureManifest 将导入的签章列表与签章文件同步登记到当前版本FileList
-// 入参: ctx 取消Context, baseReader 原阅读器, parts 版本隔离后的修改集, replaceFrom 需替换的旧签名列表路径, listPath 目标签名列表路径, sigFiles 导入的签章文件列表
+// 入参: ctx 取消上下文, baseReader 原阅读器, parts 版本隔离后的修改集, replaceFrom 需替换的旧签名列表路径, listPath 目标签名列表路径, sigFiles 导入的签章文件列表
 // 返回: bool 版本清单是否实际更新, error 读取或编码错误
 func syncVersionSignatureManifest(ctx context.Context, baseReader *Reader, parts map[string][]byte, replaceFrom, listPath string, sigFiles []string) (bool, error) {
 	verLoc := baseReader.resolvePackagePath(baseReader.versionInfo.Location)
@@ -289,6 +299,7 @@ func syncVersionSignatureManifest(ctx context.Context, baseReader *Reader, parts
 	}
 	maps.Copy(merged, parts)
 	view := baseReader.deriveView(merged, baseReader.documentIndex, baseReader.selectedVersion)
+	defer view.releaseZipScratch()
 	addFiles := append([]string{listPath}, sigFiles...)
 	_, updated, err := signatureUpdateVersionManifest(ctx, view, verLoc, replaceFrom, listPath, addFiles, nil)
 	if err != nil {
@@ -301,6 +312,365 @@ func syncVersionSignatureManifest(ctx context.Context, baseReader *Reader, parts
 	return false, nil
 }
 
+// OpenImportReader 自动识别并打开OFD、PDF、XPS或OpenXPS输入源为只读Reader供页面或文档导入
+// 关闭返回的Reader时会自动释放中间编辑器与通过WithCloser托管的外部资源
+// 入参: ctx 取消上下文, input 外部文档输入, options 外部导入选项
+// 返回: *Reader 只读导入阅读器, error 格式识别、解密、解析或取消错误
+func OpenImportReader(ctx context.Context, input *Input, options ExternalImportOptions) (*Reader, error) {
+	return openImportSource(ctx, input, options, false)
+}
+
+// validateExternalImportOptions 校验外部导入选项及ReaderOptions并计算有效文档索引
+// 入参: options 外部导入选项
+// 返回: readerOptions 解析后的阅读选项, int 有效文档索引, error 校验错误
+func validateExternalImportOptions(options ExternalImportOptions) (readerOptions, int, error) {
+	if err := options.Compatibility.Validate(); err != nil {
+		return readerOptions{}, 0, err
+	}
+	if err := options.Compression.Validate(); err != nil {
+		return readerOptions{}, 0, err
+	}
+	if !finite(options.FallbackRasterDPI) || options.FallbackRasterDPI < 0 {
+		return readerOptions{}, 0, fmt.Errorf("invalid fallback raster DPI")
+	}
+	if options.DocumentIndex < 0 {
+		return readerOptions{}, 0, fmt.Errorf("document index %d out of range", options.DocumentIndex)
+	}
+	var parsed readerOptions
+	for _, opt := range options.ReaderOptions {
+		if opt != nil {
+			opt(&parsed)
+		}
+	}
+	if err := parsed.compatibility.Validate(); err != nil {
+		for i := range parsed.credentials {
+			clear(parsed.credentials[i].Password)
+		}
+		return readerOptions{}, 0, err
+	}
+	docIndex := options.DocumentIndex
+	if docIndex == 0 && parsed.hasDocumentIndex {
+		docIndex = parsed.documentIndex
+	}
+	if docIndex < 0 {
+		for i := range parsed.credentials {
+			clear(parsed.credentials[i].Password)
+		}
+		return readerOptions{}, 0, fmt.Errorf("document index %d out of range", docIndex)
+	}
+	return parsed, docIndex, nil
+}
+
+// openImportSource 自动识别并打开外部输入源为只读Reader，extractSingle为true时对多文档XPS仅提取目标文档
+// 入参: ctx 取消上下文, input 外部文档输入, options 外部导入选项, extractSingle 是否仅提取单个目标文档
+// 返回: *Reader 只读导入阅读器, error 格式识别、解密、解析或取消错误
+func openImportSource(ctx context.Context, input *Input, options ExternalImportOptions, extractSingle bool) (*Reader, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if input == nil || input.Size() <= 0 {
+		return nil, fmt.Errorf("empty document input")
+	}
+	parsedReaderOpts, docIndex, err := validateExternalImportOptions(options)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		for i := range parsedReaderOpts.credentials {
+			clear(parsedReaderOpts.credentials[i].Password)
+		}
+	}()
+	effectiveCompat := parsedReaderOpts.compatibility
+	if options.Compatibility != (CompatibilityOptions{}) {
+		effectiveCompat = options.Compatibility
+	}
+	effectiveRuntime := options.Runtime
+	if effectiveRuntime == nil {
+		effectiveRuntime = parsedReaderOpts.runtime
+	}
+	format := strings.ToLower(strings.TrimSpace(options.InputFormat))
+	encryptedOOX := false
+	if format == "" {
+		probeInput := &Input{reader: convertReader{ctx: ctx, input: input}, size: input.Size()}
+		var err error
+		format, err = detectFormatContext(ctx, probeInput, effectiveCompat)
+		if errors.Is(err, ErrOOXPassword) {
+			encryptedOOX = true
+			err = nil
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	if format == "openxps" {
+		format = FormatOXPS
+	}
+	isOOX := format == FormatDOCX || format == FormatXLSX || format == FormatPPTX || encryptedOOX
+	switch {
+	case format == FormatOFD:
+		readerOpts := make([]ReaderOption, 0, len(options.ReaderOptions)+5)
+		if options.Credentials != nil {
+			readerOpts = append(readerOpts, WithCredentials(*options.Credentials))
+		}
+		readerOpts = append(readerOpts, options.ReaderOptions...)
+		if options.Compatibility != (CompatibilityOptions{}) {
+			readerOpts = append(readerOpts, WithCompatibility(options.Compatibility))
+		}
+		if options.Runtime != nil {
+			readerOpts = append(readerOpts, WithRuntime(options.Runtime))
+		}
+		if options.DocumentIndex > 0 {
+			readerOpts = append(readerOpts, WithDocumentIndex(options.DocumentIndex))
+		}
+		return NewReaderContext(ctx, input, readerOpts...)
+	case format == FormatPDF || format == FormatXPS || format == FormatOXPS || isOOX:
+		if parsedReaderOpts.versionID != nil {
+			return nil, fmt.Errorf("version selection is only supported for OFD input")
+		}
+		if format == FormatPDF && docIndex != 0 {
+			return nil, fmt.Errorf("PDF input does not support document index")
+		}
+		if isOOX && docIndex != 0 {
+			return nil, fmt.Errorf("Office input does not support document index")
+		}
+		rendererOpts := make([]RendererOption, 0, len(options.RendererOptions)+2)
+		if effectiveCompat != (CompatibilityOptions{}) {
+			rendererOpts = append(rendererOpts, WithRenderCompatibility(effectiveCompat))
+		}
+		rendererOpts = append(rendererOpts, options.RendererOptions...)
+		if options.Backends != nil {
+			rendererOpts = append(rendererOpts, WithRenderBackends(*options.Backends))
+		}
+		checkRenderer := NewRenderer(&Reader{runtime: effectiveRuntime}, rendererOpts...)
+		defer checkRenderer.Close()
+		if err := checkRenderer.compatibility.Validate(); err != nil {
+			return nil, err
+		}
+		var password []byte
+		var merged Credentials
+		hasCred := false
+		if options.Credentials != nil {
+			merged = *options.Credentials
+			if options.Credentials.Password != nil {
+				password = options.Credentials.Password
+			}
+			hasCred = true
+		}
+		for _, cred := range parsedReaderOpts.credentials {
+			if len(merged.Password) == 0 && len(cred.Password) > 0 {
+				merged.Password = cred.Password
+				password = cred.Password
+				hasCred = true
+			} else if merged.Password == nil && cred.Password != nil {
+				merged.Password = cred.Password
+				password = cred.Password
+				hasCred = true
+			}
+			if merged.Decrypter == nil && cred.Decrypter != nil {
+				merged.Decrypter = cred.Decrypter
+				hasCred = true
+			}
+			if len(merged.Certificate) == 0 && len(cred.Certificate) > 0 {
+				merged.Certificate = cred.Certificate
+				hasCred = true
+			}
+			if merged.UserName == "" && cred.UserName != "" {
+				merged.UserName = cred.UserName
+				hasCred = true
+			}
+		}
+		var creds *Credentials
+		if hasCred {
+			cp := merged
+			creds = &cp
+		}
+		importOpts := ImportOptions{
+			Runtime:           effectiveRuntime,
+			InputFormat:       format,
+			DocumentIndex:     docIndex,
+			ExtractDocument:   extractSingle || docIndex > 0,
+			Password:          password,
+			PasswordUTF8:      options.PasswordUTF8,
+			Credentials:       creds,
+			RendererOptions:   rendererOpts,
+			Strict:            options.Strict,
+			SkipHiddenSlides:  options.SkipHiddenSlides,
+			FallbackRasterDPI: options.FallbackRasterDPI,
+			Compression:       options.Compression,
+			OOXImport:         cloneOOXImportOptions(options.OOXImport),
+			ResolveFile:       options.ResolveFile,
+			ResolveReference:  options.ResolveReference,
+		}
+		pending, err := NewImporter(ctx, input, importOpts)
+		if err != nil {
+			return nil, err
+		}
+		defer pending.Close()
+		sourceEncrypted := false
+		if pdfSession, ok := pending.session.(*pdfImport); ok && pdfSession.importer != nil && pdfSession.importer.reader != nil && pdfSession.importer.reader.Encryption() != nil {
+			sourceEncrypted = true
+		} else if ooxSession, ok := pending.session.(*ooxImportSession); ok && ooxSession.ooxReader != nil && ooxSession.ooxReader.Encrypted() {
+			sourceEncrypted = true
+		} else if encryptedOOX {
+			sourceEncrypted = true
+		}
+		importEditor, _, err := pending.Finish(ctx)
+		if err != nil {
+			return nil, err
+		}
+		reader, err := importEditor.Reader(ctx)
+		if err != nil {
+			_ = importEditor.Close()
+			return nil, err
+		}
+		if sourceEncrypted {
+			reader.encryption = newEncryptionState(EncryptionInfo{Encrypted: true, PolicyRequired: true}, nil, nil)
+		}
+		closers := make([]io.Closer, 0, 3)
+		if parsedReaderOpts.closer != nil {
+			closers = append(closers, parsedReaderOpts.closer)
+		}
+		if reader.closer != nil {
+			closers = append(closers, reader.closer)
+		}
+		closers = append(closers, importEditor)
+		reader.closer = &externalImportCloser{closers: closers}
+		return reader, nil
+	default:
+		return nil, fmt.Errorf("unsupported import format: %s", format)
+	}
+}
+
+// writeImportEscapedXML 按XML 1.0规则将文本直接转义写入共享缓冲，无特殊字节时零拷贝直写
+// 入参: buf 目标缓冲, value 原始文本
+func writeImportEscapedXML(buf *bytes.Buffer, value string) {
+	last := 0
+	for i := 0; i < len(value); {
+		b := value[i]
+		if b < utf8.RuneSelf {
+			var esc string
+			switch b {
+			case '&':
+				esc = "&amp;"
+			case '<':
+				esc = "&lt;"
+			case '>':
+				esc = "&gt;"
+			case '"':
+				esc = "&#34;"
+			case '\'':
+				esc = "&#39;"
+			case '\t':
+				esc = "&#x9;"
+			case '\n':
+				esc = "&#xA;"
+			case '\r':
+				esc = "&#xD;"
+			default:
+				if b < 0x20 {
+					esc = "\uFFFD"
+				}
+			}
+			if esc != "" {
+				if i > last {
+					buf.WriteString(value[last:i])
+				}
+				buf.WriteString(esc)
+				last = i + 1
+			}
+			i++
+			continue
+		}
+		r, width := utf8.DecodeRuneInString(value[i:])
+		if (r == utf8.RuneError && width == 1) || r == 0xFFFE || r == 0xFFFF {
+			if i > last {
+				buf.WriteString(value[last:i])
+			}
+			buf.WriteString("\uFFFD")
+			last = i + width
+		}
+		i += width
+	}
+	if last < len(value) {
+		buf.WriteString(value[last:])
+	}
+}
+
+// writeImportStartTag 将标准ofd起始标签与属性直写至共享缓冲，保留外部命名空间属性语义
+// 入参: buf 目标缓冲, name 元素本地名, attrs 属性列表, withRootNS 是否声明xmlns:ofd
+// 返回: error 编码错误
+func writeImportStartTag(buf *bytes.Buffer, name string, attrs ofdAttrs, withRootNS bool) error {
+	hasExternalSpace := false
+	for _, attr := range attrs {
+		if attr.Name.Space != "" && attr.Name.Space != XMLNamespace && attr.Name.Space != "xml" {
+			hasExternalSpace = true
+			break
+		}
+	}
+	if hasExternalSpace {
+		startAttrs := make([]xml.Attr, 0, len(attrs)+1)
+		startAttrs = append(startAttrs, attrs...)
+		if withRootNS {
+			startAttrs = append(startAttrs, xml.Attr{Name: xml.Name{Local: "xmlns:ofd"}, Value: ofdNamespace2016})
+		}
+		var tmp bytes.Buffer
+		enc := xml.NewEncoder(&tmp)
+		if err := enc.EncodeToken(xml.StartElement{Name: xml.Name{Local: "ofd:" + name}, Attr: startAttrs}); err != nil {
+			return err
+		}
+		if err := enc.Flush(); err != nil {
+			return err
+		}
+		buf.Write(tmp.Bytes())
+		return nil
+	}
+	buf.WriteString("<ofd:")
+	buf.WriteString(name)
+	for _, attr := range attrs {
+		buf.WriteByte(' ')
+		if attr.Name.Space == XMLNamespace || attr.Name.Space == "xml" {
+			buf.WriteString("xml:")
+		}
+		buf.WriteString(attr.Name.Local)
+		buf.WriteString(`="`)
+		writeImportEscapedXML(buf, attr.Value)
+		buf.WriteByte('"')
+	}
+	if withRootNS {
+		buf.WriteString(` xmlns:ofd="`)
+		buf.WriteString(ofdNamespace2016)
+		buf.WriteByte('"')
+	}
+	buf.WriteByte('>')
+	return nil
+}
+
+// writeImportEndTag 将标准ofd结束标签直写至共享缓冲
+// 入参: buf 目标缓冲, name 元素本地名
+func writeImportEndTag(buf *bytes.Buffer, name string) {
+	buf.WriteString("</ofd:")
+	buf.WriteString(name)
+	buf.WriteByte('>')
+}
+
+// writeImportTextTag 将标准ofd文本节点直写至共享缓冲
+// 入参: buf 目标缓冲, name 元素本地名, value 文本内容, withRootNS 是否声明xmlns:ofd
+func writeImportTextTag(buf *bytes.Buffer, name, value string, withRootNS bool) {
+	buf.WriteString("<ofd:")
+	buf.WriteString(name)
+	if withRootNS {
+		buf.WriteString(` xmlns:ofd="`)
+		buf.WriteString(ofdNamespace2016)
+		buf.WriteByte('"')
+	}
+	buf.WriteByte('>')
+	writeImportEscapedXML(buf, value)
+	writeImportEndTag(buf, name)
+}
+
 // ImportObjects 迁移选区及引用资源，不改变来源与目标页面结构，提交一次撤销记录
 // 保留对象原文与图层继承，同页链接映射到目标页，无法迁移的跨页链接明确报错
 // 返回后可关闭来源阅读器，后续修改来源不影响副本
@@ -311,7 +681,7 @@ func (e *Editor) ImportObjects(source *Editor, sourcePage int, ids []string, pag
 }
 
 // ImportObjectsContext 迁移对象及资源，取消时不提交修改或撤销记录
-// 入参: ctx 取消Context, source 来源编辑器, sourcePage 来源页, ids 对象标识, page 目标页, options 迁移选项
+// 入参: ctx 取消上下文, source 来源编辑器, sourcePage 来源页, ids 对象标识, page 目标页, options 迁移选项
 // 返回: []string 新对象标识, error 校验、迁移或取消错误
 func (e *Editor) ImportObjectsContext(ctx context.Context, source *Editor, sourcePage int, ids []string, page int, options ObjectImportOptions) ([]string, error) {
 	if e == nil {
@@ -334,8 +704,8 @@ func (e *Editor) ImportSelection(source *Reader, page int, options ObjectImportO
 	return e.ImportSelectionContext(context.Background(), source, page, options)
 }
 
-// ImportSelectionContext 带取消Context导入独立单页选区包，重映射对象和资源标识，一次撤销恢复全部
-// 入参: ctx 取消Context, source 单页选区阅读器, page 目标页, options 位移及导入配置
+// ImportSelectionContext 带取消上下文导入独立单页选区包，重映射对象和资源标识，一次撤销恢复全部
+// 入参: ctx 取消上下文, source 单页选区阅读器, page 目标页, options 位移及导入配置
 // 返回: []string 正文标识, []string 注解标识, error 校验、迁移或取消错误
 func (e *Editor) ImportSelectionContext(ctx context.Context, source *Reader, page int, options ObjectImportOptions) ([]string, []string, error) {
 	if e == nil {
@@ -404,7 +774,7 @@ func (e *Editor) ImportPagesWithOptions(source *Reader, indexes []int, at int, o
 
 // ImportPagesContext 导入页面及关联资源，取消检查覆盖共享资源隔离和版本清单更新
 // 取消时不提交页面、目录或撤销记录，其他行为与ImportPagesWithOptions相同
-// 入参: ctx 取消Context, source 来源阅读器, indexes 来源页索引, at 插入位置, options 导入选项
+// 入参: ctx 取消上下文, source 来源阅读器, indexes 来源页索引, at 插入位置, options 导入选项
 // 返回: []string 新页面标识, error 校验、导入或取消错误
 func (e *Editor) ImportPagesContext(ctx context.Context, source *Reader, indexes []int, at int, options PageImportOptions) ([]string, error) {
 	if e == nil {
@@ -419,211 +789,15 @@ func (e *Editor) ImportPagesContext(ctx context.Context, source *Reader, indexes
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if e.pendingImport != nil {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return nil, err
+		}
+	}
 	if source.encryption != nil && e.encryption == nil && !options.AllowDecrypted {
 		return nil, ErrEncryptionPolicyRequired
 	}
 	return e.importPages(ctx, source, indexes, at, false, options)
-}
-
-// Close 按逆序释放跨格式导入持有的全部临时关闭资源并汇总错误
-// 返回: error 关闭错误
-func (c *externalImportCloser) Close() error {
-	var err error
-	for i := len(c.closers) - 1; i >= 0; i-- {
-		if c.closers[i] != nil {
-			err = errors.Join(err, c.closers[i].Close())
-		}
-	}
-	c.closers = nil
-	return err
-}
-
-// OpenImportReader 自动识别并打开OFD、PDF、XPS或OpenXPS输入源为只读Reader供页面或文档导入
-// 关闭返回的Reader时会自动释放中间编辑器与通过WithCloser托管的外部资源
-// 入参: ctx 取消Context, input 外部文档输入, options 外部导入选项
-// 返回: *Reader 只读导入阅读器, error 格式识别、解密、解析或取消错误
-func OpenImportReader(ctx context.Context, input *Input, options ExternalImportOptions) (*Reader, error) {
-	return openImportSource(ctx, input, options, false)
-}
-
-// validateExternalImportOptions 校验外部导入选项及ReaderOptions并计算有效文档索引
-// 入参: options 外部导入选项
-// 返回: readerOptions 解析后的阅读选项, int 有效文档索引, error 校验错误
-func validateExternalImportOptions(options ExternalImportOptions) (readerOptions, int, error) {
-	if err := options.Compatibility.Validate(); err != nil {
-		return readerOptions{}, 0, err
-	}
-	if err := options.Compression.Validate(); err != nil {
-		return readerOptions{}, 0, err
-	}
-	if !finite(options.FallbackRasterDPI) || options.FallbackRasterDPI < 0 {
-		return readerOptions{}, 0, fmt.Errorf("invalid fallback raster DPI")
-	}
-	if options.DocumentIndex < 0 {
-		return readerOptions{}, 0, fmt.Errorf("document index %d out of range", options.DocumentIndex)
-	}
-	var parsed readerOptions
-	for _, opt := range options.ReaderOptions {
-		if opt != nil {
-			opt(&parsed)
-		}
-	}
-	if err := parsed.compatibility.Validate(); err != nil {
-		for i := range parsed.credentials {
-			clear(parsed.credentials[i].Password)
-		}
-		return readerOptions{}, 0, err
-	}
-	docIndex := options.DocumentIndex
-	if docIndex == 0 && parsed.hasDocumentIndex {
-		docIndex = parsed.documentIndex
-	}
-	if docIndex < 0 {
-		for i := range parsed.credentials {
-			clear(parsed.credentials[i].Password)
-		}
-		return readerOptions{}, 0, fmt.Errorf("document index %d out of range", docIndex)
-	}
-	return parsed, docIndex, nil
-}
-
-// openImportSource 自动识别并打开外部输入源为只读Reader，extractSingle为true时对多文档XPS仅提取目标文档
-// 入参: ctx 取消Context, input 外部文档输入, options 外部导入选项, extractSingle 是否仅提取单个目标文档
-// 返回: *Reader 只读导入阅读器, error 格式识别、解密、解析或取消错误
-func openImportSource(ctx context.Context, input *Input, options ExternalImportOptions, extractSingle bool) (*Reader, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if input == nil || input.Size() <= 0 {
-		return nil, fmt.Errorf("empty document input")
-	}
-	parsedReaderOpts, docIndex, err := validateExternalImportOptions(options)
-	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		for i := range parsedReaderOpts.credentials {
-			clear(parsedReaderOpts.credentials[i].Password)
-		}
-	}()
-	effectiveCompat := parsedReaderOpts.compatibility
-	if options.Compatibility != (CompatibilityOptions{}) {
-		effectiveCompat = options.Compatibility
-	}
-	effectiveRuntime := options.Runtime
-	if effectiveRuntime == nil {
-		effectiveRuntime = parsedReaderOpts.runtime
-	}
-	format := strings.ToLower(strings.TrimSpace(options.InputFormat))
-	if format == "" {
-		probeInput := &Input{reader: convertReader{ctx: ctx, input: input}, size: input.Size()}
-		var err error
-		format, err = detectFormatContext(ctx, probeInput, effectiveCompat)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if format == "openxps" {
-		format = FormatOXPS
-	}
-	switch format {
-	case FormatOFD:
-		readerOpts := make([]ReaderOption, 0, len(options.ReaderOptions)+5)
-		if options.Credentials != nil {
-			readerOpts = append(readerOpts, WithCredentials(*options.Credentials))
-		}
-		readerOpts = append(readerOpts, options.ReaderOptions...)
-		if options.Compatibility != (CompatibilityOptions{}) {
-			readerOpts = append(readerOpts, WithCompatibility(options.Compatibility))
-		}
-		if options.Runtime != nil {
-			readerOpts = append(readerOpts, WithRuntime(options.Runtime))
-		}
-		if options.DocumentIndex > 0 {
-			readerOpts = append(readerOpts, WithDocumentIndex(options.DocumentIndex))
-		}
-		return NewReaderContext(ctx, input, readerOpts...)
-	case FormatPDF, FormatXPS, FormatOXPS:
-		if parsedReaderOpts.versionID != nil {
-			return nil, fmt.Errorf("version selection is only supported for OFD input")
-		}
-		if format == FormatPDF && docIndex != 0 {
-			return nil, fmt.Errorf("PDF input does not support document index")
-		}
-		rendererOpts := make([]RendererOption, 0, len(options.RendererOptions)+2)
-		if effectiveCompat != (CompatibilityOptions{}) {
-			rendererOpts = append(rendererOpts, WithRenderCompatibility(effectiveCompat))
-		}
-		rendererOpts = append(rendererOpts, options.RendererOptions...)
-		if options.Backends != nil {
-			rendererOpts = append(rendererOpts, WithRenderBackends(*options.Backends))
-		}
-		checkRenderer := NewRenderer(&Reader{runtime: effectiveRuntime}, rendererOpts...)
-		if err := checkRenderer.compatibility.Validate(); err != nil {
-			return nil, err
-		}
-		var password []byte
-		if options.Credentials != nil && options.Credentials.Password != nil {
-			password = options.Credentials.Password
-		} else {
-			for _, cred := range parsedReaderOpts.credentials {
-				if cred.Password != nil {
-					password = cred.Password
-					break
-				}
-			}
-		}
-		importOpts := ImportOptions{
-			Runtime:           effectiveRuntime,
-			InputFormat:       format,
-			DocumentIndex:     docIndex,
-			ExtractDocument:   extractSingle || docIndex > 0,
-			Password:          password,
-			PasswordUTF8:      options.PasswordUTF8,
-			RendererOptions:   rendererOpts,
-			Strict:            options.Strict,
-			FallbackRasterDPI: options.FallbackRasterDPI,
-			Compression:       options.Compression,
-			ResolveFile:       options.ResolveFile,
-			ResolveReference:  options.ResolveReference,
-		}
-		pending, err := NewImporter(ctx, input, importOpts)
-		if err != nil {
-			return nil, err
-		}
-		defer pending.Close()
-		sourceEncrypted := false
-		if pdfSession, ok := pending.session.(*pdfImport); ok && pdfSession.importer != nil && pdfSession.importer.reader != nil && pdfSession.importer.reader.Encryption() != nil {
-			sourceEncrypted = true
-		}
-		importEditor, _, err := pending.Finish(ctx)
-		if err != nil {
-			return nil, err
-		}
-		reader, err := importEditor.Reader(ctx)
-		if err != nil {
-			_ = importEditor.Close()
-			return nil, err
-		}
-		if sourceEncrypted {
-			reader.encryption = newEncryptionState(EncryptionInfo{Encrypted: true, PolicyRequired: true}, nil, nil)
-		}
-		closers := make([]io.Closer, 0, 3)
-		if parsedReaderOpts.closer != nil {
-			closers = append(closers, parsedReaderOpts.closer)
-		}
-		if reader.closer != nil {
-			closers = append(closers, reader.closer)
-		}
-		closers = append(closers, importEditor)
-		reader.closer = &externalImportCloser{closers: closers}
-		return reader, nil
-	default:
-		return nil, fmt.Errorf("unsupported import format: %s", format)
-	}
 }
 
 // mergeExternalImportOptions 将编辑器自身的兼容选项、运行时策略、渲染后端与字体源合并至外部导入选项
@@ -664,12 +838,13 @@ func (e *Editor) mergeExternalImportOptions(options ExternalImportOptions) Exter
 		merged.RendererOptions = slices.Clone(options.RendererOptions)
 	}
 	merged.ReaderOptions = slices.Clone(options.ReaderOptions)
+	merged.OOXImport = cloneOOXImportOptions(options.OOXImport)
 	return merged
 }
 
 // ImportPagesFromInput 自动识别外部OFD、PDF、XPS或OpenXPS输入并将指定页面导入当前编辑器
 // pages为nil时导入源文档全部页面，空非nil切片不导入，不关闭调用方传入的input
-// 入参: ctx 取消Context, input 外部文档输入, pages 来源零基页索引，nil表示全部页面, at 目标插入位置, options 外部导入选项
+// 入参: ctx 取消上下文, input 外部文档输入, pages 来源零基页索引，nil表示全部页面, at 目标插入位置, options 外部导入选项
 // 返回: []string 新页面标识, error 识别、转换、导入或取消错误
 func (e *Editor) ImportPagesFromInput(ctx context.Context, input *Input, pages []int, at int, options ExternalImportOptions) ([]string, error) {
 	if e == nil {
@@ -715,6 +890,599 @@ func (e *Editor) ImportPagesFromInput(ctx context.Context, input *Input, pages [
 		}
 	}
 	return e.ImportPagesContext(ctx, sourceReader, selected, at, merged.PageOptions)
+}
+
+// importSelection 迁移正文与注解，共用资源映射并保持来源绘制顺序
+// 入参: ctx 取消上下文, source 来源编辑器, sourcePage 来源页, ids 正文标识, annotations 注解标识, page 目标页, options 导入配置, strictLinks 拒绝跨页链接
+// 返回: []string 正文标识, []string 注解标识, error 迁移或提交错误
+func (e *Editor) importSelection(ctx context.Context, source *Editor, sourcePage int, ids, annotations []string, page int, options ObjectImportOptions, strictLinks bool) ([]string, []string, error) {
+	progress := editorProgress(options.OnProgress).withContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	if !finite(options.DX) || !finite(options.DY) {
+		return nil, nil, fmt.Errorf("import requires finite offsets")
+	}
+	if source.encryption != nil && e.encryption == nil && !options.AllowDecrypted {
+		return nil, nil, ErrEncryptionPolicyRequired
+	}
+	objects, err := source.Objects(sourcePage, ids)
+	if err != nil {
+		return nil, nil, err
+	}
+	target, err := e.page(page)
+	if err != nil || len(objects) == 0 && len(annotations) == 0 {
+		return nil, nil, err
+	}
+	if source == e {
+		if err := progress.report("commit", 0, 0); err != nil {
+			return nil, nil, err
+		}
+		copied, err := e.CopyObjectsContext(ctx, page, objects, options.DX, options.DY)
+		return copied, nil, err
+	}
+	reader, err := source.readerContext(ctx, progress)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer reader.Close()
+	doc, err := reader.docInternal()
+	if err != nil {
+		return nil, nil, err
+	}
+	ref := doc.Pages.Page[sourcePage]
+	base, migration, err := e.prepareImport(ctx, reader, doc, map[string]bool{ref.ID: true}, false, progress)
+	if err != nil {
+		return nil, nil, err
+	}
+	migration.ids[editorImportKey(ref.ID)], migration.strictLinks = target.ID, strictLinks
+	pageName := reader.ResPath(ref.BaseLoc)
+	content, err := reader.PageContentByIndex(sourcePage)
+	if err != nil {
+		return nil, nil, err
+	}
+	pageScope, err := migration.resolvePageScope(pageName, content.PageRes)
+	if err != nil {
+		return nil, nil, err
+	}
+	layers := make([][]byte, len(objects))
+	for i, object := range objects {
+		if err := progress.report("objects", i, len(objects)); err != nil {
+			return nil, nil, err
+		}
+		var data []byte
+		var attrs ofdAttrs
+		if origin := object.origin; origin != nil {
+			data, err = editorXMLObject(origin.data, origin.node, origin.object, object)
+			if err == nil {
+				data, err = editorXMLStandalone(data, origin.node)
+			}
+			for parent := origin.node.parent; parent != nil; parent = parent.parent {
+				if parent.name.Local == "Layer" {
+					attrs.add("DrawParam", parent.attr("DrawParam"))
+					break
+				}
+			}
+		} else {
+			data, err = editorObjectXML(object)
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		data, err = editorXMLContainer("Layer", attrs, data)
+		if err != nil {
+			return nil, nil, err
+		}
+		root, err := parseEditorXMLContext(ctx, data)
+		if err != nil {
+			return nil, nil, err
+		}
+		layers[i], err = migration.encode(editorImportEntry{name: pageName, data: data, scope: pageScope}, root)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	notes := &AnnotationSelection{editor: e, document: e.documentIdentity()}
+	for _, id := range annotations {
+		data, err := source.annotationXML(sourcePage, id)
+		if err != nil {
+			return nil, nil, err
+		}
+		root, err := parseEditorXMLContext(ctx, data)
+		if err != nil {
+			return nil, nil, err
+		}
+		data, err = migration.encode(editorImportEntry{name: pageName, data: data, scope: pageScope}, root)
+		if err != nil {
+			return nil, nil, err
+		}
+		notes.data = append(notes.data, data)
+	}
+	if err := migration.encodeResources(); err != nil {
+		return nil, nil, err
+	}
+	for _, resource := range e.resources {
+		delete(migration.files, resource.name)
+	}
+	next, err := migration.merge(base, nil, nil, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	var copied, copiedNotes []string
+	err = e.Transaction(func(editor *Editor) error {
+		if err := progress.report("commit", 0, 0); err != nil {
+			return err
+		}
+		editor.bindImportResources()
+		editor.source, editor.maxID = next, migration.maximum
+		editor.resetFontCache()
+		next.idsReady = true
+		imported := make([]GraphicObject, len(layers))
+		for i, data := range layers {
+			data, err := editorXMLContainer("Content", nil, data)
+			if err != nil {
+				return err
+			}
+			var content Content
+			if err := xml.Unmarshal(data, &content); err != nil {
+				return err
+			}
+			layer := content.Layer[0]
+			root, err := parseEditorXMLContext(ctx, data)
+			if err != nil {
+				return err
+			}
+			object := layer.Objects[0]
+			if object.Type == "TextObject" {
+				object.TextObject.layout = objects[i].TextObject.layout
+			}
+			object.setCompositeState(objects[i].compositeState())
+			if object.Type == "CompositeObject" {
+				srcStates := source.collectCompositeStates(*objects[i].CompositeObject)
+				object.CompositeObject.states = remapCompositeStates(srcStates, migration.ids)
+			}
+			imported[i], err = editor.copiedObjectStyle(object, layer.DrawParam)
+			if err != nil {
+				return err
+			}
+			imported[i].origin = &editorObjectOrigin{editor: editor, document: editor.documentIdentity(), data: data, node: root.child("Layer").children[0], object: object}
+		}
+		copied, err = editor.CopyObjectsContext(ctx, page, imported, options.DX, options.DY)
+		if err != nil {
+			return err
+		}
+		orderedIDs := make([]string, len(objects))
+		for i, object := range objects {
+			orderedIDs[i] = editorObjectID(object)
+		}
+		notes.document = editor.documentIdentity()
+		copiedNotes, err = editor.PasteAnnotations(page, notes, options.DX, options.DY)
+		if err != nil {
+			return err
+		}
+		return editor.copyRichTextMetadata(ctx, source, sourcePage, orderedIDs, annotations, page, copied, copiedNotes)
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return copied, copiedNotes, err
+}
+
+// importPages 迁移页面，同文档复制时复用原资源并保留其他页面的跳转
+// 入参: ctx 取消上下文, source 来源阅读器, indexes 来源页索引, at 插入位置, copyPage 是否同文档复制, options 导入选项
+// 返回: []string 新页标识, error 错误信息
+func (e *Editor) importPages(ctx context.Context, source *Reader, indexes []int, at int, copyPage bool, options PageImportOptions) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if at < 0 || at > len(e.pages) {
+		return nil, fmt.Errorf("page index %d out of range", at)
+	}
+	doc, err := source.docContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	selected := make(map[string]bool)
+	for _, index := range indexes {
+		if index < 0 || index >= len(doc.Pages.Page) {
+			return nil, fmt.Errorf("source page index %d out of range", index)
+		}
+		id := editorImportKey(doc.Pages.Page[index].ID)
+		if selected[id] {
+			return nil, fmt.Errorf("duplicate source page %q", id)
+		}
+		selected[id] = true
+	}
+	if len(indexes) == 0 {
+		return nil, nil
+	}
+	origSource := e.source
+	var origResources, boundResources []editorResource
+	if origSource == nil {
+		origResources = slices.Clone(e.resources)
+	}
+	progress := editorProgress(options.OnProgress).withContext(ctx)
+	base, m, err := e.prepareImport(ctx, source, doc, selected, copyPage, progress)
+	if err != nil {
+		return nil, err
+	}
+	refs := make([]Page, len(indexes))
+	ids := make([]string, len(indexes))
+	for i, index := range indexes {
+		if err := progress.report("pages", i, len(indexes)); err != nil {
+			return nil, err
+		}
+		page := doc.Pages.Page[index]
+		ids[i] = m.id(page.ID)
+		pagePath := source.ResPath(page.BaseLoc)
+		name, err := m.copyXML(pagePath, packagePagePath(m.directory, ids[i]), false, nil)
+		if err != nil {
+			return nil, err
+		}
+		if scope, ok := m.pageScopesByPath[cleanPackagePath(pagePath)]; ok {
+			m.pageScopes[editorImportKey(page.ID)] = scope
+		}
+		refs[i] = Page{ID: ids[i], BaseLoc: name}
+		entry, err := m.documentReference("Pages", "Page", page.ID, ids[i], name)
+		if err != nil {
+			return nil, err
+		}
+		m.pageParts = append(m.pageParts, entry...)
+	}
+	if err := progress.report("pages", len(indexes), len(indexes)); err != nil {
+		return nil, err
+	}
+	annotations, err := m.annotations()
+	if err != nil {
+		return nil, err
+	}
+	signatures, err := m.signatures()
+	if err != nil {
+		return nil, err
+	}
+	beforeOutlines, outlines := e.outlines, e.outlines
+	m.structureXML, err = m.structures()
+	if err != nil {
+		return nil, err
+	}
+	if options.Outlines {
+		imported, err := m.outlines()
+		if err != nil {
+			return nil, err
+		}
+		outlines, err = e.appendImportedOutlines(ctx, imported)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if !copyPage {
+		if err := m.encodeResources(); err != nil {
+			return nil, err
+		}
+	}
+	for _, resource := range e.resources {
+		delete(m.files, resource.name)
+	}
+	next, err := m.merge(base, refs, annotations, signatures)
+	if err != nil {
+		return nil, err
+	}
+	added := make([]PageContent, len(refs))
+	for i, ref := range refs {
+		added[i] = PageContent{ID: ref.ID}
+	}
+	if copyPage {
+		preview := *e
+		preview.source, preview.pages = next, added
+		for i, index := range indexes {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			states := make(map[string]editorCompositeState)
+			groups := make(map[string]map[string]editorCompositeState)
+			for _, layer := range e.pages[index].Content.Layer {
+				for _, object := range layer.Objects {
+					id := m.ids[editorObjectID(object)]
+					state := object.compositeState()
+					if object.Type == "TextObject" && object.TextObject.layout != nil {
+						state.layout = object.TextObject.layout
+					}
+					states[id] = state
+					if object.Type == "CompositeObject" {
+						groups[id] = remapCompositeStates(object.CompositeObject.states, m.ids)
+					}
+				}
+			}
+			if err := preview.loadSourcePage(i); err != nil {
+				return nil, err
+			}
+			for j := range added[i].Content.Layer {
+				for k := range added[i].Content.Layer[j].Objects {
+					object := &added[i].Content.Layer[j].Objects[k]
+					id := editorObjectID(*object)
+					state := states[id]
+					object.setCompositeState(state)
+					if object.Type == "TextObject" {
+						object.TextObject.layout = state.layout
+					}
+					if object.Type == "CompositeObject" {
+						object.CompositeObject.states = groups[id]
+					}
+				}
+			}
+		}
+	}
+	if err := progress.report("commit", 0, 0); err != nil {
+		return nil, err
+	}
+	baseResourcesLen := len(e.resources)
+	e.bindImportResources()
+	if origSource == nil {
+		boundResources = slices.Clone(e.resources)
+	}
+	e.source, e.maxID = next, m.maximum
+	e.resetFontCache()
+	next.idsReady = true
+	e.outlines = outlines
+	fontsChanged := len(m.pageScopesByPath) != 0 || len(m.templateParts) != 0
+	if !fontsChanged {
+		for _, group := range m.usedGroups {
+			if group == "Fonts" {
+				fontsChanged = true
+				break
+			}
+		}
+	}
+	if !fontsChanged && copyPage {
+		for _, index := range indexes {
+			if !e.pageNoLocalRes(index) {
+				fontsChanged = true
+				break
+			}
+		}
+	}
+	e.cowFreezeFrom(at)
+	e.pages = slices.Insert(e.pages, at, added...)
+	e.cowSyncFrom(at)
+	if change := e.recordChangeScope(EditorChanges{All: true, FontsChanged: fontsChanged, FontsOverwritten: fontsChanged}); change != nil {
+		var afterTail editorTailResources
+		var origTail editorTailResources
+		change.undo = func(e *Editor) {
+			afterTail = e.captureTailResources(baseResourcesLen, afterTail)
+			for i := range added {
+				added[i] = copyEditorPage(e.pages[at+i])
+			}
+			e.cowFreezeFrom(at)
+			e.pages = slices.Delete(e.pages, at, at+len(added))
+			e.cowSyncFrom(at)
+			e.source = origSource
+			e.resetFontCache()
+			e.alignSourceRuntime()
+			if origSource == nil {
+				e.resources = restoreBaseResources(e.resources, origResources)
+			}
+			e.filterTailResourcesAcrossSnapshots(baseResourcesLen, afterTail.promotedIDs)
+			e.restoreTailResources(origTail)
+			e.outlines = beforeOutlines
+		}
+		change.redo = func(e *Editor) {
+			origTail = e.captureTailResources(baseResourcesLen, origTail)
+			pages := make([]PageContent, len(added))
+			for i := range added {
+				pages[i] = copyEditorPage(added[i])
+			}
+			e.cowFreezeFrom(at)
+			e.pages = slices.Insert(e.pages, at, pages...)
+			e.cowSyncFrom(at)
+			e.source = next
+			e.resetFontCache()
+			e.alignSourceRuntime()
+			if origSource == nil {
+				e.resources = restoreBaseResources(e.resources, boundResources)
+			}
+			e.filterTailResourcesAcrossSnapshots(baseResourcesLen, origTail.promotedIDs)
+			e.restoreTailResources(afterTail)
+			e.outlines = outlines
+		}
+	}
+	return ids, nil
+}
+
+// bindImportResources 将新建文档资源路径绑定到包根，保持迁移前后的解析一致
+func (e *Editor) bindImportResources() {
+	if e.source != nil {
+		return
+	}
+	for i := range e.resources {
+		resource := &e.resources[i]
+		if resource.font != nil {
+			resource.font = cloneEditorData(resource.font)
+			if resource.name != "" {
+				resource.font.FontFile = "/" + resource.name
+			}
+		}
+		if resource.image != nil {
+			resource.image = cloneEditorData(resource.image)
+			if resource.name != "" {
+				resource.image.MediaFile = "/" + resource.name
+			}
+		}
+	}
+}
+
+// prepareImport 建立页面和对象迁移共用的资源图，不修改目标编辑器
+// 入参: ctx 取消上下文, source 来源, doc 来源文档, selected 页面映射范围, copyPage 是否同文档, progress 进度
+// 返回: *editorSource 目标基础, *editorPageImport 资源图, error 错误信息
+func (e *Editor) prepareImport(ctx context.Context, source *Reader, doc *Document, selected map[string]bool, copyPage bool, progress editorProgress) (*editorSource, *editorPageImport, error) {
+	maximum, err := e.sourceMaxID(progress)
+	if err != nil {
+		return nil, nil, err
+	}
+	base := e.source
+	if base == nil {
+		base, err = e.importBaseContext(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	m := &editorPageImport{ctx: ctx, reader: source, doc: doc, directory: e.packageDirectory(), target: base.reader, maximum: maximum, copyPage: copyPage, progress: progress,
+		xmlPaths: make(map[string]string), dataPaths: make(map[string]string), evidence: make(map[string]string), ids: make(map[string]string), resIDs: make(map[string]string), pages: make(map[string]bool, len(selected)),
+		files: make(map[string][]byte), resByFile: make(map[string]map[string]editorImportEntry), docRes: make(map[string]bool), pageScopes: make(map[string][]string), pageScopesByPath: make(map[string][]string),
+		used: make(map[string][]byte), usedGroups: make(map[string]string),
+		templates: make(map[string]TemplatePage), templateParts: make(map[string][]byte), attachments: make(map[string][]byte), removedAttachments: base.removedAttachments, bookmarks: make(map[string]Dest, len(doc.Bookmarks.Bookmark))}
+	for _, bookmark := range doc.Bookmarks.Bookmark {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
+		m.bookmarks[bookmark.Name] = bookmark.Dest
+	}
+	for id, value := range selected {
+		m.pages[editorImportKey(id)] = value
+	}
+	for _, resource := range e.resources {
+		m.files[resource.name] = nil
+	}
+	m.documentXML, err = m.readFile(source.documentRoot)
+	if err != nil {
+		return nil, nil, err
+	}
+	m.documentRoot, err = parseEditorXMLContext(ctx, m.documentXML)
+	if err != nil {
+		return nil, nil, err
+	}
+	if copyPage {
+		for _, page := range doc.Pages.Page {
+			if !m.pages[editorImportKey(page.ID)] {
+				m.ids[editorImportKey(page.ID)] = page.ID
+			}
+		}
+	}
+	for _, list := range [][]string{doc.CommonData.DocumentRes, doc.CommonData.PublicRes} {
+		for _, res := range slices.Backward(list) {
+			loc := source.ResPath(res)
+			if err := m.resourceIndex(loc); err != nil {
+				return nil, nil, err
+			}
+			m.docRes[loc] = true
+			m.docScope = appendUniquePath(m.docScope, loc)
+		}
+	}
+	for _, template := range doc.CommonData.TemplatePage {
+		m.templates[editorImportKey(template.ID)] = template
+	}
+	if doc.CommonData.DefaultCS != 0 {
+		m.defaultCS, err = m.resource(m.docScope, formatUnitID(doc.CommonData.DefaultCS), "ColorSpace")
+		if err != nil {
+			return nil, nil, err
+		}
+	} else if !e.sourceRGB() {
+		m.defaultCS = m.id("defaultRGB")
+		m.used["defaultRGB"] = []byte(`<ofd:ColorSpace ID="` + m.defaultCS + `" Type="RGB" BitsPerComponent="8"/>`)
+		m.usedGroups["defaultRGB"] = "ColorSpaces"
+	}
+	return base, m, nil
+}
+
+// appendImportedOutlines 将已迁移目录追加到目标根目录，规范计数且不修改当前编辑器
+// 入参: ctx 取消上下文, imported 已迁移目录片段
+// 返回: []byte 合并后的目录, error 错误信息
+func (e *Editor) appendImportedOutlines(ctx context.Context, imported []byte) ([]byte, error) {
+	if len(imported) == 0 {
+		return e.outlines, nil
+	}
+	added, err := parseEditorXMLContext(ctx, imported)
+	if err != nil {
+		return nil, err
+	}
+	data, err := e.outlineXML()
+	if err != nil {
+		return nil, err
+	}
+	root, err := parseEditorXMLContext(ctx, data)
+	if err != nil {
+		return nil, err
+	}
+	var content []byte
+	if root.open != root.end {
+		content = bytes.Clone(data[root.open:root.close])
+	}
+	for _, child := range editorOutlineChildren(added) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		value, err := editorXMLStandalone(imported[child.start:child.end], child)
+		if err != nil {
+			return nil, err
+		}
+		value, err = editorXMLGenerated(value, root.name.Space)
+		if err != nil {
+			return nil, err
+		}
+		content = append(content, value...)
+	}
+	preview := *e
+	preview.historyLimit = 0
+	if err := preview.setOutlineXML(editorPatchXML(data, []editorXMLPatch{editorXMLContent(data, root, content)})); err != nil {
+		return nil, err
+	}
+	return preview.outlines, nil
+}
+
+// importBase 为新建文档提供空的保真包基底，不重复保存已创建的页面和资源
+// 返回: *editorSource 包基底, error 错误信息
+func (e *Editor) importBase() (*editorSource, error) {
+	return e.importBaseContext(context.Background())
+}
+
+// importBaseContext 生成新建文档的独立包基底，初始化期间响应取消
+// 入参: ctx 取消上下文
+// 返回: *editorSource 包基底, error 编码、解析或取消错误
+func (e *Editor) importBaseContext(ctx context.Context) (*editorSource, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	seed := NewEditor()
+	seed.Info = e.Info
+	seed.pages = []PageContent{{Area: PageArea{PhysicalBox: "0 0 210 297"}}}
+	files := make(map[string][]byte)
+	if err := seed.writeParts(ctx, func(name string, data []byte, _ bool) error {
+		if name == "OFD.xml" || name == "Doc_0/Document.xml" {
+			files[name] = data
+		}
+		return nil
+	}, editorProgress(nil).withContext(ctx)); err != nil {
+		return nil, err
+	}
+	data := files["Doc_0/Document.xml"]
+	root, err := parseEditorXMLContext(ctx, data)
+	if err != nil {
+		return nil, err
+	}
+	files["Doc_0/Document.xml"] = editorPatchXML(data, []editorXMLPatch{editorXMLContent(data, root.child("Pages"), nil)})
+	reader := &Reader{files: files}
+	if err := reader.initRootContext(ctx); err != nil {
+		return nil, err
+	}
+	editor, err := reader.EditorContext(ctx)
+	if err != nil {
+		return nil, err
+	}
+	editor.source.idsReady = true
+	editor.source.fromNew = true
+	return editor.source, nil
+}
+
+// Close 按逆序释放跨格式导入持有的全部临时关闭资源并汇总错误
+// 返回: error 关闭错误
+func (c *externalImportCloser) Close() error {
+	var err error
+	for i := len(c.closers) - 1; i >= 0; i-- {
+		if c.closers[i] != nil {
+			err = errors.Join(err, c.closers[i].Close())
+		}
+	}
+	c.closers = nil
+	return err
 }
 
 // encodeResources 编码本次迁移实际引用的资源，不包含未使用的资源定义
@@ -1205,44 +1973,69 @@ func (m *editorPageImport) templateObjectIDs(node *editorXML, ids map[string]str
 // 入参: entry 来源条目, node 当前节点
 // 返回: []byte 独立XML片段, error 错误信息
 func (m *editorPageImport) encode(entry editorImportEntry, node *editorXML) ([]byte, error) {
+	var buf bytes.Buffer
+	if est := node.end - node.start; est > 0 {
+		buf.Grow(est + 64)
+	}
+	if err := m.encodeTo(&buf, entry, node); err != nil {
+		return nil, err
+	}
+	if buf.Len() == 0 {
+		return nil, nil
+	}
+	return buf.Bytes(), nil
+}
+
+// encodeTo 将标准OFD节点流式编码至共享缓冲，消除逐节点新建xml.Encoder与中间字节拷贝
+// 入参: buf 共享输出缓冲, entry 来源条目, node 当前节点
+// 返回: error 错误信息
+func (m *editorPageImport) encodeTo(buf *bytes.Buffer, entry editorImportEntry, node *editorXML) error {
+	return m.encodeNode(buf, entry, node, true)
+}
+
+// encodeNode 递归流式编码OFD节点，仅在独立根节点声明xmlns:ofd命名空间
+// 入参: buf 共享输出缓冲, entry 来源条目, node 当前节点, root 是否为独立片段根
+// 返回: error 错误信息
+func (m *editorPageImport) encodeNode(buf *bytes.Buffer, entry editorImportEntry, node *editorXML, root bool) error {
 	if m.ctx != nil {
 		if err := m.ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	if classifyOFDNamespace(node.name.Space) == ofdXMLUnknown {
-		return nil, fmt.Errorf("cannot remap extension namespace %q", node.name.Space)
+		return fmt.Errorf("cannot remap extension namespace %q", node.name.Space)
 	}
 	name := node.name.Local
 	if name == "PageRes" {
 		if m.copyPage {
 			loc, err := m.resolve(entry.name, "", strings.TrimSpace(editorImportText(entry.data, node)))
 			if err != nil {
-				return nil, err
+				return err
 			}
-			return editorXMLText("PageRes", "/"+loc), nil
+			writeImportTextTag(buf, "PageRes", "/"+loc, root)
 		}
-		return nil, nil
+		return nil
 	}
 	if name == "StampAnnot" && !m.pages[editorImportKey(node.attr("PageRef"))] {
-		return nil, nil
+		return nil
 	}
 	if name == "Action" {
 		if gotoNode := node.child("Goto"); gotoNode != nil {
 			var action Goto
 			if err := xml.Unmarshal(entry.data[gotoNode.start:gotoNode.end], &action); err != nil {
-				return nil, err
+				return err
 			}
 			dest := gotoDest(&action, m.bookmarks)
 			if dest == nil || (!m.copyPage && !m.pages[editorImportKey(dest.PageID)]) {
 				if !m.copyPage && m.strictLinks {
-					return nil, fmt.Errorf("object link targets a page outside the imported selection")
+					return fmt.Errorf("object link targets a page outside the imported selection")
 				}
-				return nil, nil
+				return nil
 			}
 		}
 	}
-	var attrs ofdAttrs
+	var attrsBuf [8]xml.Attr
+	attrs := ofdAttrs(attrsBuf[:0])
 	for _, attr := range node.attrs {
 		if attr.Name.Space == "xmlns" || attr.Name.Local == "xmlns" {
 			continue
@@ -1294,7 +2087,7 @@ func (m *editorPageImport) encode(entry editorImportEntry, node *editorXML) ([]b
 			value, err = m.resource(entry.scope, value, kind)
 		case "TemplateID":
 			if _, exists := m.templates[editorImportKey(value)]; !exists {
-				return nil, fmt.Errorf("template %q not found", value)
+				return fmt.Errorf("template %q not found", value)
 			}
 			value, err = m.reference(value)
 		case "PageRef", "RefId":
@@ -1302,7 +2095,7 @@ func (m *editorPageImport) encode(entry editorImportEntry, node *editorXML) ([]b
 		case "BaseLoc", "FileRef":
 			loc, resolveErr := m.resolve(entry.name, entry.base, value)
 			if resolveErr != nil {
-				return nil, resolveErr
+				return resolveErr
 			}
 			if key == "FileRef" {
 				value, err = m.copyData(loc, "", true)
@@ -1311,7 +2104,7 @@ func (m *editorPageImport) encode(entry editorImportEntry, node *editorXML) ([]b
 				if name == "Signature" {
 					id, idErr := m.signatureID(entry.name, name, node.attr("ID"))
 					if idErr != nil {
-						return nil, idErr
+						return idErr
 					}
 					directory = path.Join("Signs", "Sign_"+id)
 				}
@@ -1323,13 +2116,13 @@ func (m *editorPageImport) encode(entry editorImportEntry, node *editorXML) ([]b
 			if name == "ColorSpace" {
 				loc, resolveErr := m.resolve(entry.name, entry.base, strings.TrimSpace(value))
 				if resolveErr != nil {
-					return nil, resolveErr
+					return resolveErr
 				}
 				value, err = m.copyData(loc, path.Join("Res/ColorSpaces", path.Base(loc)), false)
 			}
 		}
 		if err != nil {
-			return nil, err
+			return err
 		}
 		attrs = append(attrs, xml.Attr{Name: xml.Name{Local: key}, Value: value})
 	}
@@ -1340,7 +2133,7 @@ func (m *editorPageImport) encode(entry editorImportEntry, node *editorXML) ([]b
 			var err error
 			transformed, err = strconv.ParseBool(clips.attr("TransFlag"))
 			if err != nil {
-				return nil, err
+				return err
 			}
 		}
 		if transformed && clips.parent != nil {
@@ -1352,16 +2145,18 @@ func (m *editorPageImport) encode(entry editorImportEntry, node *editorXML) ([]b
 	if m.defaultCS != "" && (name == "FillColor" || name == "StrokeColor" || name == "Color") && node.attr("ColorSpace") == "" {
 		attrs = append(attrs, xml.Attr{Name: xml.Name{Local: "ColorSpace"}, Value: m.defaultCS})
 	}
-	var content []byte
+	mark := buf.Len()
+	if err := writeImportStartTag(buf, name, attrs, root); err != nil {
+		return err
+	}
+	bodyStart := buf.Len()
 	pageContent := name == "Page" && node.parent == nil
 	if pageContent {
 		for _, child := range node.children {
 			if child.matchesOFD("PageRes") || !entry.template && child.matchesOFD("Template") {
-				encoded, err := m.encode(entry, child)
-				if err != nil {
-					return nil, err
+				if err := m.encodeNode(buf, entry, child, false); err != nil {
+					return err
 				}
-				content = append(content, encoded...)
 			}
 		}
 		local := node.child("Area")
@@ -1374,25 +2169,19 @@ func (m *editorPageImport) encode(entry editorImportEntry, node *editorXML) ([]b
 			}
 			area, err := m.reader.resolvePageArea(PageArea{}, templates)
 			if err != nil {
-				return nil, err
+				return err
 			}
-			var fields []byte
+			buf.WriteString("<ofd:Area>")
 			for _, field := range [][2]string{{"PhysicalBox", area.PhysicalBox}, {"ApplicationBox", area.ApplicationBox}, {"ContentBox", area.ContentBox}, {"BleedBox", area.BleedBox}} {
 				if field[1] != "" {
-					fields = append(fields, editorXMLText(field[0], field[1])...)
+					writeImportTextTag(buf, field[0], field[1], false)
 				}
 			}
-			encoded, err := editorXMLContainer("Area", nil, fields)
-			if err != nil {
-				return nil, err
-			}
-			content = append(content, encoded...)
+			buf.WriteString("</ofd:Area>")
 		} else {
-			encoded, err := m.encode(entry, local)
-			if err != nil {
-				return nil, err
+			if err := m.encodeNode(buf, entry, local, false); err != nil {
+				return err
 			}
-			content = append(content, encoded...)
 		}
 	}
 	for _, child := range node.children {
@@ -1403,28 +2192,25 @@ func (m *editorPageImport) encode(entry editorImportEntry, node *editorXML) ([]b
 			if dest, ok := m.bookmarks[child.attr("Name")]; ok {
 				encoded, err := xml.Marshal(dest)
 				if err != nil {
-					return nil, err
+					return err
 				}
-				root, err := parseEditorXMLContext(m.ctx, encoded)
+				destRoot, err := parseEditorXMLContext(m.ctx, encoded)
 				if err != nil {
-					return nil, err
+					return err
 				}
-				encoded, err = m.encode(editorImportEntry{data: encoded}, root)
-				if err != nil {
-					return nil, err
+				if err := m.encodeNode(buf, editorImportEntry{data: encoded}, destRoot, false); err != nil {
+					return err
 				}
-				content = append(content, encoded...)
 			}
 			continue
 		}
-		encoded, err := m.encode(entry, child)
-		if err != nil {
-			return nil, err
+		if err := m.encodeNode(buf, entry, child, false); err != nil {
+			return err
 		}
-		content = append(content, encoded...)
 	}
-	if name == "Actions" && len(content) == 0 {
-		return nil, nil
+	if name == "Actions" && buf.Len() == bodyStart {
+		buf.Truncate(mark)
+		return nil
 	}
 	if len(node.children) == 0 {
 		value := editorImportText(entry.data, node)
@@ -1433,7 +2219,7 @@ func (m *editorPageImport) encode(entry editorImportEntry, node *editorXML) ([]b
 		case "FontFile", "MediaFile", "Profile", "SignedValue", "BaseLoc":
 			loc, resolveErr := m.resolve(entry.name, entry.base, strings.TrimSpace(value))
 			if resolveErr != nil {
-				return nil, resolveErr
+				return resolveErr
 			}
 			directory := "Res"
 			file := path.Base(loc)
@@ -1467,7 +2253,7 @@ func (m *editorPageImport) encode(entry editorImportEntry, node *editorXML) ([]b
 		case "FileLoc":
 			loc, resolveErr := m.resolve(entry.name, "", strings.TrimSpace(value))
 			if resolveErr != nil {
-				return nil, resolveErr
+				return resolveErr
 			}
 			if node.parent != nil && node.parent.name.Local == "Attachment" {
 				value, err = m.copyData(loc, path.Join("Attachments", path.Base(loc)), false)
@@ -1476,22 +2262,18 @@ func (m *editorPageImport) encode(entry editorImportEntry, node *editorXML) ([]b
 				candidate := path.Join(m.directory, "Annotations", "Page_"+m.id(pageID)+".xml")
 				value, err = m.copyXML(loc, candidate, false, m.pageScopes[editorImportKey(pageID)])
 			} else {
-				return nil, fmt.Errorf("missing parent node for FileLoc")
+				return fmt.Errorf("missing parent node for FileLoc")
 			}
 		case "Substitution", "Thumbnail":
 			value, err = m.resource(entry.scope, strings.TrimSpace(value), "Image")
 		}
 		if err != nil {
-			return nil, err
+			return err
 		}
-		var escaped bytes.Buffer
-		if err := xml.EscapeText(&escaped, []byte(value)); err != nil {
-			return nil, err
-		}
-		content = append(content, escaped.Bytes()...)
+		writeImportEscapedXML(buf, value)
 	}
-	encoded, err := editorXMLContainer(name, attrs, content)
-	return bytes.TrimPrefix(encoded, []byte(xml.Header)), err
+	writeImportEndTag(buf, name)
+	return nil
 }
 
 // annotations 复制所选页面的注释索引
@@ -1509,18 +2291,17 @@ func (m *editorPageImport) annotations() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	var entries []byte
+	var buf bytes.Buffer
+	entry := editorImportEntry{name: name, data: data}
 	for _, node := range root.children {
 		if !m.pages[editorImportKey(node.attr("PageID"))] {
 			continue
 		}
-		encoded, err := m.encode(editorImportEntry{name: name, data: data}, node)
-		if err != nil {
+		if err := m.encodeTo(&buf, entry, node); err != nil {
 			return nil, err
 		}
-		entries = append(entries, encoded...)
 	}
-	return entries, nil
+	return buf.Bytes(), nil
 }
 
 // attachment 复制页面动作引用的附件，不导入无关附件
@@ -1747,7 +2528,8 @@ func (m *editorPageImport) signatures() ([]byte, error) {
 			allowed[[2]string{entry.ID, entry.BaseLoc}] = true
 		}
 	}
-	var entries []byte
+	var sigBuf bytes.Buffer
+	sigEntry := editorImportEntry{name: name, data: data}
 	for _, node := range root.children {
 		if node.name.Local != "Signature" {
 			continue
@@ -1770,13 +2552,11 @@ func (m *editorPageImport) signatures() ([]byte, error) {
 		if !matched {
 			continue
 		}
-		encoded, err := m.encode(editorImportEntry{name: name, data: data}, node)
-		if err != nil {
+		if err := m.encodeTo(&sigBuf, sigEntry, node); err != nil {
 			return nil, err
 		}
-		entries = append(entries, encoded...)
 	}
-	return entries, nil
+	return sigBuf.Bytes(), nil
 }
 
 // merge 合并包索引及资源图，原有页面和元数据保持原文
@@ -2105,6 +2885,7 @@ func (m *editorPageImport) merge(base *editorSource, refs []Page, annotations, s
 	}
 	maps.Copy(files, parts)
 	reader := base.reader.deriveView(files, base.reader.documentIndex, base.reader.selectedVersion)
+	defer reader.releaseZipScratch()
 	if err := reader.initRoot(); err != nil {
 		return nil, err
 	}
@@ -2123,6 +2904,9 @@ func (m *editorPageImport) merge(base *editorSource, refs []Page, annotations, s
 	next.richTextTagKnown = false
 	next.richTextTagPath = ""
 	next.richTextTagIndex = -1
+	next.tableTagKnown = false
+	next.tableTagPath = ""
+	next.tableTagIndex = -1
 	for id, page := range next.pages {
 		if page.original == nil {
 			next.pages[id] = &editorSourcePage{ref: page.ref}
@@ -2165,552 +2949,4 @@ func (r *editorProgressReader) Read(data []byte) (int, error) {
 	n, err := r.Reader.Read(data[:min(len(data), 1<<20)])
 	r.completed += n
 	return n, err
-}
-
-// importSelection 迁移正文与注解，共用资源映射并保持来源绘制顺序
-// 入参: ctx 取消Context, source 来源编辑器, sourcePage 来源页, ids 正文标识, annotations 注解标识, page 目标页, options 导入配置, strictLinks 拒绝跨页链接
-// 返回: []string 正文标识, []string 注解标识, error 迁移或提交错误
-func (e *Editor) importSelection(ctx context.Context, source *Editor, sourcePage int, ids, annotations []string, page int, options ObjectImportOptions, strictLinks bool) ([]string, []string, error) {
-	progress := editorProgress(options.OnProgress).withContext(ctx)
-	if err := ctx.Err(); err != nil {
-		return nil, nil, err
-	}
-	if !finite(options.DX) || !finite(options.DY) {
-		return nil, nil, fmt.Errorf("import requires finite offsets")
-	}
-	if source.encryption != nil && e.encryption == nil && !options.AllowDecrypted {
-		return nil, nil, ErrEncryptionPolicyRequired
-	}
-	objects, err := source.Objects(sourcePage, ids)
-	if err != nil {
-		return nil, nil, err
-	}
-	target, err := e.page(page)
-	if err != nil || len(objects) == 0 && len(annotations) == 0 {
-		return nil, nil, err
-	}
-	if source == e {
-		if err := progress.report("commit", 0, 0); err != nil {
-			return nil, nil, err
-		}
-		copied, err := e.CopyObjectsContext(ctx, page, objects, options.DX, options.DY)
-		return copied, nil, err
-	}
-	reader, err := source.readerContext(ctx, progress)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer reader.Close()
-	doc, err := reader.docInternal()
-	if err != nil {
-		return nil, nil, err
-	}
-	ref := doc.Pages.Page[sourcePage]
-	base, migration, err := e.prepareImport(ctx, reader, doc, map[string]bool{ref.ID: true}, false, progress)
-	if err != nil {
-		return nil, nil, err
-	}
-	migration.ids[editorImportKey(ref.ID)], migration.strictLinks = target.ID, strictLinks
-	pageName := reader.ResPath(ref.BaseLoc)
-	content, err := reader.PageContentByIndex(sourcePage)
-	if err != nil {
-		return nil, nil, err
-	}
-	pageScope, err := migration.resolvePageScope(pageName, content.PageRes)
-	if err != nil {
-		return nil, nil, err
-	}
-	layers := make([][]byte, len(objects))
-	for i, object := range objects {
-		if err := progress.report("objects", i, len(objects)); err != nil {
-			return nil, nil, err
-		}
-		var data []byte
-		var attrs ofdAttrs
-		if origin := object.origin; origin != nil {
-			data, err = editorXMLObject(origin.data, origin.node, origin.object, object)
-			if err == nil {
-				data, err = editorXMLStandalone(data, origin.node)
-			}
-			for parent := origin.node.parent; parent != nil; parent = parent.parent {
-				if parent.name.Local == "Layer" {
-					attrs.add("DrawParam", parent.attr("DrawParam"))
-					break
-				}
-			}
-		} else {
-			data, err = editorObjectXML(object)
-		}
-		if err != nil {
-			return nil, nil, err
-		}
-		data, err = editorXMLContainer("Layer", attrs, data)
-		if err != nil {
-			return nil, nil, err
-		}
-		root, err := parseEditorXMLContext(ctx, data)
-		if err != nil {
-			return nil, nil, err
-		}
-		layers[i], err = migration.encode(editorImportEntry{name: pageName, data: data, scope: pageScope}, root)
-		if err != nil {
-			return nil, nil, err
-		}
-	}
-	notes := &AnnotationSelection{editor: e, document: e.documentIdentity()}
-	for _, id := range annotations {
-		data, err := source.annotationXML(sourcePage, id)
-		if err != nil {
-			return nil, nil, err
-		}
-		root, err := parseEditorXMLContext(ctx, data)
-		if err != nil {
-			return nil, nil, err
-		}
-		data, err = migration.encode(editorImportEntry{name: pageName, data: data, scope: pageScope}, root)
-		if err != nil {
-			return nil, nil, err
-		}
-		notes.data = append(notes.data, data)
-	}
-	if err := migration.encodeResources(); err != nil {
-		return nil, nil, err
-	}
-	for _, resource := range e.resources {
-		delete(migration.files, resource.name)
-	}
-	next, err := migration.merge(base, nil, nil, nil)
-	if err != nil {
-		return nil, nil, err
-	}
-	var copied, copiedNotes []string
-	err = e.Transaction(func(editor *Editor) error {
-		if err := progress.report("commit", 0, 0); err != nil {
-			return err
-		}
-		editor.bindImportResources()
-		editor.source, editor.maxID = next, migration.maximum
-		editor.resetFontCache()
-		next.idsReady = true
-		imported := make([]GraphicObject, len(layers))
-		for i, data := range layers {
-			data, err := editorXMLContainer("Content", nil, data)
-			if err != nil {
-				return err
-			}
-			var content Content
-			if err := xml.Unmarshal(data, &content); err != nil {
-				return err
-			}
-			layer := content.Layer[0]
-			root, err := parseEditorXMLContext(ctx, data)
-			if err != nil {
-				return err
-			}
-			object := layer.Objects[0]
-			object.TextObject.layout = objects[i].TextObject.layout
-			object.state = objects[i].state
-			srcStates := source.collectCompositeStates(objects[i].CompositeObject)
-			object.CompositeObject.states = remapCompositeStates(srcStates, migration.ids)
-			imported[i], err = editor.copiedObjectStyle(object, layer.DrawParam)
-			if err != nil {
-				return err
-			}
-			imported[i].origin = &editorObjectOrigin{editor: editor, document: editor.documentIdentity(), data: data, node: root.child("Layer").children[0], object: object}
-		}
-		copied, err = editor.CopyObjectsContext(ctx, page, imported, options.DX, options.DY)
-		if err != nil {
-			return err
-		}
-		orderedIDs := make([]string, len(objects))
-		for i, object := range objects {
-			orderedIDs[i] = editorObjectID(object)
-		}
-		notes.document = editor.documentIdentity()
-		copiedNotes, err = editor.PasteAnnotations(page, notes, options.DX, options.DY)
-		if err != nil {
-			return err
-		}
-		return editor.copyRichTextMetadata(ctx, source, sourcePage, orderedIDs, annotations, page, copied, copiedNotes)
-	})
-	if err != nil {
-		return nil, nil, err
-	}
-	return copied, copiedNotes, err
-}
-
-// importPages 迁移页面，同文档复制时复用原资源并保留其他页面的跳转
-// 入参: ctx 取消Context, source 来源阅读器, indexes 来源页索引, at 插入位置, copyPage 是否同文档复制, options 导入选项
-// 返回: []string 新页标识, error 错误信息
-func (e *Editor) importPages(ctx context.Context, source *Reader, indexes []int, at int, copyPage bool, options PageImportOptions) ([]string, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if at < 0 || at > len(e.pages) {
-		return nil, fmt.Errorf("page index %d out of range", at)
-	}
-	doc, err := source.docContext(ctx)
-	if err != nil {
-		return nil, err
-	}
-	selected := make(map[string]bool)
-	for _, index := range indexes {
-		if index < 0 || index >= len(doc.Pages.Page) {
-			return nil, fmt.Errorf("source page index %d out of range", index)
-		}
-		id := editorImportKey(doc.Pages.Page[index].ID)
-		if selected[id] {
-			return nil, fmt.Errorf("duplicate source page %q", id)
-		}
-		selected[id] = true
-	}
-	if len(indexes) == 0 {
-		return nil, nil
-	}
-	origSource := e.source
-	var origResources, boundResources []editorResource
-	if origSource == nil {
-		origResources = slices.Clone(e.resources)
-	}
-	progress := editorProgress(options.OnProgress).withContext(ctx)
-	base, m, err := e.prepareImport(ctx, source, doc, selected, copyPage, progress)
-	if err != nil {
-		return nil, err
-	}
-	refs := make([]Page, len(indexes))
-	ids := make([]string, len(indexes))
-	for i, index := range indexes {
-		if err := progress.report("pages", i, len(indexes)); err != nil {
-			return nil, err
-		}
-		page := doc.Pages.Page[index]
-		ids[i] = m.id(page.ID)
-		pagePath := source.ResPath(page.BaseLoc)
-		name, err := m.copyXML(pagePath, packagePagePath(m.directory, ids[i]), false, nil)
-		if err != nil {
-			return nil, err
-		}
-		if scope, ok := m.pageScopesByPath[cleanPackagePath(pagePath)]; ok {
-			m.pageScopes[editorImportKey(page.ID)] = scope
-		}
-		refs[i] = Page{ID: ids[i], BaseLoc: name}
-		entry, err := m.documentReference("Pages", "Page", page.ID, ids[i], name)
-		if err != nil {
-			return nil, err
-		}
-		m.pageParts = append(m.pageParts, entry...)
-	}
-	if err := progress.report("pages", len(indexes), len(indexes)); err != nil {
-		return nil, err
-	}
-	annotations, err := m.annotations()
-	if err != nil {
-		return nil, err
-	}
-	signatures, err := m.signatures()
-	if err != nil {
-		return nil, err
-	}
-	beforeOutlines, outlines := e.outlines, e.outlines
-	m.structureXML, err = m.structures()
-	if err != nil {
-		return nil, err
-	}
-	if options.Outlines {
-		imported, err := m.outlines()
-		if err != nil {
-			return nil, err
-		}
-		outlines, err = e.appendImportedOutlines(ctx, imported)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if !copyPage {
-		if err := m.encodeResources(); err != nil {
-			return nil, err
-		}
-	}
-	for _, resource := range e.resources {
-		delete(m.files, resource.name)
-	}
-	next, err := m.merge(base, refs, annotations, signatures)
-	if err != nil {
-		return nil, err
-	}
-	added := make([]PageContent, len(refs))
-	for i, ref := range refs {
-		added[i] = PageContent{ID: ref.ID}
-	}
-	if copyPage {
-		preview := *e
-		preview.source, preview.pages = next, added
-		for i, index := range indexes {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			states := make(map[string]editorCompositeState)
-			groups := make(map[string]map[string]editorCompositeState)
-			for _, layer := range e.pages[index].Content.Layer {
-				for _, object := range layer.Objects {
-					id := m.ids[editorObjectID(object)]
-					state := object.state
-					if layout := object.TextObject.layout; object.Type == "TextObject" && layout != nil {
-						state.layout = layout
-					}
-					states[id] = state
-					groups[id] = remapCompositeStates(object.CompositeObject.states, m.ids)
-				}
-			}
-			if err := preview.loadSourcePage(i); err != nil {
-				return nil, err
-			}
-			for j := range added[i].Content.Layer {
-				for k := range added[i].Content.Layer[j].Objects {
-					object := &added[i].Content.Layer[j].Objects[k]
-					id := editorObjectID(*object)
-					object.state = states[id]
-					if object.Type == "TextObject" {
-						object.TextObject.layout = object.state.layout
-					}
-					object.CompositeObject.states = groups[id]
-				}
-			}
-		}
-	}
-	if err := progress.report("commit", 0, 0); err != nil {
-		return nil, err
-	}
-	baseResourcesLen := len(e.resources)
-	e.bindImportResources()
-	if origSource == nil {
-		boundResources = slices.Clone(e.resources)
-	}
-	e.source, e.maxID = next, m.maximum
-	e.resetFontCache()
-	next.idsReady = true
-	e.outlines = outlines
-	e.pages = slices.Insert(e.pages, at, added...)
-	if change := e.recordChange(); change != nil {
-		var afterTail editorTailResources
-		var origTail editorTailResources
-		change.undo = func(e *Editor) {
-			afterTail = e.captureTailResources(baseResourcesLen, afterTail)
-			for i := range added {
-				added[i] = copyEditorPage(e.pages[at+i])
-			}
-			e.pages = slices.Delete(e.pages, at, at+len(added))
-			e.source = origSource
-			e.resetFontCache()
-			e.alignSourceRuntime()
-			if origSource == nil {
-				e.resources = restoreBaseResources(e.resources, origResources)
-			}
-			e.filterTailResourcesAcrossSnapshots(baseResourcesLen, afterTail.promotedIDs)
-			e.restoreTailResources(origTail)
-			e.outlines = beforeOutlines
-		}
-		change.redo = func(e *Editor) {
-			origTail = e.captureTailResources(baseResourcesLen, origTail)
-			pages := make([]PageContent, len(added))
-			for i := range added {
-				pages[i] = copyEditorPage(added[i])
-			}
-			e.pages = slices.Insert(e.pages, at, pages...)
-			e.source = next
-			e.resetFontCache()
-			e.alignSourceRuntime()
-			if origSource == nil {
-				e.resources = restoreBaseResources(e.resources, boundResources)
-			}
-			e.filterTailResourcesAcrossSnapshots(baseResourcesLen, origTail.promotedIDs)
-			e.restoreTailResources(afterTail)
-			e.outlines = outlines
-		}
-	}
-	return ids, nil
-}
-
-// bindImportResources 将新建文档资源路径绑定到包根，保持迁移前后的解析一致
-func (e *Editor) bindImportResources() {
-	if e.source != nil {
-		return
-	}
-	for i := range e.resources {
-		resource := &e.resources[i]
-		if resource.font != nil {
-			resource.font = cloneEditorData(resource.font)
-			if resource.name != "" {
-				resource.font.FontFile = "/" + resource.name
-			}
-		}
-		if resource.image != nil {
-			resource.image = cloneEditorData(resource.image)
-			if resource.name != "" {
-				resource.image.MediaFile = "/" + resource.name
-			}
-		}
-	}
-}
-
-// prepareImport 建立页面和对象迁移共用的资源图，不修改目标编辑器
-// 入参: ctx 取消Context, source 来源, doc 来源文档, selected 页面映射范围, copyPage 是否同文档, progress 进度
-// 返回: *editorSource 目标基础, *editorPageImport 资源图, error 错误信息
-func (e *Editor) prepareImport(ctx context.Context, source *Reader, doc *Document, selected map[string]bool, copyPage bool, progress editorProgress) (*editorSource, *editorPageImport, error) {
-	maximum, err := e.sourceMaxID(progress)
-	if err != nil {
-		return nil, nil, err
-	}
-	base := e.source
-	if base == nil {
-		base, err = e.importBaseContext(ctx)
-		if err != nil {
-			return nil, nil, err
-		}
-	}
-	m := &editorPageImport{ctx: ctx, reader: source, doc: doc, directory: e.packageDirectory(), target: base.reader, maximum: maximum, copyPage: copyPage, progress: progress,
-		xmlPaths: make(map[string]string), dataPaths: make(map[string]string), evidence: make(map[string]string), ids: make(map[string]string), resIDs: make(map[string]string), pages: make(map[string]bool, len(selected)),
-		files: make(map[string][]byte), resByFile: make(map[string]map[string]editorImportEntry), docRes: make(map[string]bool), pageScopes: make(map[string][]string), pageScopesByPath: make(map[string][]string),
-		used: make(map[string][]byte), usedGroups: make(map[string]string),
-		templates: make(map[string]TemplatePage), templateParts: make(map[string][]byte), attachments: make(map[string][]byte), removedAttachments: base.removedAttachments, bookmarks: make(map[string]Dest, len(doc.Bookmarks.Bookmark))}
-	for _, bookmark := range doc.Bookmarks.Bookmark {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, err
-		}
-		m.bookmarks[bookmark.Name] = bookmark.Dest
-	}
-	for id, value := range selected {
-		m.pages[editorImportKey(id)] = value
-	}
-	for _, resource := range e.resources {
-		m.files[resource.name] = nil
-	}
-	m.documentXML, err = m.readFile(source.documentRoot)
-	if err != nil {
-		return nil, nil, err
-	}
-	m.documentRoot, err = parseEditorXMLContext(ctx, m.documentXML)
-	if err != nil {
-		return nil, nil, err
-	}
-	if copyPage {
-		for _, page := range doc.Pages.Page {
-			if !m.pages[editorImportKey(page.ID)] {
-				m.ids[editorImportKey(page.ID)] = page.ID
-			}
-		}
-	}
-	for _, list := range [][]string{doc.CommonData.DocumentRes, doc.CommonData.PublicRes} {
-		for _, res := range slices.Backward(list) {
-			loc := source.ResPath(res)
-			if err := m.resourceIndex(loc); err != nil {
-				return nil, nil, err
-			}
-			m.docRes[loc] = true
-			m.docScope = appendUniquePath(m.docScope, loc)
-		}
-	}
-	for _, template := range doc.CommonData.TemplatePage {
-		m.templates[editorImportKey(template.ID)] = template
-	}
-	if doc.CommonData.DefaultCS != 0 {
-		m.defaultCS, err = m.resource(m.docScope, formatUnitID(doc.CommonData.DefaultCS), "ColorSpace")
-		if err != nil {
-			return nil, nil, err
-		}
-	} else if !e.sourceRGB() {
-		m.defaultCS = m.id("defaultRGB")
-		m.used["defaultRGB"] = []byte(`<ofd:ColorSpace ID="` + m.defaultCS + `" Type="RGB" BitsPerComponent="8"/>`)
-		m.usedGroups["defaultRGB"] = "ColorSpaces"
-	}
-	return base, m, nil
-}
-
-// appendImportedOutlines 将已迁移目录追加到目标根目录，规范计数且不修改当前编辑器
-// 入参: ctx 取消Context, imported 已迁移目录片段
-// 返回: []byte 合并后的目录, error 错误信息
-func (e *Editor) appendImportedOutlines(ctx context.Context, imported []byte) ([]byte, error) {
-	if len(imported) == 0 {
-		return e.outlines, nil
-	}
-	added, err := parseEditorXMLContext(ctx, imported)
-	if err != nil {
-		return nil, err
-	}
-	data, err := e.outlineXML()
-	if err != nil {
-		return nil, err
-	}
-	root, err := parseEditorXMLContext(ctx, data)
-	if err != nil {
-		return nil, err
-	}
-	var content []byte
-	if root.open != root.end {
-		content = bytes.Clone(data[root.open:root.close])
-	}
-	for _, child := range editorOutlineChildren(added) {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		value, err := editorXMLStandalone(imported[child.start:child.end], child)
-		if err != nil {
-			return nil, err
-		}
-		value, err = editorXMLGenerated(value, root.name.Space)
-		if err != nil {
-			return nil, err
-		}
-		content = append(content, value...)
-	}
-	preview := *e
-	preview.historyLimit = 0
-	if err := preview.setOutlineXML(editorPatchXML(data, []editorXMLPatch{editorXMLContent(data, root, content)})); err != nil {
-		return nil, err
-	}
-	return preview.outlines, nil
-}
-
-// importBase 为新建文档提供空的保真包基底，不重复保存已创建的页面和资源
-// 返回: *editorSource 包基底, error 错误信息
-func (e *Editor) importBase() (*editorSource, error) {
-	return e.importBaseContext(context.Background())
-}
-
-// importBaseContext 生成新建文档的独立包基底，初始化期间响应取消
-// 入参: ctx 取消Context
-// 返回: *editorSource 包基底, error 编码、解析或取消错误
-func (e *Editor) importBaseContext(ctx context.Context) (*editorSource, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	seed := NewEditor()
-	seed.Info = e.Info
-	seed.pages = []PageContent{{Area: PageArea{PhysicalBox: "0 0 210 297"}}}
-	files := make(map[string][]byte)
-	if err := seed.writeParts(ctx, func(name string, data []byte, _ bool) error {
-		if name == "OFD.xml" || name == "Doc_0/Document.xml" {
-			files[name] = data
-		}
-		return nil
-	}, editorProgress(nil).withContext(ctx)); err != nil {
-		return nil, err
-	}
-	data := files["Doc_0/Document.xml"]
-	root, err := parseEditorXMLContext(ctx, data)
-	if err != nil {
-		return nil, err
-	}
-	files["Doc_0/Document.xml"] = editorPatchXML(data, []editorXMLPatch{editorXMLContent(data, root.child("Pages"), nil)})
-	reader := &Reader{files: files}
-	if err := reader.initRootContext(ctx); err != nil {
-		return nil, err
-	}
-	editor, err := reader.EditorContext(ctx)
-	if err != nil {
-		return nil, err
-	}
-	editor.source.idsReady = true
-	editor.source.fromNew = true
-	return editor.source, nil
 }

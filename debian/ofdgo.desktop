@@ -1,11 +1,11 @@
 [Desktop Entry]
 Type=Application
 Name=OFDGo
-Comment=Open and edit OFD and PDF documents
-Comment[zh_CN]=打开和编辑 OFD、PDF 文档
+Comment=Read, edit and convert OFD, PDF and Office documents
+Comment[zh_CN]=阅读、编辑和转换 OFD、PDF 和 Office 文档
 Exec=ofdgo %F
 Icon=ofdgo
 Terminal=false
 Categories=Office;Viewer;
-MimeType=application/ofd;application/pdf;
+MimeType=application/ofd;application/pdf;application/vnd.ms-xpsdocument;application/oxps;application/vnd.openxmlformats-officedocument.wordprocessingml.document;application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;application/vnd.openxmlformats-officedocument.presentationml.presentation;
 StartupNotify=true

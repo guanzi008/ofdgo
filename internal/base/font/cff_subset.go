@@ -82,6 +82,16 @@ func subsetCFFFont(sfnt *SFNT, glyphs []uint16, preserve bool) ([]byte, error) {
 // 入参: data CFF数据, keep 保留的字形，调用后包含组合组件
 // 返回: []byte 重建的CFF数据, error 结构或依赖错误
 func subsetCFFCharstrings(data []byte, keep map[uint16]bool) ([]byte, error) {
+	var cachedWidths []float64
+	if cached := lookupCFFParsed(data); cached != nil && cached.font != nil && !cached.font.cid {
+		copied := *cached.font
+		cachedWidths = cached.widths
+		chars, err := subsetType2ProgramsWithWidths([]*type2Font{&copied}, nil, keep, cachedWidths)
+		if err != nil {
+			return nil, err
+		}
+		return rebuildNamedCFF(data, &copied, chars, nil, false)
+	}
 	font, err := readType2Font(data)
 	if err != nil || font.cid {
 		cid, err := readCIDSubsetFont(data)
@@ -131,6 +141,7 @@ func collectType2Dependencies(fonts []*type2Font, selects []int, keep map[uint16
 	}
 	slices.Sort(queue)
 	var stack [48]float64
+	var steps int
 	for len(queue) > 0 {
 		gid := queue[0]
 		queue = queue[1:]
@@ -146,7 +157,7 @@ func collectType2Dependencies(fonts []*type2Font, selects []int, keep map[uint16
 			fd = selects[gid]
 		}
 		font := fonts[fd]
-		steps := 0
+		steps = 0
 		prevLen := len(keep)
 		state := type2State{font: font, args: stack[:0], width: font.def, seed: font.seed + uint64(gid), steps: &steps, dependencies: keep, localUsage: locals[fd], globalUsage: globals}
 		if _, err := state.run(normalizeCFFCharstring(font.chars[gid]), 0); err != nil {
@@ -170,6 +181,13 @@ func collectType2Dependencies(fonts []*type2Font, selects []int, keep map[uint16
 // 入参: fonts 执行资源, selects 字形所属字典，单字典时可为空, keep 保留的字形
 // 返回: [][]byte 字形程序, error 执行或字宽错误
 func subsetType2Programs(fonts []*type2Font, selects []int, keep map[uint16]bool) ([][]byte, error) {
+	return subsetType2ProgramsWithWidths(fonts, selects, keep, nil)
+}
+
+// subsetType2ProgramsWithWidths 按字形所属字典收集子程序依赖并复用缓存字宽跳过未使用字形的虚拟机执行
+// 入参: fonts 执行资源, selects 字形所属字典，单字典时可为空, keep 保留的字形, cachedWidths 单字典可选精确字宽切片
+// 返回: [][]byte 字形程序, error 执行或字宽错误
+func subsetType2ProgramsWithWidths(fonts []*type2Font, selects []int, keep map[uint16]bool, cachedWidths []float64) ([][]byte, error) {
 	locals, globals, err := collectType2Dependencies(fonts, selects, keep)
 	if err != nil {
 		return nil, err
@@ -180,7 +198,10 @@ func subsetType2Programs(fonts []*type2Font, selects []int, keep map[uint16]bool
 		empty[index] = make(map[float64][]byte)
 	}
 	var stack [48]float64
+	var steps int
+	var encoded bytes.Buffer
 	chars := make([][]byte, len(programs))
+	useCachedWidths := selects == nil && len(fonts) == 1 && len(cachedWidths) == len(programs)
 	for gid, program := range programs {
 		normalized := normalizeCFFCharstring(program)
 		if keep[uint16(gid)] {
@@ -192,18 +213,24 @@ func subsetType2Programs(fonts []*type2Font, selects []int, keep map[uint16]bool
 			fd = selects[gid]
 		}
 		font := fonts[fd]
-		steps := 0
-		state := type2State{font: font, args: stack[:0], width: font.def, widthOnly: true, seed: font.seed + uint64(gid), steps: &steps}
-		if _, err := state.run(normalized, 0); err != nil {
-			return nil, err
+		var width float64
+		if useCachedWidths {
+			width = cachedWidths[gid]
+		} else {
+			steps = 0
+			state := type2State{font: font, args: stack[:0], width: font.def, widthOnly: true, seed: font.seed + uint64(gid), steps: &steps}
+			if _, err := state.run(normalized, 0); err != nil {
+				return nil, err
+			}
+			width = state.width
 		}
-		if encoded, ok := empty[fd][state.width]; ok {
-			chars[gid] = encoded
+		if cached, ok := empty[fd][width]; ok {
+			chars[gid] = cached
 			continue
 		}
-		var encoded bytes.Buffer
-		if state.width != font.def {
-			value := state.width - font.nominal
+		encoded.Reset()
+		if width != font.def {
+			value := width - font.nominal
 			divisor := 1
 			if value < -32768 || value >= 32768 {
 				divisor = 2
@@ -221,8 +248,8 @@ func subsetType2Programs(fonts []*type2Font, selects []int, keep map[uint16]bool
 			}
 		}
 		encoded.WriteByte(14)
-		chars[gid] = encoded.Bytes()
-		empty[fd][state.width] = chars[gid]
+		chars[gid] = bytes.Clone(encoded.Bytes())
+		empty[fd][width] = chars[gid]
 	}
 	globalPrograms := subsetCFFSubroutines(fonts[0].globals, globals)
 	for index, font := range fonts {
@@ -337,16 +364,16 @@ func rebuildNamedCFF(data []byte, font *type2Font, chars [][]byte, ids []uint16,
 	if err != nil {
 		return nil, err
 	}
-	prefix := bytes.Clone(data[:int(data[2])])
-	prefix = append(prefix, nameIndex...)
-	suffix := append(stringIndex, globalIndex...)
+	hdr := data[:int(data[2])]
+	prefixLen := len(hdr) + len(nameIndex)
+	suffixLen := len(stringIndex) + len(globalIndex)
 	var top []byte
 	for attempt := 0; attempt < 16; attempt++ {
 		top, err = encodeCFFIndexChecked([][]byte{encodeCFFDict(dict)})
 		if err != nil {
 			return nil, err
 		}
-		offset := len(prefix) + len(top) + len(suffix)
+		offset := prefixLen + len(top) + suffixLen
 		updated := maps.Clone(dict)
 		updated[15] = []float64{float64(offset)}
 		offset += len(charset)
@@ -361,10 +388,19 @@ func rebuildNamedCFF(data []byte, font *type2Font, chars [][]byte, ids []uint16,
 			return nil, err
 		}
 		if len(encoded) == len(top) {
-			result := prefix
-			for _, part := range [][]byte{encoded, suffix, charset, encoding, encodedChars, privateData, localIndex} {
-				result = append(result, part...)
-			}
+			total := offset + len(encodedChars) + len(privateData) + len(localIndex)
+			result := make([]byte, total)
+			pos := 0
+			pos += copy(result[pos:], hdr)
+			pos += copy(result[pos:], nameIndex)
+			pos += copy(result[pos:], encoded)
+			pos += copy(result[pos:], stringIndex)
+			pos += copy(result[pos:], globalIndex)
+			pos += copy(result[pos:], charset)
+			pos += copy(result[pos:], encoding)
+			pos += copy(result[pos:], encodedChars)
+			pos += copy(result[pos:], privateData)
+			copy(result[pos:], localIndex)
 			return result, nil
 		}
 		dict = updated

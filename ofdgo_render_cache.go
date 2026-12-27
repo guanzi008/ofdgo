@@ -15,17 +15,22 @@
 package ofdgo
 
 import (
-	"container/list"
 	"context"
 	"errors"
 	"image"
+	"math"
 	"reflect"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 	"weak"
 
+	"github.com/xiaoqidun/gfxgo"
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
+	"github.com/xiaoqidun/ooxgo"
+	"github.com/xiaoqidun/xpsgo"
 )
 
 // defaultCacheBytes 定义默认缓存总预算及类别扩展基准
@@ -33,6 +38,15 @@ const defaultCacheBytes = 256 << 20
 
 // defaultMaxEntryBytes 定义包内单条目默认最大解压字节数
 const defaultMaxEntryBytes = 512 << 20
+
+// glyphOutlineShardCount 定义字形轮廓缓存的分片数量
+const glyphOutlineShardCount = 64
+
+// defaultOOXFontOnce与defaultOOXFontCache为无显式Runtime时跨文档复用默认系统字体扫描结果
+var (
+	defaultOOXFontOnce  sync.Once
+	defaultOOXFontCache *ooxgo.FontCache
+)
 
 // RuntimeOptions 设置共享计算、派生缓存与快照预算，字节预算不限制进程实际分配
 // Parallelism为0时使用GOMAXPROCS，MemoryLimit为0时不指定计算预算
@@ -54,28 +68,97 @@ type Runtime struct {
 	options          RuntimeOptions
 	snapshotDisabled bool
 	pool             *ConversionPool
+	activeRenders    atomic.Int32
 	mu               sync.Mutex
 	used             atomic.Int64
 	limit            atomic.Int64
 	checked          atomic.Int64
-	order            list.List
+	orderHead        *cacheNode
+	orderTail        *cacheNode
+	orderLen         int
+	sharded          []shardedCacheHook
+	ooxFontOnce      sync.Once
+	ooxFontCache     atomic.Pointer[ooxgo.FontCache]
 }
 
-// cacheNode 保存共享缓存成本、唯一扣减标记与弱引用淘汰操作
+// shardedCacheHook 保存分片缓存的弱存活检查、单步淘汰与全量清理回调
+type shardedCacheHook struct {
+	alive func() bool
+	evict func(force bool) bool
+	clear func()
+}
+
+// glyphOutlineEntry 保存单位EM空间字形轮廓、惰性gfxgo路径与Second-Chance访问位
+type glyphOutlineEntry struct {
+	key        glyphOutlineKey
+	path       GeometryPath
+	gfxPath    atomic.Pointer[gfxgo.Path]
+	gfxEmpty   atomic.Bool
+	cost       int
+	referenced atomic.Bool
+	prev       *glyphOutlineEntry
+	next       *glyphOutlineEntry
+}
+
+// glyphOutlineShard 保存字形轮廓缓存单个分片的独立锁、哈希表与侵入式双向链表
+type glyphOutlineShard struct {
+	mu      sync.RWMutex
+	entries map[glyphOutlineKey]*glyphOutlineEntry
+	head    *glyphOutlineEntry
+	tail    *glyphOutlineEntry
+	used    int
+}
+
+// shardedGlyphOutlineCache 使用64独立分片与原子全局记账缓存单位EM空间字形轮廓
+type shardedGlyphOutlineCache struct {
+	runtime    *Runtime
+	limit      int
+	shardLimit int
+	evictClock atomic.Uint32
+	shards     [glyphOutlineShardCount]glyphOutlineShard
+}
+
+// glyphOutlineBatchItem 保存批量写入分片字形轮廓缓存的单条数据
+type glyphOutlineBatchItem struct {
+	key  glyphOutlineKey
+	path GeometryPath
+	cost int
+}
+
+// cacheNodeOwner 为全局淘汰节点提供零闭包弱存活探测与本地淘汰钩子
+type cacheNodeOwner interface {
+	nodeAlive() bool
+	nodeEvict()
+}
+
+// cacheNode 保存共享缓存成本、唯一扣减标记、Clock访问位与侵入式全局淘汰链表指针
 type cacheNode struct {
-	cost    int64
-	removed atomic.Bool
-	element *list.Element
-	evict   func()
+	cost       int64
+	removed    atomic.Bool
+	referenced atomic.Bool
+	prev       *cacheNode
+	next       *cacheNode
+	inOrder    bool
+	owner      cacheNodeOwner
+}
+
+// renderCacheNode 将全局淘汰节点与弱引用缓存句柄合并为单次堆分配对象，消除双闭包与list.Element装箱
+type renderCacheNode[K comparable, V any] struct {
+	cacheNode
+	cache weak.Pointer[renderCache[K, V]]
+	entry weak.Pointer[renderCacheEntry[K, V]]
 }
 
 // renderCache 按估算字节数限制派生渲染数据，淘汰不修改源资源
 type renderCache[K comparable, V any] struct {
-	mu          sync.Mutex
+	mu          sync.RWMutex
 	runtime     *Runtime
+	budget      *imageCacheBudget
 	limit, used int
-	entries     map[K]*list.Element
-	order       list.List
+	entries     map[K]*renderCacheEntry[K, V]
+	head        *renderCacheEntry[K, V]
+	tail        *renderCacheEntry[K, V]
+	count       int
 	loading     map[K]*renderCacheLoad[V]
 }
 
@@ -86,19 +169,55 @@ type renderCacheLoad[V any] struct {
 	err   error
 }
 
-// renderCacheEntry 保存缓存值及内存成本
+// renderCacheEntry 保存缓存值、Clock访问位、内存成本及侵入式双向链表指针
 type renderCacheEntry[K comparable, V any] struct {
-	key   K
-	value V
-	cost  int
-	node  *cacheNode
+	key        K
+	value      V
+	cost       int
+	node       *cacheNode
+	referenced atomic.Bool
+	prev       *renderCacheEntry[K, V]
+	next       *renderCacheEntry[K, V]
 }
+
+// imageBudgetCacheKey 区分跨渲染器共享的图像缓存联合水位控制器
+type imageBudgetCacheKey struct{}
 
 // imageEffectCacheKey 区分跨渲染器共享的透明与蒙版图像合成缓存
 type imageEffectCacheKey struct{}
 
-// clearOnPathCaseChange 标记效果图像缓存受包路径大小写兼容模式影响
-func (imageEffectCacheKey) clearOnPathCaseChange() {}
+// gfxSurfaceCacheKey 区分跨渲染器共享的只读光栅图像Surface缓存
+type gfxSurfaceCacheKey struct{}
+
+// imageBudgetMember 为共享图像水位控制器提供单步最冷条目淘汰能力
+type imageBudgetMember interface {
+	evictOneForGroup() bool
+}
+
+// imageCacheBudget 统一协调imageCache、imageEffectCache与gfxSurfaceCache的联合内存水位上限
+type imageCacheBudget struct {
+	limit   int64
+	used    atomic.Int64
+	mu      sync.Mutex
+	members []imageBudgetMember
+	cursor  atomic.Uint32
+}
+
+// gfxSurfaceCall 表示按资源路径去重中的共享Surface并发解码任务
+type gfxSurfaceCall struct {
+	done chan struct{}
+	surf *gfxgo.Surface
+	err  error
+}
+
+// gfxSurfaceCache 管理跨页复用的文档公共与模板图像Surface预算缓存及跨页复现探测
+type gfxSurfaceCache struct {
+	cache    *renderCache[image.Image, *gfxgo.Surface]
+	mu       sync.Mutex
+	seenPath map[string]struct{}
+	byPath   map[string]weak.Pointer[gfxgo.Surface]
+	inflight map[string]*gfxSurfaceCall
+}
 
 // NewRuntime 创建共享运行时调度与缓存策略，不启动任务或修改进程全局配置
 // 入参: options 并行及内存选项
@@ -159,6 +278,30 @@ func newRenderCache[K comparable, V any](runtime *Runtime, baseline int) *render
 	return &renderCache[K, V]{runtime: runtime, limit: int(limit)}
 }
 
+// sharedBackendCache 获取或初始化指定键名的线程安全共享缓存
+// 入参: r 渲染器, key 缓存标识键, limit 容量上限字节数
+// 返回: *renderCache[K, V] 共享缓存
+func sharedBackendCache[K comparable, V any](r *Renderer, key any, limit int) *renderCache[K, V] {
+	r.sharedBackendMu.RLock()
+	state, ok := r.sharedBackendStates[key]
+	r.sharedBackendMu.RUnlock()
+	if ok {
+		return state.(*renderCache[K, V])
+	}
+	r.sharedBackendMu.Lock()
+	if state, ok = r.sharedBackendStates[key]; ok {
+		r.sharedBackendMu.Unlock()
+		return state.(*renderCache[K, V])
+	}
+	if r.sharedBackendStates == nil {
+		r.sharedBackendStates = make(map[any]any)
+	}
+	cache := newRenderCache[K, V](r.runtime(), limit)
+	r.sharedBackendStates[key] = cache
+	r.sharedBackendMu.Unlock()
+	return cache
+}
+
 // rasterCommandCost 按保留容量估算中立指令成本，不含临时后端路径及借用图片
 // 入参: command 绘制指令
 // 返回: int 字节成本
@@ -210,6 +353,67 @@ func rasterCommandsCost(commands []RasterCommand, limit int) int {
 	return cost
 }
 
+// newShardedGlyphOutlineCache 按共享运行时预算创建64分片单位EM空间字形轮廓缓存
+// 入参: runtime 共享运行时策略, baseline 类别基准预算
+// 返回: *shardedGlyphOutlineCache 分片字形轮廓缓存
+func newShardedGlyphOutlineCache(runtime *Runtime, baseline int) *shardedGlyphOutlineCache {
+	limit := baseline
+	if runtime != nil {
+		lim := min(runtime.options.CacheBytes, int64(int(^uint(0)>>1)-1))
+		if baseline > 0 && lim > int64(baseline) {
+			share := int64(baseline)
+			if lim > defaultCacheBytes {
+				scaled := float64(baseline) * (float64(lim) / defaultCacheBytes)
+				share = lim
+				if scaled < float64(lim) {
+					share = int64(scaled)
+				}
+			}
+			lim = min(lim, share)
+		}
+		limit = int(lim)
+	}
+	shardLimit := 0
+	if limit > 0 {
+		shardLimit = max(1, (limit+glyphOutlineShardCount-1)/glyphOutlineShardCount)
+	}
+	cache := &shardedGlyphOutlineCache{
+		runtime:    runtime,
+		limit:      limit,
+		shardLimit: shardLimit,
+	}
+	if runtime != nil {
+		ref := weak.Make(cache)
+		runtime.registerShardedCache(shardedCacheHook{
+			alive: func() bool { return ref.Value() != nil },
+			evict: func(force bool) bool {
+				c := ref.Value()
+				if c == nil {
+					return false
+				}
+				return c.evictOne(force)
+			},
+			clear: func() {
+				if c := ref.Value(); c != nil {
+					c.clear()
+				}
+			},
+		})
+	}
+	return cache
+}
+
+// glyphOutlineShardIndex 将字形轮廓键散列到64个独立分片之一
+// 入参: key 字形轮廓缓存键
+// 返回: uint32 分片下标
+func glyphOutlineShardIndex(key glyphOutlineKey) uint32 {
+	h := uint32(key.glyph)*2654435761 ^ uint32(key.digest[0])<<3 ^ uint32(key.digest[1])<<7
+	if key.bold {
+		h ^= 0x9e3779b9
+	}
+	return (h ^ (h >> 16)) & (glyphOutlineShardCount - 1)
+}
+
 // ConversionPool 返回运行时策略共享的转换调度器
 // 返回: *ConversionPool 转换调度器
 func (r *Runtime) ConversionPool() *ConversionPool {
@@ -221,7 +425,7 @@ func (r *Runtime) ConversionPool() *ConversionPool {
 
 // Acquire 等待一个计算任务及其估算工作集额度，允许超预算任务独占执行
 // 调用方必须调用返回的释放函数，重复释放无效，不可持有额度再嵌套申请
-// 入参: ctx 等待Context, memory 估算字节数，零值仅限制并行
+// 入参: ctx 等待上下文, memory 估算字节数，零值仅限制并行
 // 返回: func() 释放额度, error 参数或取消错误
 func (r *Runtime) Acquire(ctx context.Context, memory int64) (func(), error) {
 	if memory < 0 {
@@ -248,8 +452,73 @@ func (r *Runtime) Clear() {
 	if r == nil {
 		return
 	}
-	for r.evictOne() {
+	for r.evictOne(true) {
 	}
+	r.mu.Lock()
+	hooks := make([]shardedCacheHook, 0, len(r.sharded))
+	kept := r.sharded[:0]
+	for _, h := range r.sharded {
+		if h.alive != nil && !h.alive() {
+			continue
+		}
+		kept = append(kept, h)
+		hooks = append(hooks, h)
+	}
+	r.sharded = kept
+	r.mu.Unlock()
+	for _, h := range hooks {
+		if h.clear != nil {
+			h.clear()
+		}
+	}
+	if fc := r.ooxFontCache.Load(); fc != nil {
+		fc.Clear()
+	}
+}
+
+// registerShardedCache 向Runtime登记弱引用分片缓存回调以参与全局预算回收与Clear清理
+// 入参: hook 分片缓存回调集合
+func (r *Runtime) registerShardedCache(hook shardedCacheHook) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	kept := r.sharded[:0]
+	for _, h := range r.sharded {
+		if h.alive == nil || h.alive() {
+			kept = append(kept, h)
+		}
+	}
+	r.sharded = append(kept, hook)
+	r.mu.Unlock()
+}
+
+// evictShardedOne 从已登记的存活分片缓存中淘汰一条冷条目
+// 入参: force 是否跳过热度标记强制淘汰
+// 返回: bool 是否成功淘汰条目
+func (r *Runtime) evictShardedOne(force bool) bool {
+	r.mu.Lock()
+	if len(r.sharded) == 0 {
+		r.mu.Unlock()
+		return false
+	}
+	hooks := make([]shardedCacheHook, 0, len(r.sharded))
+	kept := r.sharded[:0]
+	for _, h := range r.sharded {
+		if h.alive != nil && !h.alive() {
+			continue
+		}
+		kept = append(kept, h)
+		hooks = append(hooks, h)
+	}
+	r.sharded = kept
+	r.mu.Unlock()
+	for _, h := range hooks {
+		if h.evict != nil && h.evict(force) {
+			return true
+		}
+	}
+	return false
 }
 
 // CacheUsage 返回当前登记的派生缓存估算字节数，不含任务临时内存
@@ -258,43 +527,451 @@ func (r *Runtime) CacheUsage() int64 {
 	if r == nil {
 		return 0
 	}
-	return r.used.Load()
+	total := r.used.Load()
+	if fc := r.ooxFontCache.Load(); fc != nil {
+		total += fc.MemoryBytes()
+	}
+	return total
+}
+
+// ooxDefaultFontCache 返回跨文档并发共享的默认ooxgo系统字体缓存，按需仅初始化一次
+// 返回: *ooxgo.FontCache 共享字体缓存
+func (r *Runtime) ooxDefaultFontCache() *ooxgo.FontCache {
+	if r == nil {
+		defaultOOXFontOnce.Do(func() {
+			defaultOOXFontCache = ooxgo.NewFontCache(ooxgo.FontOptions{})
+		})
+		return defaultOOXFontCache
+	}
+	if fc := r.ooxFontCache.Load(); fc != nil {
+		return fc
+	}
+	r.ooxFontOnce.Do(func() {
+		r.ooxFontCache.Store(ooxgo.NewFontCache(ooxgo.FontOptions{}))
+	})
+	return r.ooxFontCache.Load()
+}
+
+// parallelism 返回运行时允许的最大并发计算核数
+// 返回: int 并发核数
+func (r *Runtime) parallelism() int {
+	if r != nil && r.pool != nil {
+		return r.pool.Parallelism()
+	}
+	if r != nil && r.options.Parallelism > 0 {
+		return r.options.Parallelism
+	}
+	return max(1, runtime.GOMAXPROCS(0))
+}
+
+// beginRender 递增活跃渲染计数并返回幂等释放闭包
+// 返回: func() 渲染结束释放函数
+func (r *Runtime) beginRender() func() {
+	if r == nil {
+		return func() {}
+	}
+	r.activeRenders.Add(1)
+	var done atomic.Bool
+	return func() {
+		if done.CompareAndSwap(false, true) {
+			r.activeRenders.Add(-1)
+		}
+	}
+}
+
+// renderWorkers 按显式配置或当前活跃渲染数动态分配单页光栅并行工作核数
+// 入参: explicit 调用方显式指定的工作核数
+// 返回: int 建议工作核数
+func (r *Runtime) renderWorkers(explicit int) int {
+	if explicit > 0 {
+		return explicit
+	}
+	if r == nil {
+		return 0
+	}
+	p := r.parallelism()
+	active := max(1, int(r.activeRenders.Load()))
+	return max(1, p/active)
+}
+
+// snapshotSpillLimit 返回快照缓冲的内存溢出阈值，负值表示禁用内存缓冲并立即落盘
+// 返回: int64 溢出阈值字节数
+func (r *Runtime) snapshotSpillLimit() int64 {
+	if r == nil {
+		return editorSnapshotArchiveLimit
+	}
+	if r.snapshotDisabled {
+		return -1
+	}
+	if r.options.SnapshotBytes > 0 {
+		return r.options.SnapshotBytes
+	}
+	return editorSnapshotArchiveLimit
+}
+
+// context 为未指定转换池的操作附加运行时调度器
+// 入参: ctx 操作上下文
+// 返回: context.Context 计算上下文
+func (r *Runtime) context(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if r == nil || r.pool == nil || ctx.Value(conversionPoolKey{}) != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, conversionPoolKey{}, r.pool)
+}
+
+// refresh 按当前可用内存节流刷新动态预算并在锁外收缩缓存
+func (r *Runtime) refresh() {
+	if r.options.AvailableMemory == nil {
+		return
+	}
+	now := time.Now().UnixNano()
+	last := r.checked.Load()
+	if last != 0 && now-last < int64(250*time.Millisecond) {
+		return
+	}
+	if !r.checked.CompareAndSwap(last, now) {
+		return
+	}
+	limit := min(r.options.CacheBytes, max(0, r.options.AvailableMemory()))
+	r.limit.Store(limit)
+	r.trim(limit)
+}
+
+// reserve 在写入前淘汰旧条目直到满足预算
+// 入参: cost 待写入条目的估算字节数
+func (r *Runtime) reserve(cost int64) {
+	limit := r.limit.Load()
+	for r.used.Load()+cost > limit {
+		if !r.evictOne(false) {
+			return
+		}
+	}
+}
+
+// trim 将全局缓存使用量收缩到上限以内
+// 入参: limit 目标缓存上限
+func (r *Runtime) trim(limit int64) {
+	for r.used.Load() > limit {
+		if !r.evictOne(false) {
+			return
+		}
+	}
+}
+
+// pushOrderFrontLocked 在持有Runtime锁时将节点插入全局侵入式淘汰链表头部
+// 入参: node 待插入节点
+func (r *Runtime) pushOrderFrontLocked(node *cacheNode) {
+	if node == nil || node.inOrder {
+		return
+	}
+	node.prev = nil
+	node.next = r.orderHead
+	if r.orderHead != nil {
+		r.orderHead.prev = node
+	} else {
+		r.orderTail = node
+	}
+	r.orderHead = node
+	node.inOrder = true
+	r.orderLen++
+}
+
+// removeOrderLocked 在持有Runtime锁时将节点从全局侵入式淘汰链表摘除
+// 入参: node 待摘除节点
+func (r *Runtime) removeOrderLocked(node *cacheNode) {
+	if node == nil || !node.inOrder {
+		return
+	}
+	if node.prev != nil {
+		node.prev.next = node.next
+	} else {
+		r.orderHead = node.next
+	}
+	if node.next != nil {
+		node.next.prev = node.prev
+	} else {
+		r.orderTail = node.prev
+	}
+	node.prev = nil
+	node.next = nil
+	node.inOrder = false
+	r.orderLen--
+}
+
+// moveOrderFrontLocked 在持有Runtime锁时将已在链表中的节点移至头部
+// 入参: node 目标节点
+func (r *Runtime) moveOrderFrontLocked(node *cacheNode) {
+	if node == nil || !node.inOrder || r.orderHead == node {
+		return
+	}
+	r.removeOrderLocked(node)
+	r.pushOrderFrontLocked(node)
+}
+
+// detachNodes 批量从全局淘汰链表移除已本地删除的节点
+// 入参: nodes 待移除节点切片
+func (r *Runtime) detachNodes(nodes []*cacheNode) {
+	if len(nodes) == 0 {
+		return
+	}
+	r.mu.Lock()
+	for _, node := range nodes {
+		if node != nil && node.inOrder {
+			r.removeOrderLocked(node)
+		}
+	}
+	r.mu.Unlock()
+}
+
+// evictOne 按Second-Chance Clock弹出最冷节点并顺带回收失效弱引用僵尸节点，释放运行时锁后执行本地淘汰
+// 入参: force 是否跳过热度标记强制弹出队尾节点
+// 返回: bool 是否成功弹出节点
+func (r *Runtime) evictOne(force bool) bool {
+	r.mu.Lock()
+	n := r.orderLen
+	if n == 0 {
+		r.mu.Unlock()
+		return r.evictShardedOne(force)
+	}
+	var victim *cacheNode
+	if !force {
+		limit := min(64, n)
+		for range limit {
+			node := r.orderTail
+			if node == nil {
+				break
+			}
+			if node.removed.Load() || (node.owner != nil && !node.owner.nodeAlive()) {
+				r.removeOrderLocked(node)
+				if node.removed.CompareAndSwap(false, true) {
+					r.used.Add(-node.cost)
+				}
+				r.mu.Unlock()
+				return true
+			}
+			if node.referenced.Swap(false) {
+				r.moveOrderFrontLocked(node)
+				continue
+			}
+			r.removeOrderLocked(node)
+			victim = node
+			break
+		}
+	}
+	if victim == nil {
+		if node := r.orderTail; node != nil {
+			r.removeOrderLocked(node)
+			victim = node
+		}
+	}
+	r.mu.Unlock()
+	if victim == nil {
+		return false
+	}
+	if victim.removed.CompareAndSwap(false, true) {
+		r.used.Add(-victim.cost)
+		if victim.owner != nil && victim.owner.nodeAlive() {
+			victim.owner.nodeEvict()
+		}
+	}
+	return true
+}
+
+// nodeAlive 判断弱引用的缓存实例及对应条目是否仍存活
+// 返回: bool 是否存活
+func (n *renderCacheNode[K, V]) nodeAlive() bool {
+	return n.cache.Value() != nil && n.entry.Value() != nil
+}
+
+// nodeEvict 在锁外安全淘汰仍匹配当前节点的本地缓存条目
+func (n *renderCacheNode[K, V]) nodeEvict() {
+	cache := n.cache.Value()
+	if cache == nil {
+		return
+	}
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	current := n.entry.Value()
+	if current == nil {
+		return
+	}
+	if cache.entries[current.key] != current || current.node != &n.cacheNode {
+		return
+	}
+	cache.used -= current.cost
+	if cache.budget != nil {
+		cache.budget.used.Add(-int64(current.cost))
+	}
+	cache.unlinkLocal(current)
+	delete(cache.entries, current.key)
+}
+
+// pushLocalFront 在持有本地锁时将条目插入本地侵入式链表头部
+// 入参: entry 待插入条目
+func (c *renderCache[K, V]) pushLocalFront(entry *renderCacheEntry[K, V]) {
+	entry.prev = nil
+	entry.next = c.head
+	if c.head != nil {
+		c.head.prev = entry
+	} else {
+		c.tail = entry
+	}
+	c.head = entry
+	c.count++
+}
+
+// unlinkLocal 在持有本地锁时将条目从本地侵入式链表摘除
+// 入参: entry 待摘除条目
+func (c *renderCache[K, V]) unlinkLocal(entry *renderCacheEntry[K, V]) {
+	if entry.prev != nil {
+		entry.prev.next = entry.next
+	} else {
+		c.head = entry.next
+	}
+	if entry.next != nil {
+		entry.next.prev = entry.prev
+	} else {
+		c.tail = entry.prev
+	}
+	entry.prev = nil
+	entry.next = nil
+	c.count--
+}
+
+// moveLocalFront 在持有本地锁时将条目移至本地链表头部
+// 入参: entry 目标条目
+func (c *renderCache[K, V]) moveLocalFront(entry *renderCacheEntry[K, V]) {
+	if c.head == entry {
+		return
+	}
+	c.unlinkLocal(entry)
+	c.pushLocalFront(entry)
+}
+
+// evictLocalVictim 在持有写锁时按Second-Chance Clock淘汰本地最冷条目并返回待摘除全局节点
+// 返回: *cacheNode 待从全局队列摘除的节点
+func (c *renderCache[K, V]) evictLocalVictim() *cacheNode {
+	n := c.count
+	if n == 0 {
+		return nil
+	}
+	limit := min(64, n)
+	for range limit {
+		entry := c.tail
+		if entry == nil {
+			return nil
+		}
+		if entry.referenced.Swap(false) {
+			c.moveLocalFront(entry)
+			continue
+		}
+		return c.removeLocal(entry)
+	}
+	if entry := c.tail; entry != nil {
+		return c.removeLocal(entry)
+	}
+	return nil
 }
 
 // putLocked 在持有本地缓存锁时替换本地条目并按本地预算淘汰
 // 入参: key 缓存键, value 缓存值, cost 字节成本
 func (c *renderCache[K, V]) putLocked(key K, value V, cost int) {
-	if item := c.entries[key]; item != nil {
-		c.removeLocal(item)
+	if existing := c.entries[key]; existing != nil {
+		c.removeLocal(existing)
 	}
 	if cost <= 0 || cost > c.limit {
 		return
 	}
 	if c.entries == nil {
-		c.entries = make(map[K]*list.Element)
+		c.entries = make(map[K]*renderCacheEntry[K, V])
 	}
-	for cost > c.limit-c.used {
-		c.removeLocal(c.order.Back())
+	for cost > c.limit-c.used && c.count > 0 {
+		c.evictLocalVictim()
 	}
-	entry := renderCacheEntry[K, V]{key: key, value: value, cost: cost}
-	item := c.order.PushFront(entry)
-	c.entries[key] = item
+	entry := &renderCacheEntry[K, V]{key: key, value: value, cost: cost}
+	c.pushLocalFront(entry)
+	c.entries[key] = entry
 	c.used += cost
 }
 
 // removeLocal 删除本地条目并在未扣减时归还全局字节计数，需持有本地缓存锁
-// 入参: item 缓存条目
+// 入参: entry 缓存条目
 // 返回: *cacheNode 待从全局队列摘除的节点
-func (c *renderCache[K, V]) removeLocal(item *list.Element) *cacheNode {
-	entry := item.Value.(renderCacheEntry[K, V])
+func (c *renderCache[K, V]) removeLocal(entry *renderCacheEntry[K, V]) *cacheNode {
 	c.used -= entry.cost
-	c.order.Remove(item)
+	if c.budget != nil {
+		c.budget.used.Add(-int64(entry.cost))
+	}
+	c.unlinkLocal(entry)
 	delete(c.entries, entry.key)
 	if entry.node != nil && entry.node.removed.CompareAndSwap(false, true) {
 		c.runtime.used.Add(-entry.node.cost)
 		return entry.node
 	}
 	return nil
+}
+
+// attachBudget 将缓存幂等绑定到联合图像内存水位控制器
+// 入参: b 联合水位控制器
+func (c *renderCache[K, V]) attachBudget(b *imageCacheBudget) {
+	if c == nil || b == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.budget == b {
+		c.mu.Unlock()
+		return
+	}
+	prev := c.budget
+	used := int64(c.used)
+	c.budget = b
+	if prev != nil && used > 0 {
+		prev.used.Add(-used)
+	}
+	if used > 0 {
+		b.used.Add(used)
+	}
+	c.mu.Unlock()
+	b.register(c)
+}
+
+// delete 精准移除指定键对应的缓存条目并归还本地、联合水位与全局预算计数
+// 入参: key 缓存键
+func (c *renderCache[K, V]) delete(key K) {
+	if c == nil {
+		return
+	}
+	var node *cacheNode
+	c.mu.Lock()
+	if existing := c.entries[key]; existing != nil {
+		node = c.removeLocal(existing)
+	}
+	c.mu.Unlock()
+	if c.runtime != nil && node != nil {
+		c.runtime.detachNodes([]*cacheNode{node})
+	}
+}
+
+// evictOneForGroup 供联合图像水位控制器按Clock顺序淘汰一条最冷本地条目
+// 返回: bool 是否成功淘汰一条条目
+func (c *renderCache[K, V]) evictOneForGroup() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	if c.count == 0 {
+		c.mu.Unlock()
+		return false
+	}
+	node := c.evictLocalVictim()
+	c.mu.Unlock()
+	if c.runtime != nil && node != nil {
+		c.runtime.detachNodes([]*cacheNode{node})
+	}
+	return true
 }
 
 // clear 释放已有缓存条目并归还共享预算，不取消正在加载的任务
@@ -304,8 +981,8 @@ func (c *renderCache[K, V]) clear() {
 	}
 	var detached []*cacheNode
 	c.mu.Lock()
-	for c.order.Len() != 0 {
-		if node := c.removeLocal(c.order.Back()); node != nil {
+	for c.tail != nil {
+		if node := c.removeLocal(c.tail); node != nil {
 			detached = append(detached, node)
 		}
 	}
@@ -315,16 +992,23 @@ func (c *renderCache[K, V]) clear() {
 	}
 }
 
-// get 读取缓存并更新使用顺序
+// get 在共享读锁快路读取缓存并以无锁原子标位记录Clock访问热度
 // 入参: key 缓存键
 // 返回: V 缓存值, bool 是否命中
 func (c *renderCache[K, V]) get(key K) (V, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if item := c.entries[key]; item != nil {
-		c.order.MoveToFront(item)
-		return item.Value.(renderCacheEntry[K, V]).value, true
+	c.mu.RLock()
+	if entry := c.entries[key]; entry != nil {
+		if !entry.referenced.Load() {
+			entry.referenced.Store(true)
+		}
+		if entry.node != nil && !entry.node.referenced.Load() {
+			entry.node.referenced.Store(true)
+		}
+		value := entry.value
+		c.mu.RUnlock()
+		return value, true
 	}
+	c.mu.RUnlock()
 	var zero V
 	return zero, false
 }
@@ -339,8 +1023,8 @@ func (c *renderCache[K, V]) put(key K, value V, cost int) {
 	var detached []*cacheNode
 	if cost <= 0 || cost > c.limit || r != nil && int64(cost) > r.limit.Load() {
 		c.mu.Lock()
-		if item := c.entries[key]; item != nil {
-			if node := c.removeLocal(item); node != nil {
+		if existing := c.entries[key]; existing != nil {
+			if node := c.removeLocal(existing); node != nil {
 				detached = append(detached, node)
 			}
 		}
@@ -355,62 +1039,52 @@ func (c *renderCache[K, V]) put(key K, value V, cost int) {
 	}
 	var added *cacheNode
 	c.mu.Lock()
-	if item := c.entries[key]; item != nil {
-		if node := c.removeLocal(item); node != nil {
+	if existing := c.entries[key]; existing != nil {
+		if node := c.removeLocal(existing); node != nil {
 			detached = append(detached, node)
 		}
 	}
 	if c.entries == nil {
-		c.entries = make(map[K]*list.Element)
+		c.entries = make(map[K]*renderCacheEntry[K, V])
 	}
-	for cost > c.limit-c.used {
-		if node := c.removeLocal(c.order.Back()); node != nil {
+	for cost > c.limit-c.used && c.count > 0 {
+		if node := c.evictLocalVictim(); node != nil {
 			detached = append(detached, node)
 		}
 	}
-	entry := renderCacheEntry[K, V]{key: key, value: value, cost: cost}
-	item := c.order.PushFront(entry)
-	c.entries[key] = item
+	entry := &renderCacheEntry[K, V]{key: key, value: value, cost: cost}
+	c.pushLocalFront(entry)
+	c.entries[key] = entry
 	c.used += cost
+	budget := c.budget
+	if budget != nil {
+		budget.used.Add(int64(cost))
+	}
 	if r != nil {
-		ref, entryRef := weak.Make(c), weak.Make(item)
-		var node *cacheNode
-		node = &cacheNode{cost: int64(cost), evict: func() {
-			cache := ref.Value()
-			if cache == nil {
-				return
-			}
-			cache.mu.Lock()
-			defer cache.mu.Unlock()
-			previous := entryRef.Value()
-			if previous == nil {
-				return
-			}
-			current := previous.Value.(renderCacheEntry[K, V])
-			if cache.entries[current.key] != previous || current.node != node {
-				return
-			}
-			cache.used -= current.cost
-			cache.order.Remove(previous)
-			delete(cache.entries, current.key)
-		}}
-		entry.node = node
-		item.Value = entry
+		rcNode := &renderCacheNode[K, V]{
+			cacheNode: cacheNode{cost: int64(cost)},
+			cache:     weak.Make(c),
+			entry:     weak.Make(entry),
+		}
+		rcNode.owner = rcNode
+		entry.node = &rcNode.cacheNode
 		r.used.Add(int64(cost))
-		added = node
+		added = &rcNode.cacheNode
 	}
 	c.mu.Unlock()
+	if budget != nil && budget.used.Load() > budget.limit {
+		budget.trim()
+	}
 	if r != nil {
 		if len(detached) != 0 || added != nil {
 			r.mu.Lock()
 			for _, node := range detached {
-				if node.element != nil {
-					r.order.Remove(node.element)
-					node.element = nil
+				if node != nil && node.inOrder {
+					r.removeOrderLocked(node)
 				}
 			}
 			if added != nil && !added.removed.Load() {
-				added.element = r.order.PushFront(added)
+				r.pushOrderFrontLocked(added)
 			}
 			r.mu.Unlock()
 		}
@@ -420,8 +1094,8 @@ func (c *renderCache[K, V]) put(key K, value V, cost int) {
 	}
 }
 
-// load 复用缓存并合并并发请求，等待取消不影响正在读取的任务
-// 入参: ctx 当前任务Context, key 缓存键, read 加载数据及其内存成本
+// load 复用缓存并合并并发请求，命中走读锁快路，等待取消不影响正在读取的任务
+// 入参: ctx 当前任务上下文, key 缓存键, read 加载数据及其内存成本
 // 返回: V 缓存值, error 读取或取消错误
 func (c *renderCache[K, V]) load(ctx context.Context, key K, read func() (V, int, error)) (V, error) {
 	if ctx == nil {
@@ -432,10 +1106,28 @@ func (c *renderCache[K, V]) load(ctx context.Context, key K, read func() (V, int
 		if err := ctx.Err(); err != nil {
 			return zero, err
 		}
+		c.mu.RLock()
+		if entry := c.entries[key]; entry != nil {
+			if !entry.referenced.Load() {
+				entry.referenced.Store(true)
+			}
+			if entry.node != nil && !entry.node.referenced.Load() {
+				entry.node.referenced.Store(true)
+			}
+			value := entry.value
+			c.mu.RUnlock()
+			return value, nil
+		}
+		c.mu.RUnlock()
 		c.mu.Lock()
-		if item := c.entries[key]; item != nil {
-			c.order.MoveToFront(item)
-			value := item.Value.(renderCacheEntry[K, V]).value
+		if entry := c.entries[key]; entry != nil {
+			if !entry.referenced.Load() {
+				entry.referenced.Store(true)
+			}
+			if entry.node != nil && !entry.node.referenced.Load() {
+				entry.node.referenced.Store(true)
+			}
+			value := entry.value
 			c.mu.Unlock()
 			return value, nil
 		}
@@ -475,134 +1167,661 @@ func (c *renderCache[K, V]) load(ctx context.Context, key K, read func() (V, int
 	}
 }
 
-// snapshotSpillLimit 返回快照缓冲的内存溢出阈值，负值表示禁用内存缓冲并立即落盘
-// 返回: int64 溢出阈值字节数
-func (r *Runtime) snapshotSpillLimit() int64 {
-	if r == nil {
-		return editorSnapshotArchiveLimit
-	}
-	if r.snapshotDisabled {
-		return -1
-	}
-	if r.options.SnapshotBytes > 0 {
-		return r.options.SnapshotBytes
-	}
-	return editorSnapshotArchiveLimit
-}
+// clearOnPathCaseChange 标记效果图像缓存受包路径大小写兼容模式影响
+func (imageEffectCacheKey) clearOnPathCaseChange() {}
 
-// context 为未指定转换池的操作附加运行时调度器
-// 入参: ctx 操作Context
-// 返回: context.Context 计算Context
-func (r *Runtime) context(ctx context.Context) context.Context {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if r == nil || r.pool == nil || ctx.Value(conversionPoolKey{}) != nil {
-		return ctx
-	}
-	return context.WithValue(ctx, conversionPoolKey{}, r.pool)
-}
+// clearOnPathCaseChange 标记光栅图像Surface缓存受包路径大小写兼容模式影响
+func (gfxSurfaceCacheKey) clearOnPathCaseChange() {}
 
-// refresh 按当前可用内存节流刷新动态预算并在锁外收缩缓存
-func (r *Runtime) refresh() {
-	if r.options.AvailableMemory == nil {
+// clear 释放共享Surface缓存及已见资源路径集合
+func (c *gfxSurfaceCache) clear() {
+	if c == nil {
 		return
 	}
-	now := time.Now().UnixNano()
-	last := r.checked.Load()
-	if last != 0 && now-last < int64(250*time.Millisecond) {
-		return
-	}
-	if !r.checked.CompareAndSwap(last, now) {
-		return
-	}
-	limit := min(r.options.CacheBytes, max(0, r.options.AvailableMemory()))
-	r.limit.Store(limit)
-	r.trim(limit)
+	c.cache.clear()
+	c.mu.Lock()
+	c.seenPath = nil
+	c.byPath = nil
+	c.mu.Unlock()
 }
 
-// reserve 在写入前淘汰旧条目直到满足预算
-// 入参: cost 待写入条目的估算字节数
-func (r *Runtime) reserve(cost int64) {
-	limit := r.limit.Load()
-	for r.used.Load()+cost > limit {
-		if !r.evictOne() {
-			return
+// getByPath 按规范资源路径查询仍在共享Surface缓存中存活的只读Surface
+// 入参: resPath 规范化图像资源路径
+// 返回: *gfxgo.Surface 共享表面, bool 是否命中
+func (c *gfxSurfaceCache) getByPath(resPath string) (*gfxgo.Surface, bool) {
+	if c == nil || resPath == "" {
+		return nil, false
+	}
+	c.mu.Lock()
+	ptr, ok := c.byPath[resPath]
+	if !ok {
+		c.mu.Unlock()
+		return nil, false
+	}
+	surf := ptr.Value()
+	if surf == nil {
+		delete(c.byPath, resPath)
+		c.mu.Unlock()
+		return nil, false
+	}
+	c.mu.Unlock()
+	return surf, true
+}
+
+// loadShared 按规范资源路径并发合并同一图像的Surface解码与缓存写入，防止并发不同指针重复占位
+// 入参: ctx 取消上下文, resPath 规范化图像资源路径, rawKey 源图像指针键, loader 表面构建回调
+// 返回: *gfxgo.Surface 共享只读表面, error 解码或取消错误
+func (c *gfxSurfaceCache) loadShared(ctx context.Context, resPath string, rawKey image.Image, loader func() (*gfxgo.Surface, int, error)) (*gfxgo.Surface, error) {
+	if c == nil || c.cache == nil {
+		surf, _, err := loader()
+		return surf, err
+	}
+	if resPath == "" {
+		return c.cache.load(ctx, rawKey, loader)
+	}
+	for {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 		}
-	}
-}
-
-// trim 将全局缓存使用量收缩到上限以内
-// 入参: limit 目标缓存上限
-func (r *Runtime) trim(limit int64) {
-	for r.used.Load() > limit {
-		if !r.evictOne() {
-			return
+		c.mu.Lock()
+		if ptr, ok := c.byPath[resPath]; ok {
+			if surf := ptr.Value(); surf != nil {
+				c.mu.Unlock()
+				return surf, nil
+			}
+			delete(c.byPath, resPath)
 		}
-	}
-}
-
-// detachNodes 批量从全局淘汰链表移除已本地删除的节点
-// 入参: nodes 待移除节点切片
-func (r *Runtime) detachNodes(nodes []*cacheNode) {
-	if len(nodes) == 0 {
-		return
-	}
-	r.mu.Lock()
-	for _, node := range nodes {
-		if node.element != nil {
-			r.order.Remove(node.element)
-			node.element = nil
+		if call, waiting := c.inflight[resPath]; waiting {
+			c.mu.Unlock()
+			if ctx == nil {
+				<-call.done
+			} else {
+				select {
+				case <-call.done:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			if call.err == nil && call.surf != nil {
+				return call.surf, nil
+			}
+			if ctx != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if call.err != nil && !errors.Is(call.err, context.Canceled) && !errors.Is(call.err, context.DeadlineExceeded) {
+				return nil, call.err
+			}
+			continue
 		}
+		call := &gfxSurfaceCall{done: make(chan struct{}), err: errors.New("surface loading interrupted")}
+		if c.inflight == nil {
+			c.inflight = make(map[string]*gfxSurfaceCall, 8)
+		}
+		c.inflight[resPath] = call
+		c.mu.Unlock()
+		var surf *gfxgo.Surface
+		var err error
+		completed := false
+		defer func() {
+			c.mu.Lock()
+			if completed {
+				if err == nil && surf != nil {
+					if c.byPath == nil {
+						c.byPath = make(map[string]weak.Pointer[gfxgo.Surface], 16)
+					}
+					if len(c.byPath) >= 1024 {
+						clear(c.byPath)
+					}
+					c.byPath[resPath] = weak.Make(surf)
+				}
+				call.surf = surf
+				call.err = err
+			}
+			delete(c.inflight, resPath)
+			close(call.done)
+			c.mu.Unlock()
+		}()
+		surf, err = c.cache.load(ctx, rawKey, loader)
+		completed = true
+		return surf, err
 	}
-	r.mu.Unlock()
 }
 
-// evictOne 弹出最久未访问节点并在释放运行时锁后执行本地淘汰
-// 返回: bool 是否成功弹出节点
-func (r *Runtime) evictOne() bool {
-	r.mu.Lock()
-	item := r.order.Back()
-	if item == nil {
-		r.mu.Unlock()
+// maxItemBytes 返回允许长期驻留跨页Surface缓存的单张图像字节上限
+// 返回: int 单张上限字节数
+func (c *gfxSurfaceCache) maxItemBytes() int {
+	if c == nil || c.cache == nil {
+		return 0
+	}
+	return c.cache.limit / 2
+}
+
+// isSeen 判断文档图像资源路径是否已被记录过，用于在批导出模式下识别跨页复用图
+// 入参: resPath 规范化图像资源路径
+// 返回: bool 是否曾被访问
+func (c *gfxSurfaceCache) isSeen(resPath string) bool {
+	if c == nil || resPath == "" {
 		return false
 	}
-	node := item.Value.(*cacheNode)
-	r.order.Remove(item)
-	node.element = nil
-	r.mu.Unlock()
-	if node.removed.CompareAndSwap(false, true) {
-		r.used.Add(-node.cost)
-		node.evict()
-	}
-	return true
+	c.mu.Lock()
+	_, ok := c.seenPath[resPath]
+	c.mu.Unlock()
+	return ok
 }
 
-// sharedBackendCache 获取或初始化指定键名的线程安全共享缓存
-// 入参: r 渲染器, key 缓存标识键, limit 容量上限字节数
-// 返回: *renderCache[K, V] 共享缓存
-func sharedBackendCache[K comparable, V any](r *Renderer, key any, limit int) *renderCache[K, V] {
-	if state, ok := r.sharedBackendStates[key]; ok {
-		return state.(*renderCache[K, V])
+// markAndCheckShared 记录文档图像资源路径并在第二次及以上跨页复现时返回true
+// 入参: resPath 规范化图像资源路径
+// 返回: bool 是否已被跨页复用
+func (c *gfxSurfaceCache) markAndCheckShared(resPath string) bool {
+	if c == nil || resPath == "" {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.seenPath == nil {
+		c.seenPath = make(map[string]struct{})
+	}
+	if _, ok := c.seenPath[resPath]; ok {
+		return true
+	}
+	if len(c.seenPath) >= 1024 {
+		clear(c.seenPath)
+	}
+	c.seenPath[resPath] = struct{}{}
+	if cut := strings.IndexByte(resPath, '\x00'); cut > 0 {
+		basePath := resPath[:cut]
+		if _, exists := c.seenPath[basePath]; !exists && len(c.seenPath) < 1024 {
+			c.seenPath[basePath] = struct{}{}
+		}
+	}
+	return false
+}
+
+// pushFront 将条目插入侵入式双向链表头部
+// 入参: e 待插入条目
+func (s *glyphOutlineShard) pushFront(e *glyphOutlineEntry) {
+	e.prev = nil
+	e.next = s.head
+	if s.head != nil {
+		s.head.prev = e
+	} else {
+		s.tail = e
+	}
+	s.head = e
+}
+
+// moveToFront 将已有条目移至侵入式双向链表头部
+// 入参: e 待移动条目
+func (s *glyphOutlineShard) moveToFront(e *glyphOutlineEntry) {
+	if s.head == e {
+		return
+	}
+	if e.prev != nil {
+		e.prev.next = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else {
+		s.tail = e.prev
+	}
+	e.prev = nil
+	e.next = s.head
+	if s.head != nil {
+		s.head.prev = e
+	} else {
+		s.tail = e
+	}
+	s.head = e
+}
+
+// remove 从分片哈希表与侵入式链表移除条目并扣减分片占用字节
+// 入参: e 待移除条目
+// 返回: int 释放的字节数
+func (s *glyphOutlineShard) remove(e *glyphOutlineEntry) int {
+	if e.prev != nil {
+		e.prev.next = e.next
+	} else {
+		s.head = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else {
+		s.tail = e.prev
+	}
+	e.prev = nil
+	e.next = nil
+	delete(s.entries, e.key)
+	s.used -= e.cost
+	return e.cost
+}
+
+// evictVictimLocked 在持有分片写锁时按Second-Chance Clock淘汰最冷条目
+// 入参: force 是否跳过热度标记强制淘汰
+// 返回: int 释放的字节数，无条目返回0
+func (s *glyphOutlineShard) evictVictimLocked(force bool) int {
+	if s.tail == nil {
+		return 0
+	}
+	if !force {
+		limit := min(64, len(s.entries))
+		for range limit {
+			e := s.tail
+			if e == nil {
+				return 0
+			}
+			if e.referenced.Swap(false) {
+				s.moveToFront(e)
+				continue
+			}
+			return s.remove(e)
+		}
+	}
+	if s.tail != nil {
+		return s.remove(s.tail)
+	}
+	return 0
+}
+
+// gfxOutline 惰性转换并原子缓存单位EM空间闭合gfxgo.Path供光栅路径零拷贝复用
+// 返回: gfxgo.Path 闭合EM路径, bool 是否非空有效
+func (e *glyphOutlineEntry) gfxOutline() (gfxgo.Path, bool) {
+	if e == nil || len(e.path) == 0 {
+		return gfxgo.Path{}, false
+	}
+	if p := e.gfxPath.Load(); p != nil {
+		return *p, !p.Empty()
+	}
+	if e.gfxEmpty.Load() {
+		return gfxgo.Path{}, false
+	}
+	p, err := geometryPathToGfxPath(nil, geometryClose(e.path))
+	if err != nil || p.Empty() {
+		e.gfxEmpty.Store(true)
+		return gfxgo.Path{}, false
+	}
+	stored := new(gfxgo.Path)
+	*stored = p
+	if e.gfxPath.CompareAndSwap(nil, stored) {
+		return *stored, true
+	}
+	if existing := e.gfxPath.Load(); existing != nil {
+		return *existing, !existing.Empty()
+	}
+	return *stored, true
+}
+
+// get 在对应分片读锁下查询单位EM空间字形轮廓并无锁标记热度
+// 入参: key 字形轮廓缓存键
+// 返回: GeometryPath 只读EM轮廓, bool 是否命中
+func (c *shardedGlyphOutlineCache) get(key glyphOutlineKey) (GeometryPath, bool) {
+	if c == nil || c.limit <= 0 {
+		return nil, false
+	}
+	s := &c.shards[glyphOutlineShardIndex(key)]
+	s.mu.RLock()
+	e := s.entries[key]
+	if e != nil {
+		if !e.referenced.Load() {
+			e.referenced.Store(true)
+		}
+		path := e.path
+		s.mu.RUnlock()
+		return path, true
+	}
+	s.mu.RUnlock()
+	return nil, false
+}
+
+// getEntry 在对应分片读锁下查询完整字形轮廓缓存条目并无锁标记热度
+// 入参: key 字形轮廓缓存键
+// 返回: *glyphOutlineEntry 缓存条目指针, bool 是否命中
+func (c *shardedGlyphOutlineCache) getEntry(key glyphOutlineKey) (*glyphOutlineEntry, bool) {
+	if c == nil || c.limit <= 0 {
+		return nil, false
+	}
+	s := &c.shards[glyphOutlineShardIndex(key)]
+	s.mu.RLock()
+	e := s.entries[key]
+	if e != nil {
+		if !e.referenced.Load() {
+			e.referenced.Store(true)
+		}
+		s.mu.RUnlock()
+		return e, true
+	}
+	s.mu.RUnlock()
+	return nil, false
+}
+
+// put 写入单条EM字形轮廓并原子计入Runtime字节使用量，仅超全局预算时触发回收
+// 入参: key 字形轮廓键, path 只读EM轮廓, cost 估算字节数
+// 返回: *glyphOutlineEntry 生效条目指针
+func (c *shardedGlyphOutlineCache) put(key glyphOutlineKey, path GeometryPath, cost int) *glyphOutlineEntry {
+	if c == nil {
+		return &glyphOutlineEntry{key: key, path: path, cost: cost}
+	}
+	r := c.runtime
+	if r != nil {
+		r.refresh()
+	}
+	if cost <= 0 || c.limit <= 0 || cost > c.shardLimit || r != nil && int64(cost) > r.limit.Load() {
+		return &glyphOutlineEntry{key: key, path: path, cost: cost}
+	}
+	s := &c.shards[glyphOutlineShardIndex(key)]
+	var delta int64
+	s.mu.Lock()
+	if existing := s.entries[key]; existing != nil {
+		existing.referenced.Store(true)
+		s.mu.Unlock()
+		return existing
+	}
+	if s.entries == nil {
+		s.entries = make(map[glyphOutlineKey]*glyphOutlineEntry, 16)
+	}
+	for cost > c.shardLimit-s.used && s.tail != nil {
+		delta -= int64(s.evictVictimLocked(false))
+	}
+	entry := &glyphOutlineEntry{key: key, path: path, cost: cost}
+	s.pushFront(entry)
+	s.entries[key] = entry
+	s.used += cost
+	delta += int64(cost)
+	s.mu.Unlock()
+	if r != nil && delta != 0 {
+		total := r.used.Add(delta)
+		if limit := r.limit.Load(); total > limit {
+			r.trim(limit)
+		}
+	}
+	return entry
+}
+
+// putBatch 批量写入未命中的EM字形轮廓，降低全局预算刷新与原子计数争用
+// 入参: items 待写入条目切片
+func (c *shardedGlyphOutlineCache) putBatch(items []glyphOutlineBatchItem) {
+	if c == nil || c.limit <= 0 || len(items) == 0 {
+		return
+	}
+	r := c.runtime
+	var rtLimit int64
+	if r != nil {
+		r.refresh()
+		rtLimit = r.limit.Load()
+	}
+	var totalDelta int64
+	for _, item := range items {
+		if item.cost <= 0 || item.cost > c.shardLimit || (r != nil && int64(item.cost) > rtLimit) {
+			continue
+		}
+		s := &c.shards[glyphOutlineShardIndex(item.key)]
+		s.mu.Lock()
+		if existing := s.entries[item.key]; existing != nil {
+			existing.referenced.Store(true)
+			s.mu.Unlock()
+			continue
+		}
+		if s.entries == nil {
+			s.entries = make(map[glyphOutlineKey]*glyphOutlineEntry, 16)
+		}
+		for item.cost > c.shardLimit-s.used && s.tail != nil {
+			totalDelta -= int64(s.evictVictimLocked(false))
+		}
+		entry := &glyphOutlineEntry{key: item.key, path: item.path, cost: item.cost}
+		s.pushFront(entry)
+		s.entries[item.key] = entry
+		s.used += item.cost
+		totalDelta += int64(item.cost)
+		s.mu.Unlock()
+	}
+	if r != nil && totalDelta != 0 {
+		total := r.used.Add(totalDelta)
+		if limit := r.limit.Load(); total > limit {
+			r.trim(limit)
+		}
+	}
+}
+
+// evictOne 轮询64分片淘汰一条最冷字形轮廓条目并原子归还Runtime字节使用量
+// 入参: force 是否强制淘汰
+// 返回: bool 是否成功淘汰
+func (c *shardedGlyphOutlineCache) evictOne(force bool) bool {
+	if c == nil {
+		return false
+	}
+	start := c.evictClock.Add(1) - 1
+	for i := range uint32(glyphOutlineShardCount) {
+		s := &c.shards[(start+i)&(glyphOutlineShardCount-1)]
+		s.mu.Lock()
+		freed := s.evictVictimLocked(force)
+		s.mu.Unlock()
+		if freed > 0 {
+			if c.runtime != nil {
+				c.runtime.used.Add(-int64(freed))
+			}
+			return true
+		}
+	}
+	return false
+}
+
+// clear 释放所有分片条目并原子归还Runtime字节计数
+func (c *shardedGlyphOutlineCache) clear() {
+	if c == nil {
+		return
+	}
+	var freed int64
+	for i := range c.shards {
+		s := &c.shards[i]
+		s.mu.Lock()
+		freed += int64(s.used)
+		s.entries = nil
+		s.head = nil
+		s.tail = nil
+		s.used = 0
+		s.mu.Unlock()
+	}
+	if c.runtime != nil && freed > 0 {
+		c.runtime.used.Add(-freed)
+	}
+}
+
+// register 将缓存成员幂等注册到联合图像水位控制器
+// 入参: member 缓存成员
+func (b *imageCacheBudget) register(member imageBudgetMember) {
+	if b == nil || member == nil {
+		return
+	}
+	b.mu.Lock()
+	for _, existing := range b.members {
+		if existing == member {
+			b.mu.Unlock()
+			return
+		}
+	}
+	b.members = append(b.members, member)
+	b.mu.Unlock()
+}
+
+// trim 轮询淘汰联合水位控制器下各缓存最冷条目直至总占用回到水位以内
+func (b *imageCacheBudget) trim() {
+	if b == nil || b.limit <= 0 {
+		return
+	}
+	for b.used.Load() > b.limit {
+		b.mu.Lock()
+		n := len(b.members)
+		if n == 0 {
+			b.mu.Unlock()
+			return
+		}
+		var snap [4]imageBudgetMember
+		members := snap[:0]
+		if n > len(snap) {
+			members = make([]imageBudgetMember, 0, n)
+		}
+		members = append(members, b.members...)
+		b.mu.Unlock()
+		start := int(b.cursor.Add(1)-1) % len(members)
+		evicted := false
+		for i := range members {
+			if members[(start+i)%len(members)].evictOneForGroup() {
+				evicted = true
+				break
+			}
+		}
+		if !evicted {
+			return
+		}
+	}
+}
+
+// imageBudget 获取跨渲染器共享的图像缓存联合水位控制器并同步绑定imageCache
+// 返回: *imageCacheBudget 联合水位控制器
+func (r *Renderer) imageBudget() *imageCacheBudget {
+	if r == nil {
+		return nil
+	}
+	r.sharedBackendMu.RLock()
+	state, ok := r.sharedBackendStates[imageBudgetCacheKey{}]
+	r.sharedBackendMu.RUnlock()
+	if ok {
+		b := state.(*imageCacheBudget)
+		if r.imageCache != nil {
+			r.imageCache.attachBudget(b)
+		}
+		return b
+	}
+	r.sharedBackendMu.Lock()
+	if state, ok = r.sharedBackendStates[imageBudgetCacheKey{}]; ok {
+		r.sharedBackendMu.Unlock()
+		b := state.(*imageCacheBudget)
+		if r.imageCache != nil {
+			r.imageCache.attachBudget(b)
+		}
+		return b
 	}
 	if r.sharedBackendStates == nil {
 		r.sharedBackendStates = make(map[any]any)
 	}
-	cache := newRenderCache[K, V](r.runtime(), limit)
-	r.sharedBackendStates[key] = cache
+	probe := newRenderCache[struct{}, struct{}](r.runtime(), imageCacheLimit)
+	b := &imageCacheBudget{limit: int64(probe.limit)}
+	r.sharedBackendStates[imageBudgetCacheKey{}] = b
+	r.sharedBackendMu.Unlock()
+	if r.imageCache != nil {
+		r.imageCache.attachBudget(b)
+	}
+	return b
+}
+
+// imageEffectCache 获取跨渲染器共享的透明与蒙版图像合成缓存，纳入统一图像内存水位
+// 返回: *renderCache[imageEffectKey, image.Image] 效果图像缓存
+func (r *Renderer) imageEffectCache() *renderCache[imageEffectKey, image.Image] {
+	cache := sharedBackendCache[imageEffectKey, image.Image](r, imageEffectCacheKey{}, 32<<20)
+	if budget := r.imageBudget(); budget != nil {
+		cache.attachBudget(budget)
+	}
 	return cache
 }
 
-// imageEffectCache 获取跨渲染器共享的透明与蒙版图像合成缓存
-// 返回: *renderCache[imageEffectKey, image.Image] 效果图像缓存
-func (r *Renderer) imageEffectCache() *renderCache[imageEffectKey, image.Image] {
-	return sharedBackendCache[imageEffectKey, image.Image](r, imageEffectCacheKey{}, 32<<20)
+// gfxSurfaceCache 获取跨渲染器共享的只读光栅图像Surface缓存，纳入统一图像内存水位
+// 返回: *gfxSurfaceCache 图像Surface预算缓存
+func (r *Renderer) gfxSurfaceCache() *gfxSurfaceCache {
+	if r == nil {
+		return nil
+	}
+	r.sharedBackendMu.RLock()
+	state, ok := r.sharedBackendStates[gfxSurfaceCacheKey{}]
+	r.sharedBackendMu.RUnlock()
+	if ok {
+		return state.(*gfxSurfaceCache)
+	}
+	budget := r.imageBudget()
+	r.sharedBackendMu.Lock()
+	if state, ok = r.sharedBackendStates[gfxSurfaceCacheKey{}]; ok {
+		r.sharedBackendMu.Unlock()
+		return state.(*gfxSurfaceCache)
+	}
+	if r.sharedBackendStates == nil {
+		r.sharedBackendStates = make(map[any]any)
+	}
+	surfCache := newRenderCache[image.Image, *gfxgo.Surface](r.runtime(), 64<<20)
+	if budget != nil {
+		surfCache.attachBudget(budget)
+	}
+	cache := &gfxSurfaceCache{cache: surfCache}
+	r.sharedBackendStates[gfxSurfaceCacheKey{}] = cache
+	r.sharedBackendMu.Unlock()
+	return cache
 }
 
 // forkSharedState 将默认后端的线程安全共享缓存传递给Fork子渲染器
 // 入参: src 源渲染器, dst 目标子渲染器
 func (DefaultBackend) forkSharedState(src, dst *Renderer) {
-	dst.sharedBackendStates[svgResourceCacheKey{}] = src.svgImageResources()
-	dst.sharedBackendStates[svgTemplateCacheKey{}] = src.svgTemplateFragments()
-	dst.sharedBackendStates[imageEffectCacheKey{}] = src.imageEffectCache()
+	svgRes := src.svgImageResources()
+	svgIdx := src.svgImageIndex()
+	svgTpl := src.svgTemplateFragments()
+	imgBudget := src.imageBudget()
+	imgEff := src.imageEffectCache()
+	gfxSurf := src.gfxSurfaceCache()
+	gfxPat := src.gfxSharedPatterns()
+	var stampState *stampContentState
+	var svgStamp *renderCache[svgStampKey, *svgStampFragment]
+	if isDefaultStampBackends(src.backends) {
+		stampState = src.stampContentState()
+		svgStamp = src.svgStampFragments()
+	}
+	dst.sharedBackendMu.Lock()
+	if dst.sharedBackendStates == nil {
+		dst.sharedBackendStates = make(map[any]any)
+	}
+	dst.sharedBackendStates[svgResourceCacheKey{}] = svgRes
+	dst.sharedBackendStates[svgImageIndexCacheKey{}] = svgIdx
+	dst.sharedBackendStates[svgTemplateCacheKey{}] = svgTpl
+	dst.sharedBackendStates[imageBudgetCacheKey{}] = imgBudget
+	dst.sharedBackendStates[imageEffectCacheKey{}] = imgEff
+	dst.sharedBackendStates[gfxSurfaceCacheKey{}] = gfxSurf
+	dst.sharedBackendStates[gfxSharedPatternCacheKey{}] = gfxPat
+	if stampState != nil {
+		dst.sharedBackendStates[stampContentStateKey{}] = stampState
+		dst.sharedBackendStates[svgStampCacheKey{}] = svgStamp
+	}
+	dst.sharedBackendMu.Unlock()
+	if dst.imageCache != nil && imgBudget != nil {
+		dst.imageCache.attachBudget(imgBudget)
+	}
+}
+
+// pdfMaxStreamBytes 返回透传至pdfgo的流最大解压字节上限，负值表示不限制，nil运行时回退默认策略
+// 返回: int64 PDF单流最大解压字节数
+func (r *Runtime) pdfMaxStreamBytes() int64 {
+	if r == nil {
+		return 0
+	}
+	return r.options.MaxEntryBytes
+}
+
+// applyXPSLimits 将运行时的单条目解压字节上限透传至xpsgo资源限制，负值映射为最大正整数以解除单部件限制
+// 入参: limits 待更新的XPS资源限制指针
+func (r *Runtime) applyXPSLimits(limits *xpsgo.Limits) {
+	if r == nil || limits == nil {
+		return
+	}
+	limit := r.options.MaxEntryBytes
+	if limit < 0 {
+		limits.MaxPartBytes = math.MaxInt64
+		limits.MaxPackageBytes = math.MaxInt64
+		limits.MaxMetadataBytes = math.MaxInt64
+		return
+	}
+	if limit > 0 {
+		limits.MaxPartBytes = limit
+		if limits.MaxPackageBytes > 0 && limits.MaxPackageBytes < limit {
+			limits.MaxPackageBytes = limit
+		}
+		if limit > defaultMaxEntryBytes && limits.MaxMetadataBytes > 0 && limits.MaxMetadataBytes < limit {
+			limits.MaxMetadataBytes = limit
+		}
+	}
 }

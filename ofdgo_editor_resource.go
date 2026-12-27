@@ -545,6 +545,11 @@ func resourceActionMatches(action Action, kind, id string) bool {
 // 入参: ctx 取消上下文
 // 返回: []ResourceInfo 资源及引用位置, error 快照或结构错误
 func (e *Editor) Resources(ctx context.Context) ([]ResourceInfo, error) {
+	if e.pendingImport != nil {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return nil, err
+		}
+	}
 	reader, err := e.Reader(ctx)
 	if err != nil {
 		return nil, err
@@ -561,6 +566,11 @@ func (e *Editor) ResourceTargets(ctx context.Context, kind, id string, page int)
 	if kind != "Audio" && kind != "Video" && kind != "Attachment" {
 		return nil, fmt.Errorf("resource does not support actions")
 	}
+	if e.pendingImport != nil && !e.materializingPending {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return nil, err
+		}
+	}
 	items, err := e.Resources(ctx)
 	if err != nil {
 		return nil, err
@@ -568,7 +578,7 @@ func (e *Editor) ResourceTargets(ctx context.Context, kind, id string, page int)
 	if _, err := findResource(items, kind, id); err != nil {
 		return nil, err
 	}
-	content, err := e.page(page)
+	content, err := e.pageContext(ctx, page)
 	if err != nil {
 		return nil, err
 	}
@@ -600,6 +610,11 @@ func (e *Editor) ResourceTargets(ctx context.Context, kind, id string, page int)
 func (e *Editor) ImportMedia(ctx context.Context, kind, format string, data []byte) (string, error) {
 	if kind != "Audio" && kind != "Video" || len(data) == 0 {
 		return "", fmt.Errorf("nonempty Audio or Video resource required")
+	}
+	if e.pendingImport != nil && !e.materializingPending {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return "", err
+		}
 	}
 	reader, err := e.Reader(ctx)
 	if err != nil {
@@ -695,6 +710,7 @@ func (e *Editor) ReplaceResource(ctx context.Context, kind, id, format string, d
 		if len(data) == 0 {
 			return fmt.Errorf("empty media data")
 		}
+		payload := data
 		if kind == "Image" {
 			img, actual, err := baseimage.DecodePixelsContext(ctx, data)
 			if err != nil {
@@ -703,16 +719,39 @@ func (e *Editor) ReplaceResource(ctx context.Context, kind, id, format string, d
 			if err := validateResourceImageMask(ctx, catalog, targetIdx, img); err != nil {
 				return err
 			}
-			format = actual
+			switch actual {
+			case "png", "jpeg", "bmp", "tiff", "jbig2":
+				if err := validateImageStructure(ctx, data, actual); err != nil {
+					return err
+				}
+				format = actual
+			default:
+				converted, convertedFormat, err := encodeNonStandardImageForOFD(ctx, data, actual, img)
+				if err != nil {
+					return err
+				}
+				payload, format = converted, convertedFormat
+			}
 		}
-		if item.Size == uint64(len(data)) && strings.EqualFold(item.Format, strings.TrimSpace(format)) {
-			equal, err := packageDataEqual(ctx, reader, item.File, data)
+		if item.Size == uint64(len(payload)) && strings.EqualFold(item.Format, strings.TrimSpace(format)) {
+			equal, err := packageDataEqual(ctx, reader, item.File, payload)
 			if err != nil || equal {
 				return err
 			}
 		}
-		name := packageAvailableName(reader, changes, path.Join(e.packageDirectory(), "Res", "Media", "Media_"+item.ID))
-		changes[name] = bytes.Clone(data)
+		ext := ""
+		if kind == "Image" {
+			switch format {
+			case "jpeg":
+				ext = ".jpg"
+			case "jbig2":
+				ext = ".jb2"
+			default:
+				ext = "." + format
+			}
+		}
+		name := packageAvailableName(reader, changes, path.Join(e.packageDirectory(), "Res", "Media", "Media_"+item.ID+ext))
+		changes[name] = bytes.Clone(payload)
 		fragment, err := editorXMLStandaloneContext(ctx, target.file.data[target.node.start:target.node.end], target.node)
 		if err != nil {
 			return err
@@ -846,6 +885,7 @@ func (e *Editor) AddMedia(kind, format string, data []byte) (string, error) {
 	format = strings.ToUpper(strings.TrimSpace(format))
 	key := editorResourceKey{checksum: sha256.Sum256(data), index: -1, kind: kind + "/" + format}
 	if id, ok := e.resourceID[key]; ok {
+		e.pinResource(id)
 		return id, nil
 	}
 	if err := e.prepareSourceIDs(); err != nil {
@@ -856,7 +896,7 @@ func (e *Editor) AddMedia(kind, format string, data []byte) (string, error) {
 		return "", err
 	}
 	name := e.packageName("Res/Media/Media_" + id)
-	e.resources = append(e.resources, editorResource{name: name, data: bytes.Clone(data), image: &MultiMedia{ID: id, Type: kind, Format: format, MediaFile: "/" + name}})
+	e.resources = append(e.resources, editorResource{name: name, data: bytes.Clone(data), image: &MultiMedia{ID: id, Type: kind, Format: format, MediaFile: "/" + name}, pinned: true})
 	e.resourceID[key] = id
 	return id, nil
 }
@@ -903,6 +943,7 @@ func (e *Editor) CopyMedia(id string) (string, error) {
 	}
 	media.ID = mediaID
 	copy.image = &media
+	copy.pinned = true
 	e.resources = append(e.resources, copy)
 	return media.ID, nil
 }
@@ -911,6 +952,11 @@ func (e *Editor) CopyMedia(id string) (string, error) {
 // 入参: ctx 取消上下文, kind 资源类型, id 标识, replace 替换操作，nil表示删除, data 附件替换数据
 // 返回: error 引用、结构或提交错误
 func (e *Editor) changeResource(ctx context.Context, kind, id string, replace func(*resourceCatalog, ResourceInfo, int, editorFontText, map[string][]byte) error, data []byte) error {
+	if e.pendingImport != nil && !e.materializingPending {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return err
+		}
+	}
 	reader, err := e.Reader(ctx)
 	if err != nil {
 		return err
@@ -982,7 +1028,7 @@ func (e *Editor) changeResource(ctx context.Context, kind, id string, replace fu
 	if err := pruneUnreferencedFiles(ctx, reader, item.File); err != nil {
 		return err
 	}
-	return e.commitResourceSnapshot(ctx, reader)
+	return e.commitResourceSnapshotWithCompaction(ctx, reader, false, kind == "Font")
 }
 
 // bindResourceAction 修改单个资源的点击动作，沿用图元编辑的版本隔离及撤销机制

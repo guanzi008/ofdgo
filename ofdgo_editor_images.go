@@ -25,10 +25,16 @@ import (
 	"math"
 	"sync"
 
+	"github.com/xiaoqidun/gfxgo"
+	"github.com/xiaoqidun/jbig2"
+	"github.com/xiaoqidun/jxlgo"
 	"github.com/xiaoqidun/jxrgo"
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 	"github.com/xiaoqidun/pdfgo"
 )
+
+// pngBinaryProbeLimit 限制黑白检查读取的压缩数据与块头总量
+const pngBinaryProbeLimit = 4 << 20
 
 // ImagePageSource 图片页面来源，按列表顺序逐张读取，每张图片处理完成后不再引用返回数据
 // Read不可重入修改编辑器，取消时应返回Context错误
@@ -48,10 +54,12 @@ type ImagePageOptions struct {
 	OnProgress    func(stage string, completed, total int) error
 }
 
-// ImagePreviewInfo 保存图片按方向和密度换算后的毫米尺寸
+// ImagePreviewInfo 保存预览原图的物理尺寸（毫米）与方向校正后的原始像素尺寸
 type ImagePreviewInfo struct {
-	Width  float64 `json:"width"`
-	Height float64 `json:"height"`
+	Width       float64 `json:"width"`
+	Height      float64 `json:"height"`
+	PixelWidth  int     `json:"pixelWidth,omitempty"`
+	PixelHeight int     `json:"pixelHeight,omitempty"`
 }
 
 // editorImagePageInfo 保存同批次已校验图片的建页信息与可选压缩载荷
@@ -78,6 +86,14 @@ type editorImageTask struct {
 	prepared editorPreparedImage
 	err      error
 	done     chan struct{}
+}
+
+// pngBinaryProbe 按需读取连续的IDAT块，不复制压缩数据
+type pngBinaryProbe struct {
+	ctx       context.Context
+	data      []byte
+	payload   []byte
+	remaining int
 }
 
 // encodeJXRForOFD 解码JPEG XR并转为符合GB/T 33190标准的JBIG2或带物理密度的PNG编码
@@ -141,9 +157,104 @@ func encodeJXRForOFDWithInfo(ctx context.Context, data []byte, decoded image.Ima
 	return pngBytes, "png", decoded, jxrInfo, bounds, ctx.Err()
 }
 
+// encodeJXLForOFD 解码静态JPEG XL并转为符合GB/T 33190标准的JBIG2或带物理密度的PNG编码
+// 入参: ctx 取消Context, data JPEG XL编码数据, decoded 已解码像素，可为nil
+// 返回: []byte 标准图像编码, string 标准格式名png或jbig2, image.Image 已解码像素, image.Point 像素尺寸, error 解码或编码错误
+func encodeJXLForOFD(ctx context.Context, data []byte, decoded image.Image) ([]byte, string, image.Image, image.Point, error) {
+	encoded, format, img, _, bounds, err := encodeJXLForOFDWithInfo(ctx, data, decoded)
+	return encoded, format, img, bounds, err
+}
+
+// encodeJXLForOFDWithInfo 单次零拷贝解码静态JPEG XL并转为JBIG2或带物理密度的PNG，同时返回元数据
+// 入参: ctx 取消Context, data JPEG XL编码数据, decoded 已解码像素，可为nil
+// 返回: []byte 标准图像编码, string 标准格式名, image.Image 已解码像素, jxlgo.Info 图像元数据, image.Point 像素尺寸, error 解码或编码错误
+func encodeJXLForOFDWithInfo(ctx context.Context, data []byte, decoded image.Image) ([]byte, string, image.Image, jxlgo.Info, image.Point, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", nil, jxlgo.Info{}, image.Point{}, err
+	}
+	var jxlInfo jxlgo.Info
+	hasInfo := false
+	if decoded == nil {
+		var err error
+		decoded, jxlInfo, err = baseimage.DecodeJXLWithInfoContext(ctx, data, 0, func(jxlgo.Diagnostic) {})
+		if err != nil {
+			return nil, "", nil, jxlgo.Info{}, image.Point{}, err
+		}
+		hasInfo = true
+	} else if info, err := baseimage.DecodeJXLInfoContext(ctx, data); err == nil {
+		jxlInfo = info
+		hasInfo = true
+	}
+	if hasInfo {
+		if err := baseimage.ValidateStaticJXL(jxlInfo); err != nil {
+			return nil, "", nil, jxlgo.Info{}, image.Point{}, err
+		}
+	}
+	bounds := decoded.Bounds().Size()
+	if bounds.X <= 0 || bounds.Y <= 0 {
+		return nil, "", nil, jxlgo.Info{}, image.Point{}, fmt.Errorf("invalid JPEG XL dimensions")
+	}
+	var encoded bytes.Buffer
+	if err := pdfgo.EncodePNG(ctx, &encoded, decoded); err != nil {
+		return nil, "", nil, jxlgo.Info{}, image.Point{}, err
+	}
+	pngBytes := encoded.Bytes()
+	if uint64(bounds.X)*uint64(bounds.Y) <= 64<<20 {
+		compact, err := editorBinaryImage(ctx, pngBytes, decoded)
+		if err != nil {
+			return nil, "", nil, jxlgo.Info{}, image.Point{}, err
+		}
+		if compact != nil {
+			return compact, "jbig2", decoded, jxlInfo, bounds, ctx.Err()
+		}
+	}
+	if hasInfo {
+		if xdpi, ydpi, ok := baseimage.JXLPageDensity(jxlInfo, 96); ok && xdpi > 0 && ydpi > 0 && finite(xdpi) && finite(ydpi) {
+			density := baseimage.Density{X: xdpi / 0.0254, Y: ydpi / 0.0254, Unit: 1}
+			if withDensity, ok := baseimage.WithPNGDensity(pngBytes, density); ok {
+				pngBytes = withDensity
+			}
+		}
+	}
+	return pngBytes, "png", decoded, jxlInfo, bounds, ctx.Err()
+}
+
+// encodeNonStandardImageForOFD 将非OFD标准格式图像统一转为无损PNG或JBIG2，避免其他阅读器无法显示
+// 入参: ctx 取消Context, data 原始图像字节, actual 探测格式, decoded 已解码像素
+// 返回: []byte 标准图像编码, string 标准格式名png或jbig2, error 编码或取消错误
+func encodeNonStandardImageForOFD(ctx context.Context, data []byte, actual string, decoded image.Image) ([]byte, string, error) {
+	if actual == "jxr" || baseimage.IsJXR(data) {
+		converted, convertedFormat, _, _, err := encodeJXRForOFD(ctx, data, decoded)
+		return converted, convertedFormat, err
+	}
+	if actual == "jxl" || baseimage.IsJXL(data) {
+		converted, convertedFormat, _, _, err := encodeJXLForOFD(ctx, data, decoded)
+		return converted, convertedFormat, err
+	}
+	bounds := decoded.Bounds().Size()
+	if bounds.X <= 0 || bounds.Y <= 0 {
+		return nil, "", fmt.Errorf("invalid image dimensions")
+	}
+	var encoded bytes.Buffer
+	if err := pdfgo.EncodePNG(ctx, &encoded, decoded); err != nil {
+		return nil, "", err
+	}
+	pngBytes := encoded.Bytes()
+	if uint64(bounds.X)*uint64(bounds.Y) <= 64<<20 {
+		compact, err := editorBinaryImage(ctx, pngBytes, decoded)
+		if err != nil {
+			return nil, "", err
+		}
+		if compact != nil {
+			return compact, "jbig2", ctx.Err()
+		}
+	}
+	return pngBytes, "png", ctx.Err()
+}
+
 // RenderImagePreview 输出最长边不超过size像素的PNG预览，并返回建页物理尺寸
 // 使用原图方向和密度，缺少密度时使用96DPI，不修改源图片
-// 入参: ctx 取消Context, data 图片数据, writer 预览输出流, size 最长边像素数
+// 入参: ctx 取消上下文, data 图片数据, writer 预览输出流, size 最长边像素数
 // 返回: ImagePreviewInfo 物理尺寸, error 解码、取消或输出错误
 func RenderImagePreview(ctx context.Context, data []byte, writer io.Writer, size int) (ImagePreviewInfo, error) {
 	if ctx == nil {
@@ -162,45 +273,66 @@ func RenderImagePreview(ctx context.Context, data []byte, writer io.Writer, size
 	if config.Width <= 0 || config.Height <= 0 {
 		return ImagePreviewInfo{}, fmt.Errorf("invalid image dimensions")
 	}
-	if int64(config.Width) > outputOptimizationBufferLimit/4/int64(config.Height) {
-		return ImagePreviewInfo{}, fmt.Errorf("image dimensions exceed preview memory limit")
-	}
-	if format == "tiff" {
-		layout, layoutErr := baseimage.ReadTIFFLayoutContext(ctx, bytes.NewReader(data))
-		if layoutErr != nil {
-			return ImagePreviewInfo{}, layoutErr
-		}
-		if !tiffLayoutWithinBudget(layout, outputOptimizationBufferLimit) {
-			return ImagePreviewInfo{}, fmt.Errorf("TIFF image exceeds preview memory limit")
-		}
+	if uint64(config.Width) > math.MaxInt64/uint64(config.Height) {
+		return ImagePreviewInfo{}, fmt.Errorf("image dimensions overflow")
 	}
 	metadata, err := baseimage.PageMetadataContext(ctx, data, format, 96)
 	if err != nil {
 		return ImagePreviewInfo{}, err
 	}
-	info := ImagePreviewInfo{Width: float64(config.Width) * 25.4 / metadata.XDPI, Height: float64(config.Height) * 25.4 / metadata.YDPI}
+	info := ImagePreviewInfo{
+		Width:       float64(config.Width) * 25.4 / metadata.XDPI,
+		Height:      float64(config.Height) * 25.4 / metadata.YDPI,
+		PixelWidth:  config.Width,
+		PixelHeight: config.Height,
+	}
 	pixels, _, err := baseimage.DecodePixelsContext(ctx, data)
 	if err != nil {
 		return ImagePreviewInfo{}, err
 	}
-	scale := min(1, float64(size)/float64(max(config.Width, config.Height)))
-	pixels, err = pdfgo.ResizeImage(ctx, pixels, image.Pt(max(1, int(float64(config.Width)*scale)), max(1, int(float64(config.Height)*scale))))
-	if err != nil {
-		return ImagePreviewInfo{}, err
+	srcBounds := pixels.Bounds()
+	srcW, srcH := srcBounds.Dx(), srcBounds.Dy()
+	if srcW <= 0 || srcH <= 0 {
+		return ImagePreviewInfo{}, fmt.Errorf("invalid image dimensions")
+	}
+	scale := min(1, float64(size)/float64(max(srcW, srcH)))
+	targetW := max(1, int(float64(srcW)*scale))
+	targetH := max(1, int(float64(srcH)*scale))
+	if targetW < srcW || targetH < srcH {
+		pixels, err = pdfgo.ResizeImage(ctx, pixels, image.Pt(targetW, targetH))
+		if err != nil {
+			return ImagePreviewInfo{}, err
+		}
 	}
 	bounds := pixels.Bounds()
-	w, h := bounds.Dx(), bounds.Dy()
+	bw, bh := bounds.Dx(), bounds.Dy()
+	w, h := min(bw, targetW), min(bh, targetH)
+	if targetW >= srcW && targetH >= srcH {
+		w, h = bw, bh
+	}
 	width, height := w, h
 	if metadata.Orientation >= 5 {
 		width, height = h, w
 		info.Width, info.Height = info.Height, info.Width
+		info.PixelWidth, info.PixelHeight = info.PixelHeight, info.PixelWidth
+	}
+	if int64(width) > math.MaxInt/4/int64(height) {
+		return ImagePreviewInfo{}, fmt.Errorf("preview image dimensions overflow")
 	}
 	preview := image.NewNRGBA(image.Rect(0, 0, width, height))
 	for y := range h {
 		if err := ctx.Err(); err != nil {
 			return ImagePreviewInfo{}, err
 		}
+		sy := y
+		if bh != h {
+			sy = int(int64(y) * int64(bh) / int64(h))
+		}
 		for x := range w {
+			sx := x
+			if bw != w {
+				sx = int(int64(x) * int64(bw) / int64(w))
+			}
 			dx, dy := x, y
 			switch metadata.Orientation {
 			case 2:
@@ -218,10 +350,10 @@ func RenderImagePreview(ctx context.Context, data []byte, writer io.Writer, size
 			case 8:
 				dx, dy = y, w-1-x
 			}
-			preview.Set(dx, dy, pixels.At(bounds.Min.X+x, bounds.Min.Y+y))
+			preview.Set(dx, dy, pixels.At(bounds.Min.X+sx, bounds.Min.Y+sy))
 		}
 	}
-	return info, pdfgo.EncodePNG(ctx, writer, preview)
+	return info, gfxgo.EncodePNGContext(ctx, writer, preview, gfxgo.PNGEncodeOptions{CompressionLevel: 5, TextChunks: ofdPNGTextChunks})
 }
 
 // prepareImagePage 对单张图片执行摘要计算、轻量结构校验、元数据读取及按需黑白PNG压缩
@@ -271,12 +403,32 @@ func prepareImagePage(ctx context.Context, data []byte, options ImagePageOptions
 		}
 		return editorPreparedImage{checksum: checksum, info: info, data: converted, format: convertedFormat}, nil
 	}
+	if baseimage.IsJXL(data) {
+		converted, convertedFormat, _, jxlInfo, bounds, err := encodeJXLForOFDWithInfo(ctx, data, nil)
+		if err != nil {
+			return editorPreparedImage{}, err
+		}
+		fallbackDPI := options.DPI
+		if fallbackDPI <= 0 {
+			fallbackDPI = 96
+		}
+		xdpi, ydpi, _ := baseimage.JXLPageDensity(jxlInfo, fallbackDPI)
+		info = editorImagePageInfo{format: "jxl", payload: converted, payloadFormat: convertedFormat, size: bounds, metadata: baseimage.PageInfo{XDPI: xdpi, YDPI: ydpi, Orientation: 1}}
+		if mu != nil {
+			mu.Lock()
+			verified[checksum] = info
+			mu.Unlock()
+		} else {
+			verified[checksum] = info
+		}
+		return editorPreparedImage{checksum: checksum, info: info, data: converted, format: convertedFormat}, nil
+	}
 	config, format, err := baseimage.DecodeConfigDataContext(ctx, data)
 	if err != nil {
 		return editorPreparedImage{}, err
 	}
 	if format != "png" && format != "jpeg" && format != "bmp" && format != "tiff" && format != "jbig2" {
-		return editorPreparedImage{}, fmt.Errorf("only PNG, JPEG, BMP, single-page TIFF, JBIG2 and JPEG XR images are supported")
+		return editorPreparedImage{}, fmt.Errorf("only PNG, JPEG, BMP, single-page TIFF, JBIG2, JPEG XR and JPEG XL images are supported")
 	}
 	if config.Width <= 0 || config.Height <= 0 {
 		return editorPreparedImage{}, fmt.Errorf("invalid image dimensions")
@@ -778,7 +930,265 @@ func imagePageOrientation(orientation int, w, h float64) Matrix {
 	}
 }
 
-// ImportImages 将PNG、JPEG、BMP、单页TIFF、JBIG2或JPEG XR逐张建页并插入指定位置，一次操作计入一条撤销记录
+// editorBinaryImage 尝试纯黑白无损编码，不改变透明度，带附加信息或无体积收益时保留原图
+// 入参: ctx 取消上下文, data PNG图片数据, img 已解码像素，为nil时读取原图
+// 返回: []byte 更小的JBIG2数据，不适用时为nil, error 取消错误
+func editorBinaryImage(ctx context.Context, data []byte, img image.Image) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if img != nil && imageDefinitelyNonBinary(img) {
+		return nil, ctx.Err()
+	}
+	if !pngBinarySource(ctx, data) {
+		return nil, ctx.Err()
+	}
+	if img == nil {
+		if pngNonBinaryImage(ctx, data) {
+			return nil, ctx.Err()
+		}
+		var err error
+		img, _, err = image.Decode(imageInput{ReadCloser: io.NopCloser(bytes.NewReader(data)), ctx: ctx})
+		if err != nil {
+			return nil, ctx.Err()
+		}
+		if imageDefinitelyNonBinary(img) {
+			return nil, ctx.Err()
+		}
+	}
+	var output bytes.Buffer
+	if err := jbig2.EncodeContext(ctx, &output, img, &jbig2.Options{MaxPageBytes: uint64(len(data))}); err != nil || output.Len() >= len(data) {
+		return nil, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return output.Bytes(), nil
+}
+
+// imageDefinitelyNonBinary 快速采样已解码图像的首尾行，确认存在灰阶、彩色或半透明像素时立即早退
+// 入参: img 已解码图像
+// 返回: bool 是否确定非纯不透明黑白图像
+func imageDefinitelyNonBinary(img image.Image) bool {
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return false
+	}
+	checkRows := min(h, 4)
+	switch src := img.(type) {
+	case *image.NRGBA:
+		for ry := range checkRows {
+			row := src.PixOffset(b.Min.X, b.Min.Y+ry)
+			for x := range w {
+				off := row + x*4
+				r, g, bl, a := src.Pix[off], src.Pix[off+1], src.Pix[off+2], src.Pix[off+3]
+				if a != 255 || r != g || r != bl || (r != 0 && r != 255) {
+					return true
+				}
+			}
+		}
+		return false
+	case *image.RGBA:
+		for ry := range checkRows {
+			row := src.PixOffset(b.Min.X, b.Min.Y+ry)
+			for x := range w {
+				off := row + x*4
+				r, g, bl, a := src.Pix[off], src.Pix[off+1], src.Pix[off+2], src.Pix[off+3]
+				if a != 255 || r != g || r != bl || (r != 0 && r != 255) {
+					return true
+				}
+			}
+		}
+		return false
+	case *image.Gray:
+		for ry := range checkRows {
+			row := src.PixOffset(b.Min.X, b.Min.Y+ry)
+			for x := range w {
+				v := src.Pix[row+x]
+				if v != 0 && v != 255 {
+					return true
+				}
+			}
+		}
+		return false
+	case *image.NRGBA64:
+		for ry := range checkRows {
+			row := src.PixOffset(b.Min.X, b.Min.Y+ry)
+			for x := range w {
+				off := row + x*8
+				if src.Pix[off+6] != 255 || src.Pix[off+7] != 255 {
+					return true
+				}
+				v := src.Pix[off]
+				if (v != 0 && v != 255) || src.Pix[off+1] != v || src.Pix[off+2] != v || src.Pix[off+3] != v || src.Pix[off+4] != v || src.Pix[off+5] != v {
+					return true
+				}
+			}
+		}
+		return false
+	case *image.YCbCr:
+		return true
+	}
+	return false
+}
+
+// pngBinarySource 检查PNG是否仅含图像与透明度数据，避免转为JBIG2时丢失附加信息
+// 入参: ctx 取消上下文, data PNG编码数据
+// 返回: bool 是否无需保留附加信息
+func pngBinarySource(ctx context.Context, data []byte) bool {
+	if len(data) < 33 || string(data[:8]) != "\x89PNG\r\n\x1a\n" {
+		return false
+	}
+	for pos := 8; pos < len(data); {
+		if ctx.Err() != nil {
+			return false
+		}
+		if len(data)-pos < 12 {
+			return false
+		}
+		length := uint64(binary.BigEndian.Uint32(data[pos:])) + 12
+		if length > uint64(len(data)-pos) {
+			return false
+		}
+		switch string(data[pos+4 : pos+8]) {
+		case "IHDR", "PLTE", "IDAT", "tRNS":
+		case "IEND":
+			return length == 12 && pos+12 == len(data)
+		default:
+			return false
+		}
+		pos += int(length)
+	}
+	return false
+}
+
+// pngNonBinaryImage 检查PNG前部像素是否包含灰阶、彩色或透明度，仅用于排除黑白压缩
+// 入参: ctx 取消上下文, data PNG图片数据
+// 返回: bool 已发现非不透明黑白像素，无法判定时为false
+func pngNonBinaryImage(ctx context.Context, data []byte) bool {
+	if len(data) < 33 || string(data[:8]) != "\x89PNG\r\n\x1a\n" || binary.BigEndian.Uint32(data[8:]) != 13 || string(data[12:16]) != "IHDR" {
+		return false
+	}
+	header := data[16:29]
+	width, height := binary.BigEndian.Uint32(header), binary.BigEndian.Uint32(header[4:])
+	depth, kind := header[8], header[9]
+	if width == 0 || height == 0 || (depth != 8 && depth != 16) || header[10] != 0 || header[11] != 0 || header[12] != 0 {
+		return false
+	}
+	colors, channels := 0, 0
+	switch kind {
+	case 0:
+		colors, channels = 1, 1
+	case 2:
+		colors, channels = 3, 3
+	case 4:
+		colors, channels = 1, 2
+	case 6:
+		colors, channels = 3, 4
+	default:
+		return false
+	}
+	colors *= int(depth / 8)
+	channels *= int(depth / 8)
+	size := uint64(width) * uint64(channels)
+	if size > 256<<10 {
+		return false
+	}
+	probe := pngBinaryProbe{ctx: ctx, data: data[33:], remaining: pngBinaryProbeLimit}
+	for len(probe.data) >= 12 && string(probe.data[4:8]) != "IDAT" {
+		if ctx.Err() != nil {
+			return false
+		}
+		length := uint64(binary.BigEndian.Uint32(probe.data)) + 12
+		if length > uint64(len(probe.data)) || length > uint64(probe.remaining) {
+			return false
+		}
+		probe.data = probe.data[int(length):]
+		probe.remaining -= int(length)
+	}
+	stream, err := gfxgo.AcquireZlibReader(&probe)
+	if err != nil {
+		return false
+	}
+	defer gfxgo.ReleaseZlibReader(stream)
+	row := make([]byte, int(size)+1)
+	previous := make([]byte, int(size))
+	rows := min(int64(height), 64, (1<<20)/int64(len(row)))
+	for index := int64(0); index < rows; index++ {
+		if ctx.Err() != nil {
+			return false
+		}
+		if _, err := io.ReadFull(stream, row); err != nil || !pngBinaryProbeFilter(row[1:], previous, channels, row[0]) {
+			return false
+		}
+		for offset := 1; offset < len(row); offset += channels {
+			value := row[offset]
+			if value != 0 && value != 255 {
+				return true
+			}
+			for _, sample := range row[offset : offset+colors] {
+				if sample != value {
+					return true
+				}
+			}
+			for _, sample := range row[offset+colors : offset+channels] {
+				if sample != 255 {
+					return true
+				}
+			}
+		}
+		copy(previous, row[1:])
+	}
+	return false
+}
+
+// pngBinaryProbeFilter 还原黑白检查所需的扫描行
+// 入参: row 当前行, previous 前一行, stride 像素字节数, filter PNG过滤方式
+// 返回: bool 过滤方式有效
+func pngBinaryProbeFilter(row, previous []byte, stride int, filter byte) bool {
+	if filter > 4 {
+		return false
+	}
+	for index := range row {
+		var left, upperLeft byte
+		if index >= stride {
+			left, upperLeft = row[index-stride], previous[index-stride]
+		}
+		up := previous[index]
+		switch filter {
+		case 1:
+			row[index] += left
+		case 2:
+			row[index] += up
+		case 3:
+			row[index] += byte((uint16(left) + uint16(up)) / 2)
+		case 4:
+			a, b := int(up)-int(upperLeft), int(left)-int(upperLeft)
+			c := a + b
+			if a < 0 {
+				a = -a
+			}
+			if b < 0 {
+				b = -b
+			}
+			if c < 0 {
+				c = -c
+			}
+			switch {
+			case a <= b && a <= c:
+				row[index] += left
+			case b <= c:
+				row[index] += up
+			default:
+				row[index] += upperLeft
+			}
+		}
+	}
+	return true
+}
+
+// ImportImages 将PNG、JPEG、BMP、单页TIFF、JBIG2、JPEG XR或JPEG XL逐张建页并插入指定位置，一次操作计入一条撤销记录
 // 保留像素及透明度，方向通过对象变换实现，不重新采样；图片压缩沿用AddImage规则
 // 同一批次的相同图片复用校验及元数据，不额外保留像素数据
 // 失败或取消时不修改文档
@@ -993,10 +1403,44 @@ func (e *Editor) commitPreparedImagePage(ctx context.Context, prepared editorPre
 		return 0, err
 	}
 	matrix := imagePageOrientation(metadata.Orientation, w, h)
-	_, err = e.AddObject(page, GraphicObject{Type: "ImageObject", ImageObject: ImageObject{
+	_, err = e.AddObject(page, GraphicObject{Type: "ImageObject", ImageObject: &ImageObject{
 		ResourceID: resource,
 		Boundary:   fmt.Sprintf("%s %s %s %s", ofdNumber((pw-w)/2), ofdNumber((ph-h)/2), ofdNumber(w), ofdNumber(h)),
 		CTM:        matrix.String(),
 	}})
 	return page, err
+}
+
+// Read 读取有限的IDAT数据，边界或长度无效时停止检查
+// 入参: output 读取缓冲区
+// 返回: int 读取字节数, error 读取错误
+func (p *pngBinaryProbe) Read(output []byte) (int, error) {
+	if len(output) == 0 {
+		return 0, nil
+	}
+	if err := p.ctx.Err(); err != nil {
+		return 0, err
+	}
+	for len(p.payload) == 0 {
+		if err := p.ctx.Err(); err != nil {
+			return 0, err
+		}
+		if len(p.data) < 12 || p.remaining < 12 || string(p.data[4:8]) != "IDAT" {
+			return 0, io.EOF
+		}
+		length := uint64(binary.BigEndian.Uint32(p.data))
+		if length > uint64(len(p.data)-12) {
+			return 0, io.ErrUnexpectedEOF
+		}
+		p.payload = p.data[8 : 8+int(length)]
+		p.data = p.data[12+int(length):]
+		p.remaining -= 12
+	}
+	if p.remaining == 0 {
+		return 0, io.EOF
+	}
+	count := copy(output[:min(len(output), p.remaining)], p.payload)
+	p.payload = p.payload[count:]
+	p.remaining -= count
+	return count, nil
 }

@@ -15,14 +15,14 @@
 package ofdgo
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"image"
 	"reflect"
-	"runtime"
 	"strings"
-	"sync"
 
+	"github.com/xiaoqidun/jbig2"
 	baseimage "github.com/xiaoqidun/ofdgo/internal/base/image"
 )
 
@@ -30,27 +30,6 @@ import (
 type transparentEdgeResult struct {
 	img image.Image
 	pad int
-}
-
-// pageImagePrefetchKey 标识页面编译期间并发预解码图像的Context键
-type pageImagePrefetchKey struct{}
-
-// pagePrefetchedImage 保存单张并发预解码完成的原始像素
-type pagePrefetchedImage struct {
-	raw image.Image
-}
-
-// pagePrefetchedAlphaKey 标识单页内复用的预解码图像透明变体键
-type pagePrefetchedAlphaKey struct {
-	path  string
-	alpha uint8
-}
-
-// pageImagePrefetch 保存当前页面并发预解码与复用的图像资源映射
-type pageImagePrefetch struct {
-	ready   bool
-	byPath  map[string]pagePrefetchedImage
-	byAlpha map[pagePrefetchedAlphaKey]image.Image
 }
 
 // pageWalkTemplateRenderer 允许后端访问器按需复用模板页编译或序列化缓存
@@ -64,13 +43,24 @@ type pageWalkObjectSuppressor interface {
 	endSuppressObjects()
 }
 
+// pageWalkTemplateGroup 允许后端访问器为页面直接引用的模板页输出可编辑对象分组
+type pageWalkTemplateGroup interface {
+	beginTemplateObjects(id string) bool
+	endTemplateObjects()
+}
+
 // pageWalkCompositeFormRenderer 允许后端访问器按需将复合图元引用直接输出为表单对象
 type pageWalkCompositeFormRenderer interface {
 	renderCompositeForm(ref *CompositeGraphicUnit, object CompositeObject, matrix Matrix, clip *GeometryPath, references map[*CompositeGraphicUnit]bool) (bool, error)
 }
 
+// pageWalkClipRectConsumer 标记访问器直接支持消费RenderState.ClipRect轴对齐矩形裁剪值快轨
+type pageWalkClipRectConsumer interface {
+	supportsClipRect() bool
+}
+
 // RenderState 保存对象继承的样式、父变换和页面坐标裁剪，所有引用只读
-// Clip为nil表示未提供裁剪，空路径表示完全裁去，单位为毫米
+// Clip为nil且HasClipRect为false表示未提供裁剪，空路径或非正ClipRect表示完全裁去，单位为毫米
 // Hidden表示当前对象或其上层容器不可见，不改变源对象的Visible属性
 type RenderState struct {
 	Defaults      *DrawParam
@@ -78,6 +68,8 @@ type RenderState struct {
 	BoundaryInCTM bool
 	Hidden        bool
 	Clip          *GeometryPath
+	ClipRect      Box
+	HasClipRect   bool
 }
 
 // PageVisitor 消费按标准图层顺序展开的对象与印章，源对象和状态只读
@@ -114,6 +106,108 @@ type PageAnalysis interface {
 type PageTransparencyGroups interface {
 	BeginTransparencyGroup(alpha uint8) bool
 	EndTransparencyGroup()
+}
+
+// visitorSupportsClipRect 判断页面访问器是否直接消费RenderState.ClipRect零分配矩形裁剪快轨
+// 入参: visitor 页面访问器
+// 返回: bool 是否支持ClipRect值快轨
+func visitorSupportsClipRect(visitor PageVisitor) bool {
+	switch visitor.(type) {
+	case *svgPageVisitor, *xpsPageRenderer, *pdfRenderer:
+		return true
+	}
+	consumer, ok := visitor.(pageWalkClipRectConsumer)
+	return ok && consumer.supportsClipRect()
+}
+
+// axisAlignedExtentBox 计算零旋转轴对齐矩阵变换后的矩形范围
+// 入参: width 局部宽度, height 局部高度, matrix 轴对齐仿射矩阵(b==0且c==0)
+// 返回: Box 页面坐标轴对齐矩形
+func axisAlignedExtentBox(width, height float64, matrix Matrix) Box {
+	x0, x1 := matrix.e, matrix.e+matrix.a*width
+	if x1 < x0 {
+		x0, x1 = x1, x0
+	}
+	y0, y1 := matrix.f, matrix.f+matrix.d*height
+	if y1 < y0 {
+		y0, y1 = y1, y0
+	}
+	return Box{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}
+}
+
+// intersectBox 求两个轴对齐矩形的交集，无正面积交集时返回false
+// 入参: a 第一个矩形, b 第二个矩形
+// 返回: Box 交集矩形, bool 是否存在正面积交集
+func intersectBox(a, b Box) (Box, bool) {
+	x0 := max(a.X, b.X)
+	y0 := max(a.Y, b.Y)
+	x1 := min(a.X+a.W, b.X+b.W)
+	y1 := min(a.Y+a.H, b.Y+b.H)
+	if x1 <= x0 || y1 <= y0 {
+		return Box{}, false
+	}
+	return Box{X: x0, Y: y0, W: x1 - x0, H: y1 - y0}, true
+}
+
+// boxContainsBoxTol 判断外矩形在给定容差内是否完整包含内矩形
+// 入参: outer 外矩形, inner 内矩形, tol 浮点容差
+// 返回: bool 是否完整包含
+func boxContainsBoxTol(outer, inner Box, tol float64) bool {
+	return inner.X >= outer.X-tol &&
+		inner.Y >= outer.Y-tol &&
+		inner.X+inner.W <= outer.X+outer.W+tol &&
+		inner.Y+inner.H <= outer.Y+outer.H+tol
+}
+
+// pathControlBoundsFast 零分配计算路径控制点保守包围盒，遇椭圆弧返回false避免跳过必要裁剪
+// 入参: path 几何路径
+// 返回: Box 保守轴对齐包围盒, bool 是否成功计算
+func pathControlBoundsFast(path GeometryPath) (Box, bool) {
+	if len(path) == 0 {
+		return Box{}, true
+	}
+	hasPoint := false
+	minX, minY, maxX, maxY := 0.0, 0.0, 0.0, 0.0
+	add := func(pt Point) {
+		if !hasPoint {
+			minX, maxX = pt.X, pt.X
+			minY, maxY = pt.Y, pt.Y
+			hasPoint = true
+			return
+		}
+		if pt.X < minX {
+			minX = pt.X
+		}
+		if pt.X > maxX {
+			maxX = pt.X
+		}
+		if pt.Y < minY {
+			minY = pt.Y
+		}
+		if pt.Y > maxY {
+			maxY = pt.Y
+		}
+	}
+	for _, seg := range path {
+		switch seg.Verb {
+		case GeometryMove, GeometryLine:
+			add(seg.End)
+		case GeometryQuad:
+			add(seg.Control1)
+			add(seg.End)
+		case GeometryCubic:
+			add(seg.Control1)
+			add(seg.Control2)
+			add(seg.End)
+		case GeometryClose:
+		default:
+			return Box{}, false
+		}
+	}
+	if !hasPoint {
+		return Box{}, true
+	}
+	return Box{X: minX, Y: minY, W: maxX - minX, H: maxY - minY}, true
 }
 
 // pageIncludesHidden 查询访问器是否需要分析隐藏内容，不改变渲染器配置
@@ -192,6 +286,147 @@ func readerMayHavePageStamps(reader *Reader, pageID string) bool {
 	return false
 }
 
+// readerPageAnnotationsMayHaveText 快速字节探针判定页面注释是否可能包含文本或复合图元，免去纯链接注释XML解码
+// 入参: ctx 取消Context, r 文档阅读器, pageID 页面标识
+// 返回: bool 是否需要解码注释XML以提取文本
+func readerPageAnnotationsMayHaveText(ctx context.Context, r *Reader, pageID string) bool {
+	if r == nil {
+		return false
+	}
+	resolvedID := r.resolveAnnotPageID(pageID)
+	if r.doc == nil && r.ofd == nil && r.pageAnnotFiles == nil {
+		return len(r.annots[resolvedID]) > 0
+	}
+	if r.pageAnnotsLoaded != nil && (r.pageAnnotsLoaded[resolvedID] || r.pageAnnotsLoaded[pageID]) {
+		return len(r.annots[resolvedID]) > 0
+	}
+	paths := r.pageAnnotFiles[resolvedID]
+	if len(paths) == 0 {
+		return len(r.annots[resolvedID]) > 0
+	}
+	for _, annotPath := range paths {
+		raw, release, err := r.readFileViewPooledContext(ctx, annotPath)
+		if err != nil {
+			return true
+		}
+		hasText := len(raw) >= 2 && (raw[0] == 0xFE && raw[1] == 0xFF || raw[0] == 0xFF && raw[1] == 0xFE || raw[0] == 0 || raw[1] == 0) ||
+			bytes.Contains(raw, []byte("<!ENTITY")) || bytes.Contains(raw, []byte("TextObject")) || bytes.Contains(raw, []byte("CompositeObject"))
+		release()
+		if hasText {
+			return true
+		}
+	}
+	return len(r.annots[resolvedID]) > 0
+}
+
+// pageBlockObjectCount 递归统计页块列表中的图形对象总数
+// 入参: blocks 页块列表
+// 返回: int 图形对象总数
+func pageBlockObjectCount(blocks []PageBlock) int {
+	count := 0
+	for _, block := range blocks {
+		if len(block.Objects) != 0 {
+			count += len(block.Objects)
+			continue
+		}
+		count += len(block.TextObject) + len(block.PathObject) + len(block.ImageObject) + len(block.CompositeObject) + pageBlockObjectCount(block.PageBlock)
+	}
+	return count
+}
+
+// isPointerImage 判断图像实现是否为可安全按身份比较的指针类型
+// 入参: img 图像对象
+// 返回: bool 是否为指针图像
+func isPointerImage(img image.Image) bool {
+	switch img.(type) {
+	case nil:
+		return false
+	case *image.RGBA, *image.NRGBA, *image.YCbCr, *image.Gray, *image.Paletted, *image.NRGBA64, *image.RGBA64, *image.CMYK, *image.Alpha, *EncodedImage, *jbig2.PackedBitmap:
+		return true
+	default:
+		return reflect.ValueOf(img).Kind() == reflect.Pointer
+	}
+}
+
+// cachedTransparentEdge 按源图像指针在单页内缓存透明补边结果，避免重复全图扫描
+// 入参: ctx 取消Context, cache 页内补边缓存指针, img 源图像
+// 返回: image.Image 补边后图像, int 补边像素数, error 解码或取消错误
+func cachedTransparentEdge(ctx context.Context, cache *map[image.Image]transparentEdgeResult, img image.Image) (image.Image, int, error) {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+	}
+	cacheable := cache != nil && isPointerImage(img)
+	if cacheable && *cache != nil {
+		if entry, ok := (*cache)[img]; ok {
+			return entry.img, entry.pad, nil
+		}
+	}
+	unwrapped := unwrapEncodedImage(img)
+	padded, pad, err := baseimage.WithTransparentEdge(ctx, unwrapped)
+	if err != nil {
+		return nil, 0, err
+	}
+	if padded == unwrapped {
+		padded = img
+	} else {
+		padded = wrapEncodedImage(padded)
+	}
+	if cacheable {
+		if *cache == nil {
+			*cache = make(map[image.Image]transparentEdgeResult)
+		}
+		(*cache)[img] = transparentEdgeResult{img: padded, pad: pad}
+	}
+	return padded, pad, nil
+}
+
+// clipEmpty 判断当前渲染状态是否已被完全裁剪为空
+// 返回: bool 是否空裁剪
+func (s RenderState) clipEmpty() bool {
+	if s.Clip != nil {
+		return len(*s.Clip) == 0
+	}
+	return s.HasClipRect && (s.ClipRect.W <= 0 || s.ClipRect.H <= 0)
+}
+
+// hasAnyClip 判断当前渲染状态是否携带路径裁剪或轴对齐矩形裁剪
+// 返回: bool 是否存在裁剪
+func (s RenderState) hasAnyClip() bool {
+	return s.Clip != nil || s.HasClipRect
+}
+
+// materializeClip 按需将轴对齐矩形裁剪物化为路径指针，已有路径裁剪时零分配直通返回
+// 返回: *GeometryPath 页面坐标裁剪路径
+func (s RenderState) materializeClip() *GeometryPath {
+	if s.Clip != nil {
+		return s.Clip
+	}
+	if !s.HasClipRect {
+		return nil
+	}
+	if s.ClipRect.W <= 0 || s.ClipRect.H <= 0 {
+		return new(GeometryPath)
+	}
+	rect := geometryRectangle(s.ClipRect)
+	return &rect
+}
+
+// isDefaultGeometry 判断渲染器当前是否使用内置默认几何后端
+// 返回: bool 是否为内置默认几何后端
+func (r *Renderer) isDefaultGeometry() bool {
+	if r == nil {
+		return false
+	}
+	switch r.backends.Geometry.(type) {
+	case DefaultBackend, *DefaultBackend:
+		return true
+	default:
+		return false
+	}
+}
+
 // WalkPage 按模板、图层、注解和印章顺序访问页面，不依赖任何绘图库
 // 页面背景由调用方处理，文字裁剪可通过几何后端加载字体，图片由访问器按需加载
 // 注释与印章按当前页惰性加载，不触发整份文档全量解析
@@ -227,9 +462,6 @@ func (r *Renderer) WalkPageContext(ctx context.Context, page *PageContent, visit
 		defer func() { r.transparentEdges = nil }()
 	}
 	defer r.bindPageResources(page)()
-	if r.decodeImages && !r.textOnly {
-		prefetchPageEncodedImages(ctx, r, page)
-	}
 	var pageOrigin *Matrix
 	var offsetX, offsetY float64
 	if box, err := r.PageBoxContext(ctx, page); err == nil {
@@ -266,7 +498,7 @@ func (r *Renderer) WalkPageContext(ctx context.Context, page *PageContent, visit
 				if template == nil {
 					continue
 				}
-				if err := r.walkTemplatePage(template, offsetX, offsetY, pageOrigin, visitor); err != nil {
+				if err := r.walkTemplatePage(ref.TemplateID, template, offsetX, offsetY, pageOrigin, visitor); err != nil {
 					return err
 				}
 			}
@@ -281,7 +513,7 @@ func (r *Renderer) WalkPageContext(ctx context.Context, page *PageContent, visit
 				return err
 			}
 		}
-		if readerMayHavePageAnnotations(r.reader, page.ID) {
+		if readerMayHavePageAnnotations(r.reader, page.ID) && (!r.textOnly || readerPageAnnotationsMayHaveText(ctx, r.reader, page.ID)) {
 			annotations, err := r.reader.pageAnnotationsContext(ctx, page.ID)
 			if err != nil {
 				return err
@@ -314,7 +546,7 @@ func (r *Renderer) WalkPageContext(ctx context.Context, page *PageContent, visit
 	if r.printing && (r.printContents == "annotations" || r.printContents == "forms") {
 		return nil
 	}
-	if r.reader != nil {
+	if !r.textOnly && r.reader != nil {
 		if err := r.reader.ensureSignatureIndexContext(ctx); err != nil {
 			return err
 		}
@@ -361,27 +593,72 @@ func (r *Renderer) WalkObjectContext(ctx context.Context, object *GraphicObject,
 }
 
 // walkTemplatePage 访问模板页并在访问器支持时复用其缓存或表单输出
-// 入参: template 模板页内容, offsetX 页面视口横偏移, offsetY 页面视口纵偏移, pageOrigin 页面原点变换, visitor 页面访问器
+// 入参: templateID 模板标识, template 模板页内容, offsetX 页面视口横偏移, offsetY 页面视口纵偏移, pageOrigin 页面原点变换, visitor 页面访问器
 // 返回: error 遍历或访问器错误
-func (r *Renderer) walkTemplatePage(template *PageContent, offsetX, offsetY float64, pageOrigin *Matrix, visitor PageVisitor) error {
-	if suppressor, ok := visitor.(pageWalkObjectSuppressor); ok {
-		suppressor.beginSuppressObjects()
-		defer suppressor.endSuppressObjects()
+func (r *Renderer) walkTemplatePage(templateID string, template *PageContent, offsetX, offsetY float64, pageOrigin *Matrix, visitor PageVisitor) error {
+	grouped := false
+	if group, ok := visitor.(pageWalkTemplateGroup); ok && !r.renderingTemplate && group.beginTemplateObjects(templateID) {
+		grouped = true
+		defer group.endTemplateObjects()
 	}
-	if hook, ok := visitor.(pageWalkTemplateRenderer); ok {
-		handled, err := hook.renderTemplatePage(template, offsetX, offsetY, pageOrigin)
-		if handled || err != nil {
-			return err
+	if !grouped {
+		if suppressor, ok := visitor.(pageWalkObjectSuppressor); ok {
+			suppressor.beginSuppressObjects()
+			defer suppressor.endSuppressObjects()
 		}
 	}
-	restoreTpl := r.bindParsedResources(template.pageResources)
-	defer restoreTpl()
-	for templateOrder := range 3 {
-		if err := r.walkLayers(template.Content.Layer, templateOrder, pageOrigin, visitor); err != nil {
-			return err
+	if len(template.Template) == 0 {
+		if hook, ok := visitor.(pageWalkTemplateRenderer); ok {
+			handled, err := hook.renderTemplatePage(template, offsetX, offsetY, pageOrigin)
+			if handled || err != nil {
+				return err
+			}
 		}
 	}
-	return nil
+	prevTpl := r.renderingTemplate
+	r.renderingTemplate = true
+	defer func() { r.renderingTemplate = prevTpl }()
+	var walkTree func(tplID string, tpl *PageContent, seen map[string]bool) error
+	walkTree = func(tplID string, tpl *PageContent, seen map[string]bool) error {
+		restoreTpl := r.bindParsedResources(tpl.pageResources)
+		defer restoreTpl()
+		for templateOrder := range 3 {
+			if r.reader != nil && r.reader.doc != nil && len(tpl.Template) > 0 {
+				if seen == nil {
+					seen = map[string]bool{templateStateKey(tplID): true}
+				}
+				for _, ref := range tpl.Template {
+					if r.templateOrder(ref) != templateOrder {
+						continue
+					}
+					subKey := templateStateKey(ref.TemplateID)
+					if subKey == "" || seen[subKey] {
+						continue
+					}
+					subTpl := r.loadTemplate(ref.TemplateID)
+					if subTpl == nil {
+						if r.pageContext != nil {
+							if err := r.pageContext.Err(); err != nil {
+								return err
+							}
+						}
+						continue
+					}
+					seen[subKey] = true
+					err := walkTree(ref.TemplateID, subTpl, seen)
+					delete(seen, subKey)
+					if err != nil {
+						return err
+					}
+				}
+			}
+			if err := r.walkLayers(tpl.Content.Layer, templateOrder, pageOrigin, visitor); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return walkTree(templateID, template, nil)
 }
 
 // walkAnnotation 访问独立注解外观并保持分组、定位与外观边界裁剪
@@ -403,15 +680,19 @@ func (r *Renderer) walkPageAnnotation(annotation Annotation, offsetX, offsetY fl
 	}
 	box, boxErr := ParseBox(annotation.Appearance.Boundary)
 	matrix := TranslationMatrix(box.X+offsetX, box.Y+offsetY)
-	var clip *GeometryPath
+	state := RenderState{Parent: &matrix, BoundaryInCTM: true, Hidden: annotation.Visible != nil && !*annotation.Visible}
 	if !pageSkipsClips(visitor) && strings.TrimSpace(annotation.Appearance.Boundary) != "" && boxErr == nil && box.W > 0 && box.H > 0 {
-		var err error
-		clip, err = r.geometryExtentClip(box.W, box.H, matrix, nil)
-		if err != nil {
-			return err
+		if visitorSupportsClipRect(visitor) && r.isDefaultGeometry() {
+			state.ClipRect = axisAlignedExtentBox(box.W, box.H, matrix)
+			state.HasClipRect = true
+		} else {
+			var err error
+			state.Clip, err = r.geometryExtentClip(box.W, box.H, matrix, nil)
+			if err != nil {
+				return err
+			}
 		}
 	}
-	state := RenderState{Parent: &matrix, BoundaryInCTM: true, Hidden: annotation.Visible != nil && !*annotation.Visible, Clip: clip}
 	for object := range annotation.Appearance.objects() {
 		if err := r.walkObject(object, state, visitor, nil); err != nil {
 			return err
@@ -425,6 +706,11 @@ func (r *Renderer) walkPageAnnotation(annotation Annotation, offsetX, offsetY fl
 // 返回: error 遍历或访问器错误
 func (r *Renderer) walkLayers(layers []Layer, order int, pageOrigin *Matrix, visitor PageVisitor) error {
 	for _, layer := range layers {
+		if r.pageContext != nil {
+			if err := r.pageContext.Err(); err != nil {
+				return err
+			}
+		}
 		if layerOrder(layer.Type) != order {
 			continue
 		}
@@ -437,23 +723,23 @@ func (r *Renderer) walkLayers(layers []Layer, order int, pageOrigin *Matrix, vis
 			}
 			continue
 		}
-		for _, object := range layer.TextObject {
-			if err := r.walkObject(&GraphicObject{Type: "TextObject", TextObject: object}, state, visitor, nil); err != nil {
+		for i := range layer.TextObject {
+			if err := r.walkObject(&GraphicObject{Type: "TextObject", TextObject: &layer.TextObject[i]}, state, visitor, nil); err != nil {
 				return err
 			}
 		}
-		for _, object := range layer.PathObject {
-			if err := r.walkObject(&GraphicObject{Type: "PathObject", PathObject: object}, state, visitor, nil); err != nil {
+		for i := range layer.PathObject {
+			if err := r.walkObject(&GraphicObject{Type: "PathObject", PathObject: &layer.PathObject[i]}, state, visitor, nil); err != nil {
 				return err
 			}
 		}
-		for _, object := range layer.ImageObject {
-			if err := r.walkObject(&GraphicObject{Type: "ImageObject", ImageObject: object}, state, visitor, nil); err != nil {
+		for i := range layer.ImageObject {
+			if err := r.walkObject(&GraphicObject{Type: "ImageObject", ImageObject: &layer.ImageObject[i]}, state, visitor, nil); err != nil {
 				return err
 			}
 		}
-		for _, object := range layer.CompositeObject {
-			if err := r.walkObject(&GraphicObject{Type: "CompositeObject", CompositeObject: object}, state, visitor, nil); err != nil {
+		for i := range layer.CompositeObject {
+			if err := r.walkObject(&GraphicObject{Type: "CompositeObject", CompositeObject: &layer.CompositeObject[i]}, state, visitor, nil); err != nil {
 				return err
 			}
 		}
@@ -471,21 +757,6 @@ func (r *Renderer) walkLayers(layers []Layer, order int, pageOrigin *Matrix, vis
 	return nil
 }
 
-// pageBlockObjectCount 递归统计页块列表中的图形对象总数
-// 入参: blocks 页块列表
-// 返回: int 图形对象总数
-func pageBlockObjectCount(blocks []PageBlock) int {
-	count := 0
-	for _, block := range blocks {
-		if len(block.Objects) != 0 {
-			count += len(block.Objects)
-			continue
-		}
-		count += len(block.TextObject) + len(block.PathObject) + len(block.ImageObject) + len(block.CompositeObject) + pageBlockObjectCount(block.PageBlock)
-	}
-	return count
-}
-
 // walkObject 访问对象并传递当前资源引用链
 // 入参: object 源对象, state 继承状态, visitor 页面访问器, references 当前资源引用链
 // 返回: error 遍历或访问器错误
@@ -497,6 +768,8 @@ func (r *Renderer) walkObject(object *GraphicObject, state RenderState, visitor 
 	}
 	if pageSkipsClips(visitor) {
 		state.Clip = nil
+		state.ClipRect = Box{}
+		state.HasClipRect = false
 	}
 	switch object.Type {
 	case "TextObject":
@@ -508,7 +781,7 @@ func (r *Renderer) walkObject(object *GraphicObject, state RenderState, visitor 
 		state.Hidden = state.Hidden || object.PathObject.Visible != nil && !*object.PathObject.Visible
 		if !state.Hidden && r.stampBgPending {
 			r.stampBgPending = false
-			if r.isStampWhiteBackgroundRect(object.PathObject, state) {
+			if r.isStampWhiteBackgroundRect(*object.PathObject, state) {
 				return nil
 			}
 		}
@@ -521,7 +794,7 @@ func (r *Renderer) walkObject(object *GraphicObject, state RenderState, visitor 
 		if groups, ok := visitor.(PageGroups); ok && groups.BeginObject(object) {
 			defer groups.EndObject()
 		}
-		return r.walkComposite(object.CompositeObject, state, visitor, references)
+		return r.walkComposite(*object.CompositeObject, state, visitor, references)
 	default:
 		return fmt.Errorf("unsupported graphic object %q", object.Type)
 	}
@@ -535,7 +808,7 @@ func (r *Renderer) walkObject(object *GraphicObject, state RenderState, visitor 
 // 入参: obj 路径对象, state 继承状态
 // 返回: bool 是否应跳过该白色背景矩形
 func (r *Renderer) isStampWhiteBackgroundRect(obj PathObject, state RenderState) bool {
-	if !rasterPositive(r.stampBox.W) || !rasterPositive(r.stampBox.H) || obj.Clips != nil || state.Clip != nil {
+	if !rasterPositive(r.stampBox.W) || !rasterPositive(r.stampBox.H) || obj.Clips != nil || state.hasAnyClip() {
 		return false
 	}
 	shouldFill := obj.Fill != nil && *obj.Fill
@@ -616,13 +889,15 @@ func (r *Renderer) walkComposite(object CompositeObject, state RenderState, visi
 		boundary = state.Parent.Multiply(boundary)
 	}
 	matrix := boundary.Multiply(NewMatrix(object.CTM))
+	useClipRect := visitorSupportsClipRect(visitor) && r.isDefaultGeometry()
 	if pageSkipsClips(visitor) {
 		state.Clip = nil
+		state.ClipRect = Box{}
+		state.HasClipRect = false
 	} else {
 		var err error
 		if object.Boundary != "" {
-			state.Clip, err = r.geometryExtentClip(box.W, box.H, boundary, state.Clip)
-			if err != nil {
+			if err = r.intersectExtentClipState(&state, box.W, box.H, boundary, useClipRect); err != nil {
 				return err
 			}
 		}
@@ -635,7 +910,10 @@ func (r *Renderer) walkComposite(object CompositeObject, state RenderState, visi
 			if err != nil {
 				return err
 			}
-			state.Clip, err = geometry.Clip(r, clips, clipMatrix, state.Clip)
+			parentClip := state.materializeClip()
+			state.ClipRect = Box{}
+			state.HasClipRect = false
+			state.Clip, err = geometry.Clip(r, clips, clipMatrix, parentClip)
 			if err != nil {
 				return err
 			}
@@ -644,7 +922,13 @@ func (r *Renderer) walkComposite(object CompositeObject, state RenderState, visi
 	state.Defaults = r.compositeObjectDefaults(object, state.Defaults)
 	state.Parent = &matrix
 	if composites, ok := visitor.(PageComposites); ok {
-		if err := composites.VisitComposite(&object, state); err != nil {
+		visitState := state
+		if visitState.HasClipRect && !useClipRect {
+			visitState.Clip = visitState.materializeClip()
+			visitState.HasClipRect = false
+			visitState.ClipRect = Box{}
+		}
+		if err := composites.VisitComposite(&object, visitState); err != nil {
 			return err
 		}
 	}
@@ -661,17 +945,17 @@ func (r *Renderer) walkComposite(object CompositeObject, state RenderState, visi
 	}
 	if r.pageText == nil && !r.textOnly && !state.Hidden && state.Defaults == nil {
 		if hook, ok := visitor.(pageWalkCompositeFormRenderer); ok && ref.Width > 0 && ref.Height > 0 {
-			handled, err := hook.renderCompositeForm(ref, object, matrix, state.Clip, references)
+			handled, err := hook.renderCompositeForm(ref, object, matrix, state.materializeClip(), references)
 			if handled || err != nil {
 				return err
 			}
 		}
 	}
 	if !pageSkipsClips(visitor) {
-		var err error
-		state.Clip, err = r.compositeExtentClip(*ref, matrix, state.Clip)
-		if err != nil {
-			return err
+		if ref.extentSet || ref.Width != 0 || ref.Height != 0 {
+			if err := r.intersectExtentClipState(&state, ref.Width, ref.Height, matrix, useClipRect); err != nil {
+				return err
+			}
 		}
 	}
 	useGroup := false
@@ -745,6 +1029,44 @@ func (r *Renderer) compositeExtentClip(object CompositeGraphicUnit, matrix Matri
 	return r.geometryExtentClip(object.Width, object.Height, matrix, parent)
 }
 
+// intersectExtentClipState 在支持ClipRect且轴对齐无复杂父裁剪时直接4浮点求交，否则回退路径裁剪
+// 入参: state 渲染状态指针, width 宽度, height 高度, matrix 到页面矩阵, useClipRect 是否启用值矩形快轨
+// 返回: error 尺寸或几何错误
+func (r *Renderer) intersectExtentClipState(state *RenderState, width, height float64, matrix Matrix, useClipRect bool) error {
+	if !finite(width) || !finite(height) || width < 0 || height < 0 {
+		return fmt.Errorf("invalid clipping dimensions")
+	}
+	if useClipRect && state.Clip == nil && matrix.b == 0 && matrix.c == 0 && finite(matrix.a) && finite(matrix.d) && finite(matrix.e) && finite(matrix.f) {
+		if width == 0 || height == 0 || matrix.a == 0 || matrix.d == 0 {
+			state.ClipRect = Box{}
+			state.HasClipRect = true
+			return nil
+		}
+		rect := axisAlignedExtentBox(width, height, matrix)
+		if state.HasClipRect {
+			inter, ok := intersectBox(state.ClipRect, rect)
+			if !ok {
+				state.ClipRect = Box{}
+				return nil
+			}
+			state.ClipRect = inter
+			return nil
+		}
+		state.ClipRect = rect
+		state.HasClipRect = true
+		return nil
+	}
+	parent := state.materializeClip()
+	state.ClipRect = Box{}
+	state.HasClipRect = false
+	clip, err := r.geometryExtentClip(width, height, matrix, parent)
+	if err != nil {
+		return err
+	}
+	state.Clip = clip
+	return nil
+}
+
 // geometryExtentClip 按给定坐标系限制宽高并与父裁剪求交
 // 入参: width 宽度, height 高度, matrix 到页面矩阵, parent 父裁剪
 // 返回: *GeometryPath 页面裁剪, error 尺寸或几何错误
@@ -754,6 +1076,36 @@ func (r *Renderer) geometryExtentClip(width, height float64, matrix Matrix, pare
 	}
 	if width == 0 || height == 0 {
 		return new(GeometryPath), nil
+	}
+	if r.isDefaultGeometry() && matrix.b == 0 && matrix.c == 0 && finite(matrix.a) && finite(matrix.d) && finite(matrix.e) && finite(matrix.f) {
+		if matrix.a == 0 || matrix.d == 0 {
+			return new(GeometryPath), nil
+		}
+		rect := axisAlignedExtentBox(width, height, matrix)
+		if parent == nil {
+			clip := geometryRectangle(rect)
+			return &clip, nil
+		}
+		if len(*parent) == 0 {
+			return new(GeometryPath), nil
+		}
+		if parentRect, ok := geometryRectangleBounds(*parent); ok {
+			inter, hit := intersectBox(parentRect, rect)
+			if !hit {
+				return new(GeometryPath), nil
+			}
+			clip := geometryRectangle(inter)
+			return &clip, nil
+		}
+		geometry, err := r.Geometry()
+		if err != nil {
+			return nil, err
+		}
+		clip, err := clipGeometry(geometry, geometryRectangle(rect), parent)
+		if err != nil {
+			return nil, err
+		}
+		return &clip, nil
 	}
 	geometry, err := r.Geometry()
 	if err != nil {
@@ -770,204 +1122,4 @@ func (r *Renderer) geometryExtentClip(width, height float64, matrix Matrix, pare
 		}
 	}
 	return &clip, nil
-}
-
-// isPointerImage 判断图像实现是否为可安全按身份比较的指针类型
-// 入参: img 图像对象
-// 返回: bool 是否为指针图像
-func isPointerImage(img image.Image) bool {
-	switch img.(type) {
-	case nil:
-		return false
-	case *image.RGBA, *image.NRGBA, *image.YCbCr, *image.Gray, *image.Paletted, *image.NRGBA64, *image.RGBA64, *image.CMYK, *image.Alpha, *EncodedImage:
-		return true
-	default:
-		return reflect.ValueOf(img).Kind() == reflect.Pointer
-	}
-}
-
-// cachedTransparentEdge 按源图像指针在单页内缓存透明补边结果，避免重复全图扫描
-// 入参: ctx 取消Context, cache 页内补边缓存指针, img 源图像
-// 返回: image.Image 补边后图像, int 补边像素数, error 解码或取消错误
-func cachedTransparentEdge(ctx context.Context, cache *map[image.Image]transparentEdgeResult, img image.Image) (image.Image, int, error) {
-	cacheable := cache != nil && isPointerImage(img)
-	if cacheable && *cache != nil {
-		if entry, ok := (*cache)[img]; ok {
-			return entry.img, entry.pad, nil
-		}
-	}
-	unwrapped := unwrapEncodedImage(img)
-	padded, pad, err := baseimage.WithTransparentEdge(ctx, unwrapped)
-	if err != nil {
-		return nil, 0, err
-	}
-	if padded == unwrapped {
-		padded = img
-	} else {
-		padded = wrapEncodedImage(padded)
-	}
-	if cacheable {
-		if *cache == nil {
-			*cache = make(map[image.Image]transparentEdgeResult)
-		}
-		(*cache)[img] = transparentEdgeResult{img: padded, pad: pad}
-	}
-	return padded, pad, nil
-}
-
-// prefetchPageEncodedImages 在页面光栅编译前去重并并发预解码惰性编码图像及透明补边结果
-// 入参: ctx 取消Context, r 渲染器, page 页面内容
-func prefetchPageEncodedImages(ctx context.Context, r *Renderer, page *PageContent) {
-	if r == nil || r.reader == nil || page == nil || !r.decodeImages || r.textOnly {
-		return
-	}
-	pf, ok := ctx.Value(pageImagePrefetchKey{}).(*pageImagePrefetch)
-	if !ok || pf == nil || pf.ready {
-		return
-	}
-	pf.ready = true
-	type prefetchItem struct {
-		path   string
-		enc    *baseimage.EncodedImage
-		source image.Image
-		padded image.Image
-		pad    int
-		hasEdg bool
-	}
-	var pending []prefetchItem
-	pathCount := make(map[string]int)
-	hasReused := false
-	inStack := make(map[string]bool)
-	addResource := func(id string) {
-		if id == "" {
-			return
-		}
-		resolved, ok := r.reader.resolveResPathScoped(r.pageResources, id)
-		if !ok {
-			return
-		}
-		cleanPath := cleanPackagePath(r.reader.ResPath(resolved))
-		pathCount[cleanPath]++
-		if pathCount[cleanPath] > 1 {
-			hasReused = true
-			return
-		}
-		if len(pending) >= 64 {
-			return
-		}
-		img, err := r.ImageResource(id)
-		if err != nil {
-			return
-		}
-		if enc, ok := unwrapEncodedImage(img).(*baseimage.EncodedImage); ok {
-			pending = append(pending, prefetchItem{path: cleanPath, enc: enc})
-		}
-	}
-	var walkSeq func(seq func(func(GraphicObject) bool))
-	walkSeq = func(seq func(func(GraphicObject) bool)) {
-		for obj := range seq {
-			switch obj.Type {
-			case "ImageObject":
-				imgObj := obj.ImageObject
-				if imgObj.Visible != nil && !*imgObj.Visible || imgObj.ImageMask != "" {
-					continue
-				}
-				primary := imgObj.ResourceID
-				if imgObj.Substitution != "" && !sameResourceID(imgObj.Substitution, imgObj.ResourceID) && (r.printing || r.dpi >= 300) {
-					primary = imgObj.Substitution
-				}
-				addResource(primary)
-			case "CompositeObject":
-				id := obj.CompositeObject.ResourceID
-				if id == "" || inStack[id] {
-					continue
-				}
-				inStack[id] = true
-				if unit := r.compositeDefinition(id); unit != nil {
-					walkSeq(unit.objects())
-				}
-				delete(inStack, id)
-			}
-		}
-	}
-	for i := range page.Content.Layer {
-		walkSeq(func(yield func(GraphicObject) bool) {
-			for _, obj := range page.Content.Layer[i].Objects {
-				if !yield(obj) {
-					return
-				}
-			}
-		})
-	}
-	if r.reader.doc != nil {
-		for _, ref := range page.Template {
-			if tpl := r.loadTemplate(ref.TemplateID); tpl != nil {
-				restoreTpl := r.bindParsedResources(tpl.pageResources)
-				for i := range tpl.Content.Layer {
-					walkSeq(func(yield func(GraphicObject) bool) {
-						for _, obj := range tpl.Content.Layer[i].Objects {
-							if !yield(obj) {
-								return
-							}
-						}
-					})
-				}
-				restoreTpl()
-			}
-		}
-	}
-	if len(pending) == 0 || (len(pending) == 1 && !hasReused) {
-		return
-	}
-	decodeOne := func(idx int) {
-		if ctx.Err() != nil {
-			return
-		}
-		decoded, err := pending[idx].enc.ImageContext(ctx)
-		if err != nil || decoded == nil {
-			return
-		}
-		pending[idx].source = decoded
-		padded, pad, err := baseimage.WithTransparentEdge(ctx, decoded)
-		if err != nil {
-			return
-		}
-		pending[idx].hasEdg = true
-		if padded == decoded {
-			pending[idx].padded, pending[idx].pad = decoded, 0
-		} else {
-			pending[idx].padded, pending[idx].pad = wrapEncodedImage(padded), pad
-		}
-	}
-	workers := min(runtime.GOMAXPROCS(0), 8, len(pending))
-	if workers <= 1 {
-		for i := range pending {
-			decodeOne(i)
-		}
-	} else {
-		jobs := make(chan int, len(pending))
-		for i := range pending {
-			jobs <- i
-		}
-		close(jobs)
-		var wg sync.WaitGroup
-		for range workers {
-			wg.Go(func() {
-				for idx := range jobs {
-					decodeOne(idx)
-				}
-			})
-		}
-		wg.Wait()
-	}
-	pf.byPath = make(map[string]pagePrefetchedImage, len(pending))
-	for i := range pending {
-		item := pending[i]
-		if item.source != nil {
-			pf.byPath[item.path] = pagePrefetchedImage{raw: item.source}
-			if r.transparentEdges != nil && item.hasEdg && isPointerImage(item.source) {
-				r.transparentEdges[item.source] = transparentEdgeResult{img: item.padded, pad: item.pad}
-			}
-		}
-	}
 }

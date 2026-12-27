@@ -3,6 +3,7 @@ export class VirtualList {
 		this.container = container;
 		this.render = render;
 		this.rows = new Map();
+		this.rowHeight = 100;
 		this.content = document.createElement("div");
 		this.content.style.position = "relative";
 		this.observer = new ResizeObserver(() => {
@@ -25,7 +26,9 @@ export class VirtualList {
 			if (index < 0 || index >= this.view.items.length) return;
 			event.preventDefault();
 			this.update(index);
-			const next = this.rows.get(index).querySelectorAll("button:not(:disabled)");
+			const targetRow = this.rows.get(index);
+			if (!targetRow) return;
+			const next = targetRow.querySelectorAll("button:not(:disabled)");
 			next[event.shiftKey ? next.length - 1 : 0]?.focus();
 		});
 	}
@@ -52,7 +55,7 @@ export class VirtualList {
 	layout(start = 0) {
 		const view = this.view;
 		if (!start) this.offsets = [0];
-		for (let index = start; index < view.items.length; index++) this.offsets.push(this.offsets.at(-1) + (view.heights.get(view.items[index]) || 100));
+		for (let index = start; index < view.items.length; index++) this.offsets.push(this.offsets.at(-1) + (view.heights.get(view.items[index]) || this.rowHeight));
 		this.content.style.height = `${this.offsets.at(-1)}px`;
 		for (const [index, row] of this.rows) row.style.top = `${this.offsets[index]}px`;
 	}
@@ -74,7 +77,10 @@ export class VirtualList {
 		let changed = view.width !== width;
 		if (changed) { view.width = width; view.heights.clear(); }
 		for (const [index, row] of this.rows) {
-			const height = parseFloat(getComputedStyle(row).height), item = view.items[index];
+			const computed = parseFloat(getComputedStyle(row).height);
+			const measured = Number.isFinite(computed) && computed > 0 ? computed : row.getBoundingClientRect().height;
+			const height = Number.isFinite(measured) && measured > 0 ? measured : this.rowHeight;
+			const item = view.items[index];
 			if (view.heights.get(item) !== height) { view.heights.set(item, height); changed = true; }
 		}
 		if (changed) {
@@ -118,21 +124,18 @@ export class VirtualList {
 }
 
 export class DocumentDialogs {
-	constructor({ document: root = document, targets = [], titlebar = null } = {}) {
-		Object.assign(this, { document: root, targets, titlebar, owner: null, records: new Map(), tabs: new Map(), released: new WeakSet(), inert: new Map(), styles: new Map() });
-		this.backdrop = root.createElement("div");
-		this.backdrop.className = "document-dialog-backdrop";
-		this.backdrop.hidden = true;
-		Object.assign(this.backdrop.style, { position: "fixed", inset: "0", background: "var(--backdrop)", zIndex: "1000" });
-		root.body.append(this.backdrop);
+	constructor({ document: root = document, titlebar = null, onOpen = null } = {}) {
+		Object.assign(this, { document: root, titlebar, onOpen, owner: null, records: new Map(), tabs: new Map(), appStack: [], released: new WeakSet(), inert: new Map(), styles: new Map(), previousFocus: null });
+		this.backdrop = this.createBackdrop(1000, false);
+		this.appBackdrop = this.createBackdrop(2000, true);
+		root.body.append(this.backdrop, this.appBackdrop);
 		root.addEventListener("keydown", event => {
-			if (event.defaultPrevented || this.applicationOpen()) return;
-			const panel = this.current()?.stack.at(-1);
+			if (event.defaultPrevented) return;
+			const application = this.applicationOpen();
+			const panel = this.activePanel();
 			if (!panel) return;
 			if (event.key === "Tab" && !event.ctrlKey && !event.altKey && !event.metaKey) {
-				const selector = "button, input, select, textarea, a[href], [tabindex], [contenteditable=true]";
-				const elements = [this.titlebar, panel].filter(Boolean).flatMap(root => [...root.querySelectorAll(selector)])
-					.filter(node => node.tabIndex >= 0 && !node.disabled && !node.closest("[inert]") && node.getClientRects().length);
+				const elements = this.focusables(application ? [panel] : [this.titlebar, panel]);
 				const index = elements.indexOf(root.activeElement), direction = event.shiftKey ? -1 : 1;
 				const target = index < 0 ? event.shiftKey ? elements.at(-1) : elements[0] : elements[(index + direction + elements.length) % elements.length];
 				event.preventDefault();
@@ -141,53 +144,100 @@ export class DocumentDialogs {
 				return;
 			}
 			if (event.key !== "Escape") return;
+			if (root.querySelector?.(openDropdownSelector)) return;
 			event.preventDefault();
 			event.stopPropagation();
 			this.cancel(panel);
 		}, true);
-		this.backdrop.addEventListener("pointerdown", event => {
-			event.preventDefault();
-			this.backdropTarget = this.current()?.stack.at(-1) || null;
-			if (!this.backdropTarget || !this.records.get(this.backdropTarget)?.backdropClose) this.focus();
-		});
-		this.backdrop.addEventListener("click", () => {
-			const top = this.current()?.stack.at(-1);
-			const target = this.backdropTarget;
-			this.backdropTarget = null;
-			if (top && top === target && this.records.get(top)?.backdropClose) this.cancel(top);
-		});
+		root.addEventListener("focusin", event => {
+			const panel = this.activePanel();
+			if (!panel) return;
+			const target = event.target;
+			if (!(target instanceof root.defaultView.Node)) return;
+			if (panel.contains(target) || (!this.applicationOpen() && this.titlebar?.contains(target))) return;
+			const element = target instanceof root.defaultView.Element ? target : target.parentElement;
+			if (element?.closest?.("[popover]")) return;
+			this.focus();
+		}, true);
 		root.defaultView.addEventListener("resize", () => this.paint());
+	}
+
+	createBackdrop(zIndex, application) {
+		const node = this.document.createElement("div");
+		node.className = "document-dialog-backdrop";
+		node.hidden = true;
+		Object.assign(node.style, { position: "fixed", inset: "0", background: "var(--backdrop)", zIndex: String(zIndex) });
+		let target = null;
+		const topPanel = () => application ? this.appStack.at(-1) || null : this.current()?.stack.at(-1) || null;
+		node.addEventListener("pointerdown", event => {
+			event.preventDefault();
+			target = topPanel();
+			if (!target || !this.records.get(target)?.backdropClose) this.focus();
+		});
+		node.addEventListener("click", () => {
+			const top = topPanel();
+			const pressed = target;
+			target = null;
+			if (top && top === pressed && this.records.get(top)?.backdropClose) this.cancel(top);
+		});
+		return node;
+	}
+
+	activePanel() {
+		return this.appStack.at(-1) || this.current()?.stack.at(-1) || null;
+	}
+
+	focusables(roots) {
+		const selector = "button, input, select, textarea, a[href], [tabindex], [contenteditable=true]";
+		return roots.filter(Boolean).flatMap(scope => [...scope.querySelectorAll(selector)])
+			.filter(node => node.tabIndex >= 0 && !node.disabled && !node.closest("[inert], [hidden]") && node.getClientRects().length);
+	}
+
+	dismissPopovers() {
+		for (const node of this.document.querySelectorAll?.(openDropdownSelector) || []) {
+			try { hideDropdown(node); } catch {}
+		}
+	}
+
+	rememberFocus() {
+		if (this.activePanel()) return;
+		const active = this.document.activeElement;
+		this.previousFocus = active && active !== this.document.body && active !== this.document.documentElement ? active : null;
+	}
+
+	restorePreviousFocus() {
+		if (this.activePanel()) return;
+		const saved = this.previousFocus;
+		this.previousFocus = null;
+		if (saved?.isConnected && typeof saved.focus === "function" && !saved.disabled && !saved.closest?.("[inert], [hidden]")) {
+			saved.focus({ preventScroll: true });
+		}
 	}
 
 	register(panel, { shared = true, persistent = false, backdropClose = false } = {}) {
 		if (this.records.has(panel)) return panel;
 		if (typeof panel.show !== "function") globalThis.ofdgoLegacy?.registerDialog(panel);
-		const record = { show: panel.show.bind(panel), showModal: panel.showModal.bind(panel), close: panel.close.bind(panel), owner: null, application: false, shared, backdropClose, clicks: new WeakMap(), initial: shared && !persistent ? this.snapshot(panel) : null };
+		if (!panel.hasAttribute("tabindex")) panel.tabIndex = -1;
+		const record = { show: panel.show.bind(panel), owner: null, application: false, shared, backdropClose, clicks: new WeakMap(), initial: shared && !persistent ? this.snapshot(panel) : null };
 		this.records.set(panel, record);
 		panel.showModal = panel.show = () => this.openFor(this.owner, panel);
 		panel.close = value => {
-			if (record.application) record.close(value);
+			if (record.application) this.closeApplication(panel, value);
 			else this.closeFor(this.owner, panel, value);
 		};
-		panel.requestClose = value => {
-			if (record.application) {
-				const event = new this.document.defaultView.Event("cancel", { cancelable: true });
-				if (panel.dispatchEvent(event)) record.close(value);
-			} else this.cancel(panel, value);
-		};
-		panel.addEventListener("close", () => {
-			if (record.application) { record.application = false; this.paint(); }
-		});
+		panel.requestClose = value => this.cancel(panel, value);
 		panel.addEventListener("click", event => { record.clicks.set(event, this.owner); }, true);
 		panel.addEventListener("click", event => {
 			if (!record.application && (record.clicks.get(event) !== this.owner || !this.current()?.stack.includes(panel))) event.preventDefault();
 		});
 		panel.addEventListener("submit", event => {
-			if (record.application || event.defaultPrevented) return;
+			if (event.defaultPrevented) return;
 			const method = event.submitter?.getAttribute("formmethod") || event.target.getAttribute("method");
 			if (method?.toLowerCase() !== "dialog") return;
 			event.preventDefault();
-			this.closeFor(this.owner, panel, event.submitter?.value || "");
+			const value = event.submitter?.value || "";
+			if (record.application) this.closeApplication(panel, value);
+			else this.closeFor(this.owner, panel, value);
 		});
 		return panel;
 	}
@@ -215,9 +265,12 @@ export class DocumentDialogs {
 		const entry = this.entry(tab, panel);
 		if (setup) entry.setup.push(setup);
 		const state = this.tabs.get(tab);
+		if (tab === this.owner) this.rememberFocus();
 		state.stack = state.stack.filter(value => value !== panel);
 		state.stack.push(panel);
 		if (tab !== this.owner) return panel;
+		this.dismissPopovers();
+		this.onOpen?.(panel);
 		this.unpaint();
 		this.records.get(panel).owner = tab;
 		this.prepare(entry, panel);
@@ -269,7 +322,8 @@ export class DocumentDialogs {
 		if (visible) {
 			this.paint();
 			panel.dispatchEvent(new this.document.defaultView.Event("close"));
-			this.focus();
+			if (this.activePanel()) this.focus();
+			else this.restorePreviousFocus();
 		}
 		resolve?.(result);
 	}
@@ -284,8 +338,12 @@ export class DocumentDialogs {
 	}
 
 	cancel(panel, value) {
+		if (!panel.open) return;
+		const record = this.records.get(panel);
 		const event = new this.document.defaultView.Event("cancel", { cancelable: true });
-		if (panel.dispatchEvent(event)) this.closeFor(this.owner, panel, value);
+		if (!panel.dispatchEvent(event)) return;
+		if (record?.application) this.closeApplication(panel, value);
+		else this.closeFor(this.owner, panel, value);
 	}
 
 	suspend(tab) {
@@ -330,7 +388,8 @@ export class DocumentDialogs {
 			if (!panel.open) this.records.get(panel).show();
 		}
 		this.paint();
-		this.focus(true);
+		if (this.activePanel()) this.focus(true);
+		else this.previousFocus = null;
 		return true;
 	}
 
@@ -361,17 +420,51 @@ export class DocumentDialogs {
 		this.register(panel);
 		if (allowStacked ? this.current()?.stack.includes(panel) : [...this.tabs.values()].some(state => state.stack.includes(panel))) throw new Error("Document dialog is already in use");
 		const record = this.records.get(panel);
+		this.rememberFocus();
+		this.dismissPopovers();
+		this.onOpen?.(panel);
+		this.unpaint();
 		record.application = true;
-		try { record.showModal(); }
-		catch (error) { record.application = false; throw error; }
+		this.appStack = this.appStack.filter(value => value !== panel);
+		this.appStack.push(panel);
+		if (!panel.open) record.show();
+		this.paint();
+		this.focus();
+	}
+
+	closeApplication(panel, value) {
+		const record = this.records.get(panel);
+		if (!record?.application) return;
+		this.unpaint();
+		if (value !== undefined) panel.returnValue = String(value);
+		record.application = false;
+		this.appStack = this.appStack.filter(item => item !== panel);
+		panel.removeAttribute("open");
+		this.paint();
+		panel.dispatchEvent(new this.document.defaultView.Event("close"));
+		if (this.activePanel()) this.focus();
+		else this.restorePreviousFocus();
 	}
 
 	applicationOpen() {
-		return [...this.records.values()].some(record => record.application);
+		return this.appStack.length > 0;
 	}
 
 	prepare(entry, panel) {
 		for (const setup of entry.setup.splice(0)) setup(panel);
+	}
+
+	refreshInitial(panel) {
+		const record = this.records.get(panel);
+		if (!record?.initial || record.application || panel.open || record.owner) return false;
+		const previous = record.initial;
+		const next = this.snapshot(panel);
+		record.initial = next;
+		for (const state of this.tabs.values()) {
+			const entry = state.entries.get(panel);
+			if (entry && entry.snapshot === previous) entry.snapshot = next;
+		}
+		return true;
 	}
 
 	snapshot(panel) {
@@ -422,43 +515,66 @@ export class DocumentDialogs {
 		this.styles.clear();
 	}
 
+	setInert(node) {
+		if (!node || this.inert.has(node)) return;
+		this.inert.set(node, node.inert);
+		node.inert = true;
+	}
+
+	positionPanel(panel, inset, zIndex) {
+		const values = { position: "fixed", inset: `${inset}px 0 0`, zIndex: String(zIndex), maxHeight: `calc(100dvh - ${inset + 24}px)`, "--dialog-inset": `${inset}px` };
+		const styles = new Map();
+		for (const [key, value] of Object.entries(values)) {
+			const name = key.replace(/[A-Z]/g, letter => `-${letter.toLowerCase()}`);
+			styles.set(name, [panel.style.getPropertyValue(name), panel.style.getPropertyPriority(name)]);
+			panel.style.setProperty(name, value);
+		}
+		this.styles.set(panel, styles);
+	}
+
 	paint() {
 		this.unpaint();
-		const stack = this.current()?.stack || [];
-		const top = stack.at(-1);
-		this.backdrop.hidden = !top;
-		if (!top) return;
+		const docStack = this.current()?.stack || [];
+		const appStack = this.appStack;
+		const hasDoc = docStack.length > 0;
+		const hasApp = appStack.length > 0;
+		this.backdrop.hidden = !hasDoc;
+		this.appBackdrop.hidden = !hasApp;
+		if (!hasDoc && !hasApp) return;
 		const inset = Math.max(0, this.titlebar?.getBoundingClientRect().bottom || 0);
-		this.backdrop.style.top = `${inset}px`;
-		this.backdrop.style.zIndex = String(1000 + (stack.length - 1) * 2);
-		const disable = node => {
-			if (!node || node === this.titlebar || node === this.backdrop || this.records.has(node)) return;
-			if (node.contains(this.titlebar) || [...this.records.keys()].some(panel => node.contains(panel))) {
-				for (const child of node.children) disable(child);
-				return;
+		if (hasDoc) {
+			this.backdrop.style.top = `${inset}px`;
+			this.backdrop.style.zIndex = String(1000 + (docStack.length - 1) * 2);
+			const docTop = docStack.at(-1);
+			for (const [index, panel] of docStack.entries()) {
+				if (hasApp || panel !== docTop) this.setInert(panel);
+				this.positionPanel(panel, inset, 1001 + index * 2);
 			}
-			if (!this.inert.has(node)) this.inert.set(node, node.inert);
-			node.inert = true;
-		};
-		for (const target of typeof this.targets === "function" ? this.targets() : this.targets) disable(target);
-		for (const [index, panel] of stack.entries()) {
-			if (panel !== top) { this.inert.set(panel, panel.inert); panel.inert = true; }
-			const values = { position: "fixed", inset: `${inset}px 0 0`, zIndex: String(1001 + index * 2), maxHeight: `calc(100dvh - ${inset + 24}px)`, "--dialog-inset": `${inset}px` };
-			const styles = new Map();
-			for (const [key, value] of Object.entries(values)) {
-				const name = key.replace(/[A-Z]/g, letter => `-${letter.toLowerCase()}`);
-				styles.set(name, [panel.style.getPropertyValue(name), panel.style.getPropertyPriority(name)]);
-				panel.style.setProperty(name, value);
+		}
+		if (hasApp) {
+			this.appBackdrop.style.top = `${inset}px`;
+			this.appBackdrop.style.zIndex = String(2000 + (appStack.length - 1) * 2);
+			if (this.titlebar) this.setInert(this.titlebar);
+			const appTop = appStack.at(-1);
+			for (const [index, panel] of appStack.entries()) {
+				if (panel !== appTop) this.setInert(panel);
+				this.positionPanel(panel, inset, 2001 + index * 2);
 			}
-			this.styles.set(panel, styles);
 		}
 	}
 
 	focus(restore = false) {
-		const panel = this.current()?.stack.at(-1);
-		if (!panel || this.applicationOpen()) return;
+		const application = this.applicationOpen();
+		const panel = this.activePanel();
+		if (!panel) return;
+		const candidates = this.focusables([panel]);
+		const preferred = candidates.find(node => node.hasAttribute("autofocus")) || candidates[0] || panel;
+		if (application) {
+			if (!panel.contains(this.document.activeElement)) preferred.focus({ preventScroll: true });
+			return;
+		}
 		const saved = restore ? this.current().entries.get(panel)?.snapshot?.focus || this.current().entries.get(panel)?.focus : null;
-		const target = saved?.isConnected && panel.contains(saved) ? saved : panel.querySelector("[autofocus], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]") || panel;
+		const target = saved?.isConnected && panel.contains(saved) && !saved.disabled && !saved.closest?.("[inert], [hidden]") && saved.getClientRects().length ? saved : preferred;
 		if (restore || !panel.contains(this.document.activeElement)) target.focus({ preventScroll: true });
 		const selection = restore && this.current().entries.get(panel)?.snapshot?.selection;
 		if (selection?.anchor?.isConnected && selection.focus?.isConnected) this.document.getSelection().setBaseAndExtent(selection.anchor, selection.start, selection.focus, selection.end);
@@ -468,7 +584,11 @@ export class DocumentDialogs {
 
 export class SelectPicker {
 	constructor(onOpen, beforeOpen = null) {
-		Object.assign(this, { onOpen, beforeOpen, select: null, options: [], active: -1, selected: -1, query: "", queryTime: 0, frame: 0, touchClick: false, openSeq: 0, opening: null });
+		Object.assign(this, { onOpen, beforeOpen, select: null, options: [], active: -1, activeOption: null, selected: -1, activeValue: "", query: "", queryTime: 0, touchClick: false, openSeq: 0, opening: null, resizeObserver: null, ancestorObserver: null });
+		this.handleScroll = event => {
+			if (this.select && !this.list.contains(event.target)) this.sync();
+		};
+		this.handleResize = () => this.sync();
 		this.list = document.createElement("div");
 		this.list.className = "dropdown-list";
 		this.list.setAttribute("popover", "manual");
@@ -488,7 +608,7 @@ export class SelectPicker {
 			if (event.pointerType !== "touch" || !select || select.matches(":disabled")) return;
 			event.preventDefault();
 			if (this.select === select) this.close();
-			else if (this.opening !== select) this.show(select);
+			else if (this.opening !== select) this.show(select, true);
 			this.touchClick = true;
 		}, true);
 		window.addEventListener("mousedown", event => {
@@ -500,16 +620,15 @@ export class SelectPicker {
 			event.preventDefault();
 			if (this.touchClick) { this.touchClick = false; return; }
 			if (this.select === select) this.close();
-			else if (this.opening !== select) this.show(select);
+			else if (this.opening !== select) this.show(select, true);
 		}, true);
 		window.addEventListener("keydown", event => this.keyDown(event), true);
 		window.addEventListener("focusin", event => {
 			if (this.select && event.target !== this.select && !this.list.contains(event.target)) this.close();
 		});
-		window.addEventListener("scroll", event => {
-			if (this.select && !this.list.contains(event.target)) this.position();
-		}, true);
-		window.addEventListener("resize", () => this.close());
+		window.addEventListener("focusout", event => {
+			if (event.target instanceof Element && event.target.dataset.dropdownPointer) delete event.target.dataset.dropdownPointer;
+		});
 		window.addEventListener("blur", () => this.close());
 		window.addEventListener("pagehide", () => this.close());
 		document.addEventListener("close", event => {
@@ -530,11 +649,15 @@ export class SelectPicker {
 		return select && !select.multiple && !(select.size > 1) ? select : null;
 	}
 
+	anchorFor(select) {
+		return select?.closest(".tool-split, .toolbar-select") || select;
+	}
+
 	canOpen(select) {
 		return Boolean(select && select.isConnected && !select.matches(":disabled") && !select.closest("[hidden], [inert], dialog:not([open])") && select.getClientRects().length);
 	}
 
-	show(select) {
+	show(select, pointer = false) {
 		if (!this.canOpen(select)) return;
 		if (this.opening === select) return;
 		this.close();
@@ -545,22 +668,30 @@ export class SelectPicker {
 			Promise.resolve(prepared).then(ok => {
 				if (this.openSeq !== seq || this.opening !== select) return;
 				this.opening = null;
-				if (ok !== false) this.open(select);
+				if (ok !== false) this.open(select, pointer);
 			}, () => {
 				if (this.openSeq === seq && this.opening === select) this.opening = null;
 			});
 			return;
 		}
 		if (prepared === false) return;
-		this.open(select);
+		this.open(select, pointer);
 	}
 
-	open(select) {
+	open(select, pointer = false) {
 		if (!this.canOpen(select)) return;
 		this.onOpen?.();
+		if (pointer) select.dataset.dropdownPointer = "true";
+		else delete select.dataset.dropdownPointer;
 		select.focus({ preventScroll: true });
-		if (!this.canOpen(select)) return;
+		if (!this.canOpen(select)) {
+			delete select.dataset.dropdownPointer;
+			return;
+		}
 		this.select = select;
+		select.dataset.dropdownOpen = "true";
+		const anchor = this.anchorFor(select);
+		this.list.classList.toggle("toolbar-dropdown", Boolean(anchor.closest(".toolbar, .editor-toolbar")));
 		(select.closest("dialog") || document.body).append(this.list);
 		this.render();
 		if (!this.select) return;
@@ -568,23 +699,43 @@ export class SelectPicker {
 		this.position();
 		if (!this.select) return;
 		this.activate(this.active);
-		this.observer = new MutationObserver(() => this.render());
+		this.observer = new MutationObserver(() => {
+			if (!this.select) return;
+			if (!this.canOpen(this.select)) { this.close(); return; }
+			this.render();
+		});
 		this.observer.observe(select, { subtree: true, childList: true, characterData: true, attributes: true });
-		this.watch();
+		this.ancestorObserver = new MutationObserver(() => this.sync());
+		for (let node = select.parentElement; node; node = node.parentElement) {
+			this.ancestorObserver.observe(node, { attributes: true, attributeFilter: ["hidden", "inert", "open", "disabled"], childList: node === select.parentElement });
+		}
+		this.resizeObserver = new ResizeObserver(() => this.sync());
+		this.resizeObserver.observe(anchor);
+		window.addEventListener("scroll", this.handleScroll, true);
+		window.addEventListener("resize", this.handleResize);
+		window.visualViewport?.addEventListener("resize", this.handleResize);
+		window.visualViewport?.addEventListener("scroll", this.handleResize);
 	}
 
 	render() {
 		const select = this.select;
 		if (!select) return;
-		const previous = this.options[this.active]?.option, changed = this.selected !== select.selectedIndex;
+		const previous = this.options[this.active]?.option;
+		const currentOption = select.selectedOptions[0];
+		const hiddenPlaceholder = Boolean(currentOption?.hidden || currentOption?.parentElement?.hidden);
+		const activeValue = hiddenPlaceholder ? (select.dataset.activeValue || "") : "";
+		const changed = this.selected !== select.selectedIndex || this.activeValue !== activeValue;
 		this.selected = select.selectedIndex;
+		this.activeValue = activeValue;
 		this.options = [...select.options].filter(option => !option.hidden && !option.parentElement.hidden).map(option => ({
-			option, disabled: option.disabled || option.parentElement.tagName === "OPTGROUP" && option.parentElement.disabled,
+			option, disabled: option.disabled || option.parentElement.tagName === "OPTGROUP" && option.parentElement.disabled, row: null,
 		}));
 		if (!this.options.length) { this.close(); return; }
+		this.activeOption = null;
 		this.list.replaceChildren();
 		let group = null;
-		for (const [index, { option, disabled }] of this.options.entries()) {
+		for (const [index, item] of this.options.entries()) {
+			const { option, disabled } = item;
 			if (option.parentElement.tagName === "OPTGROUP" && group !== option.parentElement) {
 				group = option.parentElement;
 				const heading = document.createElement("div");
@@ -596,37 +747,45 @@ export class SelectPicker {
 			row.className = "dropdown-option";
 			row.dataset.index = String(index);
 			row.dataset.disabled = String(disabled);
+			row.dataset.selected = "false";
 			const label = document.createElement("span");
 			label.textContent = option.label;
 			row.append(label);
 			row.title = option.title;
+			item.row = row;
 			this.list.append(row);
 		}
-		const selected = this.options.findIndex(({ option, disabled }) => !disabled && option === (changed ? select.selectedOptions[0] : previous));
-		this.activate(selected < 0 ? this.options.findIndex(({ disabled }) => !disabled) : selected);
+		const targetOption = changed
+			? (hiddenPlaceholder
+				? (activeValue ? this.options.find(({ option, disabled }) => !disabled && option.value === activeValue)?.option || null : null)
+				: currentOption)
+			: previous;
+		const selected = targetOption ? this.options.findIndex(({ option, disabled }) => !disabled && option === targetOption) : -1;
+		const fallback = hiddenPlaceholder ? -1 : this.options.findIndex(({ disabled }) => !disabled);
+		this.activate(selected < 0 ? fallback : selected);
 		if (dropdownIsOpen(this.list)) this.position();
 	}
 
-	watch() {
+	sync() {
 		const select = this.select;
 		if (!select) return;
-		if (!select.isConnected || select.matches(":disabled") || !select.getClientRects().length || select.closest("[hidden], [inert], dialog:not([open])")) {
-			this.close();
-			return;
-		}
+		if (!this.canOpen(select)) { this.close(); return; }
 		if (this.selected !== select.selectedIndex) this.render();
-		if (this.select) this.frame = requestAnimationFrame(() => this.watch());
+		else this.position();
 	}
 
 	position() {
-		if (this.select && !positionDropdown(this.list, this.select, true)) this.close();
+		if (this.select && !positionDropdown(this.list, this.anchorFor(this.select), true)) this.close();
 	}
 
 	activate(index) {
 		this.active = index;
-		for (const row of this.list.querySelectorAll(".dropdown-option")) {
-			row.dataset.selected = String(Number(row.dataset.index) === index);
-			if (row.dataset.selected === "true" && dropdownIsOpen(this.list)) row.scrollIntoView({ block: "nearest" });
+		const next = this.options[index]?.row || null;
+		if (this.activeOption && this.activeOption !== next) this.activeOption.dataset.selected = "false";
+		this.activeOption = next;
+		if (next) {
+			next.dataset.selected = "true";
+			if (dropdownIsOpen(this.list)) next.scrollIntoView({ block: "nearest" });
 		}
 	}
 
@@ -636,7 +795,7 @@ export class SelectPicker {
 		const changed = select.selectedIndex !== item.option.index;
 		select.selectedIndex = item.option.index;
 		this.close();
-		if (changed) {
+		if (changed || select.dataset.reselect === "true") {
 			select.dispatchEvent(new Event("input", { bubbles: true }));
 			select.dispatchEvent(new Event("change", { bubbles: true }));
 		}
@@ -648,14 +807,24 @@ export class SelectPicker {
 		if (!this.select) return;
 		this.observer?.disconnect();
 		this.observer = null;
-		cancelAnimationFrame(this.frame);
-		this.frame = 0;
+		this.ancestorObserver?.disconnect();
+		this.ancestorObserver = null;
+		this.resizeObserver?.disconnect();
+		this.resizeObserver = null;
+		window.removeEventListener("scroll", this.handleScroll, true);
+		window.removeEventListener("resize", this.handleResize);
+		window.visualViewport?.removeEventListener("resize", this.handleResize);
+		window.visualViewport?.removeEventListener("scroll", this.handleResize);
+		delete this.select.dataset.dropdownOpen;
+		this.list.classList.remove("toolbar-dropdown");
 		hideDropdown(this.list);
 		this.list.remove();
 		this.list.replaceChildren();
 		this.select = null;
 		this.options = [];
 		this.active = this.selected = -1;
+		this.activeValue = "";
+		this.activeOption = null;
 		this.query = "";
 		this.queryTime = 0;
 	}
@@ -666,6 +835,7 @@ export class SelectPicker {
 		if (event.ctrlKey || event.metaKey || event.key === "Tab") { this.close(); return; }
 		const select = this.targetSelect(event.target);
 		if (!select || select.matches(":disabled") || event.altKey && !["ArrowDown", "ArrowUp"].includes(event.key)) return;
+		delete select.dataset.dropdownPointer;
 		const key = event.key, open = this.select === select;
 		if (key === "Escape") {
 			if (!open) return;
@@ -678,11 +848,14 @@ export class SelectPicker {
 			else this.show(select);
 		} else if (["ArrowDown", "ArrowUp", "Home", "End", "PageDown", "PageUp"].includes(key)) {
 			if (!open) this.show(select);
-			if (this.select && (open || !["ArrowDown", "ArrowUp"].includes(key))) {
+			if (this.select && (open || this.active < 0 || !["ArrowDown", "ArrowUp"].includes(key))) {
 				const available = this.options.flatMap(({ disabled }, index) => disabled ? [] : [index]);
 				const at = available.indexOf(this.active), direction = ["ArrowUp", "PageUp"].includes(key) ? -1 : 1;
-				const step = key.startsWith("Page") ? Math.max(1, Math.floor(this.list.clientHeight / (this.list.querySelector(".dropdown-option")?.offsetHeight || 32)) - 1) : 1;
-				const next = key === "Home" ? 0 : key === "End" ? available.length - 1 : Math.max(0, Math.min(available.length - 1, at + direction * step));
+				const step = key.startsWith("Page") ? Math.max(1, Math.floor(this.list.clientHeight / (this.activeOption?.offsetHeight || this.options[0]?.row?.offsetHeight || 32)) - 1) : 1;
+				const next = key === "Home" ? 0
+					: key === "End" ? available.length - 1
+					: at < 0 ? (direction < 0 ? available.length - 1 : 0)
+					: Math.max(0, Math.min(available.length - 1, at + direction * step));
 				this.activate(available[next] ?? -1);
 			}
 		} else if (key.length === 1) {
@@ -736,6 +909,24 @@ export function setInputFiles(input, files) {
 	}});
 }
 
+const openDropdownSelector = typeof HTMLElement !== "undefined" && HTMLElement.prototype.showPopover
+	? ":popover-open" : '.dropdown-fallback[data-dropdown-open="true"]';
+
+if (typeof document !== "undefined" && !HTMLElement.prototype.showPopover) {
+	for (const list of document.querySelectorAll("[popover]")) hideDropdown(list);
+	document.addEventListener("pointerdown", event => {
+		for (const list of document.querySelectorAll(openDropdownSelector)) {
+			if (list.getAttribute("popover") === "auto" && !list.contains(event.target)) hideDropdown(list);
+		}
+	}, true);
+	document.addEventListener("keydown", event => {
+		if (event.key !== "Escape") return;
+		for (const list of document.querySelectorAll(openDropdownSelector)) {
+			if (list.getAttribute("popover") === "auto") hideDropdown(list);
+		}
+	});
+}
+
 export function dropdownIsOpen(list) {
 	return typeof list.showPopover === "function" ? list.matches(":popover-open") : list.dataset.dropdownOpen === "true";
 }
@@ -767,20 +958,87 @@ export function positionDropdown(list, anchor, fit = false) {
 	const minimum = Math.min(rect.width, width - 16);
 	Object.assign(list.style, { width: fit ? "max-content" : `${minimum}px`, minWidth: `${minimum}px`, maxWidth: `${width - 16}px`, maxHeight: `${limit}px` });
 	const size = list.getBoundingClientRect();
-	Object.assign(list.style, { left: `${Math.max(left + 8, Math.min(rect.left, left + width - size.width - 8))}px`,
+	const preferredLeft = fit && anchor.closest(".toolbar, .editor-toolbar") && size.width > rect.width
+		? rect.left + (rect.width - size.width) / 2
+		: rect.left;
+	Object.assign(list.style, { left: `${Math.max(left + 8, Math.min(preferredLeft, left + width - size.width - 8))}px`,
 		top: `${below >= size.height || below >= above ? rect.bottom + 4 : rect.top - size.height - 4}px` });
 	return true;
 }
 
-export function bindDropdownPointer(list, choose) {
+export function bindDropdownPointer(list, choose, onInteractEnd = null) {
+	let interacting = false;
+	const stop = restoreFocus => {
+		if (!interacting) return;
+		interacting = false;
+		window.removeEventListener("pointerup", onUp, true);
+		window.removeEventListener("pointercancel", onUp, true);
+		window.removeEventListener("mouseup", onUp, true);
+		window.removeEventListener("pointermove", onMove, true);
+		window.removeEventListener("pointerdown", onOutsideDown, true);
+		if (restoreFocus) onInteractEnd?.();
+	};
+	const onUp = () => stop(true);
+	const onMove = event => {
+		if (event.pointerType !== "touch" && (event.buttons & 1) === 0) stop(true);
+	};
+	const onOutsideDown = event => {
+		if (!list.contains(event.target)) stop(false);
+	};
+	const start = () => {
+		if (interacting || !onInteractEnd) return;
+		interacting = true;
+		window.addEventListener("pointerup", onUp, true);
+		window.addEventListener("pointercancel", onUp, true);
+		window.addEventListener("mouseup", onUp, true);
+		window.addEventListener("pointermove", onMove, true);
+		window.addEventListener("pointerdown", onOutsideDown, true);
+	};
 	list.addEventListener("pointerdown", event => {
-		if (event.pointerType !== "touch" && event.target.closest("[data-index]")) event.preventDefault();
+		if (event.pointerType !== "touch" && event.target.closest("[data-index]")) {
+			event.preventDefault();
+			return;
+		}
+		start();
 	});
-	list.addEventListener("mousedown", event => { if (event.target.closest("[data-index]")) event.preventDefault(); });
+	list.addEventListener("mousedown", event => {
+		if (event.target.closest("[data-index]")) {
+			event.preventDefault();
+			return;
+		}
+		start();
+	});
 	list.addEventListener("click", event => {
 		const option = event.target.closest("[data-index]");
 		if (option) choose(Number(option.dataset.index));
 	});
+	return {
+		isInteracting: () => interacting,
+		reset: () => stop(false),
+	};
+}
+
+const KNOWN_DOCUMENT_EXT_RE = /\.(ofd|pdf|xps|oxps|docx|docm|dotx|dotm|xlsx|xlsm|xltx|xltm|pptx|pptm|potx|potm|ppsx|ppsm|html|htm)$/i;
+
+export function stripDocumentExtensions(name) {
+	let base = String(name || "").trim();
+	if (!base) return "";
+	let stripped = false;
+	while (KNOWN_DOCUMENT_EXT_RE.test(base)) {
+		const next = base.replace(KNOWN_DOCUMENT_EXT_RE, "");
+		if (!next) break;
+		base = next;
+		stripped = true;
+	}
+	if (!stripped) {
+		const next = base.replace(/\.[a-zA-Z][a-zA-Z0-9_-]{0,9}$/, "");
+		if (next) base = next;
+	}
+	return base;
+}
+
+export function sanitizeFileName(name, fallback = "未命名") {
+	return String(name || "").replace(/[\\/:*?"<>|\u0000-\u001f]+/g, "_").trim().replace(/[. ]+$/g, "").trim() || fallback;
 }
 
 export function randomID() {

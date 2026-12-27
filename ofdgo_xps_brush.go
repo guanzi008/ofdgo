@@ -18,8 +18,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"fmt"
-	"image/png"
 	"math"
 	"strconv"
 	"strings"
@@ -28,8 +26,64 @@ import (
 	"github.com/xiaoqidun/xpsgo"
 )
 
+// xpsFormatRGB 使用栈上缓冲将RGB三字节格式化为OFD颜色值，常见纯黑与纯白返回零分配常量
+// 入参: r 红通道, g 绿通道, b 蓝通道
+// 返回: string OFD颜色值字符串
+func xpsFormatRGB(r, g, b uint8) string {
+	if r == 0 && g == 0 && b == 0 {
+		return "0 0 0"
+	}
+	if r == 255 && g == 255 && b == 255 {
+		return "255 255 255"
+	}
+	var buf [16]byte
+	out := strconv.AppendUint(buf[:0], uint64(r), 10)
+	out = append(out, ' ')
+	out = strconv.AppendUint(out, uint64(g), 10)
+	out = append(out, ' ')
+	out = strconv.AppendUint(out, uint64(b), 10)
+	return string(out)
+}
+
+// buildShdSegments 将规范化解算的渐变停靠点序列化为OFD ShdSegment列表
+// 入参: stops 渐变停靠点, opacity 综合不透明度
+// 返回: []ShdSegment OFD渐变分段
+func buildShdSegments(stops []xpsgo.ResolvedGradientStop, opacity float64) []ShdSegment {
+	segments := make([]ShdSegment, 0, len(stops))
+	for _, stop := range stops {
+		pos := clampUnit(stop.Offset)
+		alphaByte := clampUnitByte(clampUnit(stop.Color.Alpha) * clampUnit(opacity))
+		var alphaPtr *int
+		if alphaByte < 255 {
+			a := alphaByte
+			alphaPtr = &a
+		}
+		segments = append(segments, ShdSegment{
+			Position: pos,
+			Color: ShdColor{
+				Value: xpsFormatRGB(stop.Color.SRGB.R, stop.Color.SRGB.G, stop.Color.SRGB.B),
+				Alpha: alphaPtr,
+			},
+		})
+	}
+	return segments
+}
+
+// clampUnit 将浮点值夹紧到[0,1]区间
+// 入参: v 浮点值
+// 返回: float64 夹紧后数值
+func clampUnit(v float64) float64 {
+	if math.IsNaN(v) || v <= 0 {
+		return 0
+	}
+	if v >= 1 {
+		return 1
+	}
+	return v
+}
+
 // buildBrush 将XPS画刷转换为OFD填充色（纯色、ICC色、轴向渐变、径向渐变或平铺图案），无法无损表达时标记fallback
-// 入参: ctx 取消Context, brush XPS画刷, state 当前图形状态, opacity 累计不透明度, objBox 对象毫米外接框
+// 入参: ctx 取消上下文, brush XPS画刷, state 当前图形状态, opacity 累计不透明度, objBox 对象毫米外接框
 // 返回: *FillColor OFD填充色, bool 是否需要局部光栅回退, error 解析错误
 func (p *xpsImporter) buildBrush(ctx context.Context, brush *xpsgo.Brush, state xpsgo.WalkState, opacity float64, objBox Box) (*FillColor, bool, error) {
 	if brush == nil {
@@ -64,22 +118,48 @@ func (p *xpsImporter) buildBrush(ctx context.Context, brush *xpsgo.Brush, state 
 	}
 }
 
-// buildSolidFillColor 将XPS纯色（sRGB、scRGB、ContextColor+ICC）转换为OFD FillColor
-// 入参: ctx 取消Context, basePart 相对ICC基准部件, value XPS颜色, opacity 额外不透明度
+// buildSolidFillColor 将XPS纯色（sRGB、scRGB、ContextColor+ICC）转换为OFD FillColor，sRGB本地直算免加锁并复用ColorResolver
+// 入参: ctx 取消上下文, basePart 相对ICC基准部件, value XPS颜色, opacity 额外不透明度
 // 返回: *FillColor OFD纯色节点, error 色彩解析错误
 func (p *xpsImporter) buildSolidFillColor(ctx context.Context, basePart string, value xpsgo.Color, opacity float64) (*FillColor, error) {
-	resolved, err := p.source.ResolveColor(ctx, basePart, value, nil)
+	if value.Space == xpsgo.ColorSRGB && len(value.Components) == 3 && finite(value.Alpha) && value.Alpha >= 0 && value.Alpha <= 1 && finite(value.Components[0]) && finite(value.Components[1]) && finite(value.Components[2]) && value.Components[0] >= 0 && value.Components[0] <= 1 && value.Components[1] >= 0 && value.Components[1] <= 1 && value.Components[2] >= 0 && value.Components[2] <= 1 {
+		alphaByte := clampUnitByte(value.Alpha * clampUnit(opacity))
+		if alphaByte <= 0 {
+			return nil, nil
+		}
+		var alphaPtr *int
+		if alphaByte < 255 {
+			a := alphaByte
+			alphaPtr = &a
+		}
+		return &FillColor{
+			Value: xpsFormatRGB(uint8(clampUnitByte(value.Components[0])), uint8(clampUnitByte(value.Components[1])), uint8(clampUnitByte(value.Components[2]))),
+			Alpha: alphaPtr,
+		}, nil
+	}
+	resolver := p.colorResolver
+	if resolver == nil && p.source != nil {
+		resolver = p.source.NewColorResolver()
+		p.colorResolver = resolver
+	}
+	var resolved xpsgo.ResolvedColor
+	var err error
+	if resolver != nil {
+		resolved, err = resolver.ResolveColor(ctx, basePart, value, nil)
+	} else {
+		resolved, err = p.source.ResolveColor(ctx, basePart, value, nil)
+	}
 	if err != nil {
 		return nil, err
 	}
 	return p.resolvedColorToFill(ctx, basePart, value, resolved, opacity)
 }
 
-// resolvedColorToFill 根据解算颜色生成保留ICC配置或标准sRGB的OFD FillColor
-// 入参: ctx 取消Context, basePart 基准部件, raw 原始颜色定义, resolved 已解算颜色, opacity 附加不透明度
+// resolvedColorToFill 根据解算颜色生成保留ICC配置或标准sRGB的OFD FillColor，按配置URI缓存颜色空间ID免重读ICC
+// 入参: ctx 取消上下文, basePart 基准部件, raw 原始颜色定义, resolved 已解算颜色, opacity 附加不透明度
 // 返回: *FillColor OFD填充色, error 颜色空间注册错误
 func (p *xpsImporter) resolvedColorToFill(ctx context.Context, basePart string, raw xpsgo.Color, resolved xpsgo.ResolvedColor, opacity float64) (*FillColor, error) {
-	alphaByte := xpsClampByte(clampUnit(resolved.Alpha) * clampUnit(opacity))
+	alphaByte := clampUnitByte(clampUnit(resolved.Alpha) * clampUnit(opacity))
 	if alphaByte <= 0 {
 		return nil, nil
 	}
@@ -100,24 +180,38 @@ func (p *xpsImporter) resolvedColorToFill(ctx context.Context, basePart string, 
 			wantN = 4
 		}
 		if wantN > 0 && len(raw.Components) == wantN {
-			if icc, iccErr := p.source.ColorProfileFrom(ctx, basePart, raw.ProfileURI); iccErr == nil && len(icc) > 0 {
-				csID, csErr := p.registerICCColorSpace(csModel, icc)
-				if csErr == nil && csID != "" {
-					vals := make([]string, wantN)
-					for i, comp := range raw.Components {
-						vals[i] = strconv.Itoa(xpsClampByte(comp))
+			profKey := xpsProfileCacheKey{basePart: basePart, profileURI: raw.ProfileURI, model: csModel}
+			csID, cached := p.iccProfileCS[profKey]
+			if !cached {
+				if icc, iccErr := p.source.ColorProfileFrom(ctx, basePart, raw.ProfileURI); iccErr == nil && len(icc) > 0 {
+					if regID, csErr := p.registerICCColorSpace(csModel, icc); csErr == nil && regID != "" {
+						csID = regID
 					}
-					return &FillColor{
-						Value:      strings.Join(vals, " "),
-						ColorSpace: csID,
-						Alpha:      alphaPtr,
-					}, nil
 				}
+				if p.iccProfileCS == nil {
+					p.iccProfileCS = make(map[xpsProfileCacheKey]string, 4)
+				}
+				p.iccProfileCS[profKey] = csID
+			}
+			if csID != "" {
+				var buf [24]byte
+				out := buf[:0]
+				for i, comp := range raw.Components {
+					if i > 0 {
+						out = append(out, ' ')
+					}
+					out = strconv.AppendInt(out, int64(clampUnitByte(comp)), 10)
+				}
+				return &FillColor{
+					Value:      string(out),
+					ColorSpace: csID,
+					Alpha:      alphaPtr,
+				}, nil
 			}
 		}
 	}
 	return &FillColor{
-		Value: fmt.Sprintf("%d %d %d", resolved.SRGB.R, resolved.SRGB.G, resolved.SRGB.B),
+		Value: xpsFormatRGB(resolved.SRGB.R, resolved.SRGB.G, resolved.SRGB.B),
 		Alpha: alphaPtr,
 	}, nil
 }
@@ -149,7 +243,7 @@ func (p *xpsImporter) registerICCColorSpace(model string, icc []byte) (string, e
 }
 
 // buildLinearGradient 将XPS线性渐变转换为OFD AxialShd轴向渐变
-// 入参: ctx 取消Context, brush 线性渐变画刷, basePart 基准部件, state 图形状态, opacity 累计不透明度, objBox 对象毫米外接框
+// 入参: ctx 取消上下文, brush 线性渐变画刷, basePart 基准部件, state 图形状态, opacity 累计不透明度, objBox 对象毫米外接框
 // 返回: *FillColor 轴向渐变填充, bool 是否需要回退, error 错误
 func (p *xpsImporter) buildLinearGradient(ctx context.Context, brush *xpsgo.Brush, basePart string, state xpsgo.WalkState, opacity float64, objBox Box) (*FillColor, bool, error) {
 	rg, err := p.source.ResolveGradientStops(ctx, brush, basePart, state, &xpsgo.GradientResolveOptions{ResampleScRGB: true})
@@ -232,7 +326,7 @@ func (p *xpsImporter) buildLinearGradient(ctx context.Context, brush *xpsgo.Brus
 }
 
 // buildRadialGradient 将XPS椭圆径向渐变按奇异值分解为OFD RadialShd离心率与旋转角
-// 入参: ctx 取消Context, brush 径向渐变画刷, basePart 基准部件, state 图形状态, opacity 累计不透明度, objBox 对象毫米外接框
+// 入参: ctx 取消上下文, brush 径向渐变画刷, basePart 基准部件, state 图形状态, opacity 累计不透明度, objBox 对象毫米外接框
 // 返回: *FillColor 径向渐变填充, bool 是否需要回退, error 错误
 func (p *xpsImporter) buildRadialGradient(ctx context.Context, brush *xpsgo.Brush, basePart string, state xpsgo.WalkState, opacity float64, objBox Box) (*FillColor, bool, error) {
 	rg, err := p.source.ResolveGradientStops(ctx, brush, basePart, state, &xpsgo.GradientResolveOptions{ResampleScRGB: true})
@@ -319,7 +413,7 @@ func (p *xpsImporter) buildRadialGradient(ctx context.Context, brush *xpsgo.Brus
 }
 
 // buildTilePattern 将XPS平铺ImageBrush或VisualBrush转换为OFD Pattern图案填充，纯矢量TileTile画刷优先输出矢量单元格
-// 入参: ctx 取消Context, brush 平铺画刷, basePart 基准部件, state 图形状态, opacity 累计不透明度
+// 入参: ctx 取消上下文, brush 平铺画刷, basePart 基准部件, state 图形状态, opacity 累计不透明度
 // 返回: *FillColor 图案填充, bool 是否需要回退, error 错误
 func (p *xpsImporter) buildTilePattern(ctx context.Context, brush *xpsgo.Brush, basePart string, state xpsgo.WalkState, opacity float64) (*FillColor, bool, error) {
 	patInfo, err := xpsgo.ResolveBrushTilePattern(brush, state.Matrix)
@@ -330,7 +424,7 @@ func (p *xpsImporter) buildTilePattern(ctx context.Context, brush *xpsgo.Brush, 
 	tileH := patInfo.TileHeight * codecxps.MMPerUnit
 	patToPageMM := codecxps.Multiply(codecxps.Scale(codecxps.MMPerUnit, codecxps.MMPerUnit), patInfo.PatternToPage)
 	ctm := codecxps.Multiply(patToPageMM, codecxps.Scale(codecxps.UnitPerMM, codecxps.UnitPerMM))
-	if brush.Kind == xpsgo.BrushVisual && brush.TileMode == xpsgo.TileRepeat && brush.Visual != nil {
+	if brush.Kind == xpsgo.BrushVisual && brush.TileMode == xpsgo.TileRepeat && brush.Visual != nil && (opacity >= 0.9999 || xpsCountDrawOps(brush.Visual, 2) <= 1) {
 		if objects, ok, vErr := p.buildVectorTileObjects(ctx, brush.Visual, basePart, state, patInfo.ViewboxToTile, opacity); vErr != nil {
 			return nil, false, vErr
 		} else if ok && len(objects) > 0 {
@@ -360,7 +454,7 @@ func (p *xpsImporter) buildTilePattern(ctx context.Context, brush *xpsgo.Brush, 
 		return nil, true, nil
 	}
 	var pngBuf bytes.Buffer
-	if err := png.Encode(&pngBuf, tileImg); err != nil {
+	if err := encodePDFPNGContext(ctx, &pngBuf, tileImg, pdfImageOpaque(tileImg), 1); err != nil {
 		return nil, false, err
 	}
 	resID, err := p.registerEncodedImage(ctx, pngBuf.Bytes(), tileImg)
@@ -372,7 +466,7 @@ func (p *xpsImporter) buildTilePattern(ctx context.Context, brush *xpsgo.Brush, 
 		CTM:        codecxps.FormatNumbers(tileW, 0, 0, tileH, 0, 0),
 		ResourceID: resID,
 	}
-	alphaByte := xpsClampByte(opacity)
+	alphaByte := clampUnitByte(opacity)
 	if alphaByte < 255 {
 		a := alphaByte
 		cellImg.Alpha = &a
@@ -386,14 +480,14 @@ func (p *xpsImporter) buildTilePattern(ctx context.Context, brush *xpsgo.Brush, 
 		RelativeTo:    "Page",
 		CTM:           codecxps.FormatMatrix(ctm),
 		CellContent: PatternContent{
-			Objects: []GraphicObject{{Type: "ImageObject", ImageObject: cellImg}},
+			Objects: []GraphicObject{{Type: "ImageObject", ImageObject: &cellImg}},
 		},
 	}
 	return &FillColor{Pattern: pattern}, false, nil
 }
 
 // buildVectorTileObjects 尝试将无复杂回退的纯矢量VisualBrush单元格直接转换为OFD矢量图元列表
-// 入参: ctx 取消Context, root 瓦片根视觉元素, basePart 资源基准部件, state 父级图形状态, viewboxToTile 视图到瓦片矩阵, opacity 累计不透明度
+// 入参: ctx 取消上下文, root 瓦片根视觉元素, basePart 资源基准部件, state 父级图形状态, viewboxToTile 视图到瓦片矩阵, opacity 累计不透明度
 // 返回: []GraphicObject 矢量图元列表, bool 是否可纯矢量表达, error 错误
 func (p *xpsImporter) buildVectorTileObjects(ctx context.Context, root xpsgo.Element, basePart string, state xpsgo.WalkState, viewboxToTile xpsgo.Matrix, opacity float64) ([]GraphicObject, bool, error) {
 	toMM := codecxps.Scale(codecxps.MMPerUnit, codecxps.MMPerUnit)
@@ -488,7 +582,7 @@ func (p *xpsImporter) buildVectorTileObjects(ctx context.Context, root xpsgo.Ele
 								if v.Data.FillRule == xpsgo.GeometryEvenOdd {
 									po.Rule = "Even-Odd"
 								}
-								objects = append(objects, GraphicObject{Type: "PathObject", PathObject: po})
+								objects = append(objects, GraphicObject{Type: "PathObject", PathObject: &po})
 							}
 						}
 					}
@@ -569,7 +663,7 @@ func (p *xpsImporter) buildVectorTileObjects(ctx context.Context, root xpsgo.Ele
 										po.DashOffset = &off
 									}
 								}
-								objects = append(objects, GraphicObject{Type: "PathObject", PathObject: po})
+								objects = append(objects, GraphicObject{Type: "PathObject", PathObject: &po})
 							}
 						}
 					}
@@ -585,41 +679,4 @@ func (p *xpsImporter) buildVectorTileObjects(ctx context.Context, root xpsgo.Ele
 		return nil, false, err
 	}
 	return objects, true, nil
-}
-
-// buildShdSegments 将规范化解算的渐变停靠点序列化为OFD ShdSegment列表
-// 入参: stops 渐变停靠点, opacity 综合不透明度
-// 返回: []ShdSegment OFD渐变分段
-func buildShdSegments(stops []xpsgo.ResolvedGradientStop, opacity float64) []ShdSegment {
-	segments := make([]ShdSegment, 0, len(stops))
-	for _, stop := range stops {
-		pos := clampUnit(stop.Offset)
-		alphaByte := xpsClampByte(clampUnit(stop.Color.Alpha) * clampUnit(opacity))
-		var alphaPtr *int
-		if alphaByte < 255 {
-			a := alphaByte
-			alphaPtr = &a
-		}
-		segments = append(segments, ShdSegment{
-			Position: pos,
-			Color: ShdColor{
-				Value: fmt.Sprintf("%d %d %d", stop.Color.SRGB.R, stop.Color.SRGB.G, stop.Color.SRGB.B),
-				Alpha: alphaPtr,
-			},
-		})
-	}
-	return segments
-}
-
-// clampUnit 将浮点值夹紧到[0,1]区间
-// 入参: v 浮点值
-// 返回: float64 夹紧后数值
-func clampUnit(v float64) float64 {
-	if math.IsNaN(v) || v <= 0 {
-		return 0
-	}
-	if v >= 1 {
-		return 1
-	}
-	return v
 }

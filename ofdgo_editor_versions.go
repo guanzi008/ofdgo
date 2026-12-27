@@ -83,6 +83,11 @@ func (e *Editor) DocumentVersionsContext(ctx context.Context) ([]DocumentVersion
 	if e.source == nil {
 		return nil, nil
 	}
+	if e.pendingImport != nil && !e.materializingPending {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return nil, err
+		}
+	}
 	reader, err := e.Reader(ctx)
 	if err != nil {
 		return nil, err
@@ -115,6 +120,11 @@ func (e *Editor) SelectVersionContext(ctx context.Context, id string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if e.pendingImport != nil && !e.materializingPending {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return err
+		}
+	}
 	current, err := e.DocumentVersionID()
 	if err != nil || current == id {
 		return err
@@ -138,7 +148,7 @@ func (e *Editor) SelectVersionContext(ctx context.Context, id string) error {
 		return err
 	}
 	*e = next
-	e.recordTransaction(before)
+	e.recordTransaction(before, EditorChanges{All: true, FontsChanged: true, FontsOverwritten: true})
 	return nil
 }
 
@@ -155,6 +165,11 @@ func (e *Editor) AddVersion(name string) (string, error) {
 // 入参: ctx 取消上下文, name 版本名称，可为空
 // 返回: string 新版本标识, error 创建或取消错误
 func (e *Editor) AddVersionContext(ctx context.Context, name string) (string, error) {
+	if e.pendingImport != nil && !e.materializingPending {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return "", err
+		}
+	}
 	var id string
 	err := e.editDocumentsWithIdentity(ctx, true, false, func(reader *Reader, data []byte, root *editorXML) (int, error) {
 		var versions []DocumentVersionInfo
@@ -309,6 +324,11 @@ func (e *Editor) SetDefaultVersionContext(ctx context.Context, id string) error 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if e.pendingImport != nil && !e.materializingPending {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return err
+		}
+	}
 	if e.source == nil {
 		if id == "" {
 			return nil
@@ -369,6 +389,11 @@ func (e *Editor) RenameVersion(id, name string) error {
 func (e *Editor) RenameVersionContext(ctx context.Context, id, name string) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if e.pendingImport != nil && !e.materializingPending {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return err
+		}
 	}
 	if e.source == nil {
 		return fmt.Errorf("document version not found: %s", id)
@@ -494,6 +519,11 @@ func (e *Editor) DeleteVersion(id string) error {
 func (e *Editor) DeleteVersionContext(ctx context.Context, id string) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if e.pendingImport != nil && !e.materializingPending {
+		if err := e.EnsureComplete(ctx); err != nil {
+			return err
+		}
 	}
 	currentVersion, err := e.DocumentVersionID()
 	if err != nil {
@@ -639,7 +669,8 @@ func (r *Reader) planDeletedVersionSignatures(ctx context.Context, versions []Do
 	target := versions[deletedIndex]
 	targetLoc := r.resolvePackagePath(target.Location)
 	targetDocRoot := r.resolvePackagePath(target.DocRoot)
-	targetView := *r
+	targetView := r.detachedCopy()
+	defer targetView.releaseZipScratch()
 	targetView.versionInfo = &target
 	targetView.documentRoot = target.DocRoot
 	targetView.doc = nil
@@ -652,6 +683,11 @@ func (r *Reader) planDeletedVersionSignatures(ctx context.Context, versions []Do
 		scope *versionSignatureScope
 	}
 	otherScopes := make([]versionScopeEntry, 0, len(versions)-1)
+	defer func() {
+		for _, item := range otherScopes {
+			item.view.releaseZipScratch()
+		}
+	}()
 	otherVersionHasList := false
 	for i := range versions {
 		if i == deletedIndex {
@@ -664,15 +700,16 @@ func (r *Reader) planDeletedVersionSignatures(ctx context.Context, versions []Do
 				break
 			}
 		}
-		view := *r
+		view := r.detachedCopy()
 		view.versionInfo = &ver
 		view.documentRoot = ver.DocRoot
 		view.doc = nil
 		scope, scopeErr := view.buildVersionSignatureScope(ctx, listPath, list)
 		if scopeErr != nil {
+			view.releaseZipScratch()
 			return nil, scopeErr
 		}
-		otherScopes = append(otherScopes, versionScopeEntry{view: &view, scope: scope})
+		otherScopes = append(otherScopes, versionScopeEntry{view: view, scope: scope})
 	}
 	docKeepKeys, docScoped, err := r.currentDocumentSignatureKeys(ctx, listPath, list)
 	if err != nil {
@@ -1017,6 +1054,7 @@ func (r *Reader) planDeletedVersionSignatures(ctx context.Context, versions []Do
 	}
 	merged[newListPath] = filteredList
 	view := r.deriveView(merged, r.documentIndex, r.selectedVersion)
+	defer view.releaseZipScratch()
 	keepOnOrig := make(map[[2]string]bool)
 	for i := range versions {
 		if i == deletedIndex {
@@ -1164,76 +1202,82 @@ func (r *Reader) findAnyRetainedVersionSignatureListExcluding(ctx context.Contex
 			continue
 		}
 		ver := versions[i]
-		verView := *r
-		verView.versionInfo = &ver
-		verView.documentRoot = ver.DocRoot
-		verView.doc = nil
-		seen := make(map[string]bool, len(ver.Files))
-		for _, file := range ver.Files {
-			if err := ctx.Err(); err != nil {
-				return "", err
-			}
-			loc := cleanPackagePath(file.Location)
-			if !validPackagePath(loc) || loc == cleanCurrent || loc == "OFD.xml" || seen[loc] || !strings.EqualFold(path.Ext(loc), ".xml") {
-				continue
-			}
-			seen[loc] = true
-			raw, readErr := r.readFileViewContext(ctx, loc)
-			if readErr != nil {
-				if ctx.Err() != nil {
-					return "", ctx.Err()
+		if err := func() error {
+			verView := r.detachedCopy()
+			defer verView.releaseZipScratch()
+			verView.versionInfo = &ver
+			verView.documentRoot = ver.DocRoot
+			verView.doc = nil
+			seen := make(map[string]bool, len(ver.Files))
+			for _, file := range ver.Files {
+				if err := ctx.Err(); err != nil {
+					return err
 				}
-				continue
-			}
-			var cand struct {
-				XMLName xml.Name `xml:"Signatures"`
-				Signatures
-			}
-			if xml.Unmarshal(raw, &cand) != nil || cand.XMLName.Local != "Signatures" || classifyOFDNamespace(cand.XMLName.Space) == ofdXMLUnknown || len(cand.List) == 0 {
-				continue
-			}
-			scope, scopeErr := verView.buildVersionSignatureScope(ctx, loc, cand.Signatures)
-			if scopeErr != nil {
-				if ctx.Err() != nil {
-					return "", ctx.Err()
-				}
-				continue
-			}
-			matches := 0
-			for _, entry := range cand.List {
-				sigPath := r.resolvePackagePath(signatureRefPath(loc, entry.BaseLoc))
-				if !validPackagePath(sigPath) || !r.hasPackageFile(sigPath) {
+				loc := cleanPackagePath(file.Location)
+				if !validPackagePath(loc) || loc == cleanCurrent || loc == "OFD.xml" || seen[loc] || !strings.EqualFold(path.Ext(loc), ".xml") {
 					continue
 				}
-				if verView.versionSignatureMatches(ctx, scope, entry) {
-					matches++
+				seen[loc] = true
+				raw, readErr := r.readFileViewContext(ctx, loc)
+				if readErr != nil {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					continue
+				}
+				var cand struct {
+					XMLName xml.Name `xml:"Signatures"`
+					Signatures
+				}
+				if xml.Unmarshal(raw, &cand) != nil || cand.XMLName.Local != "Signatures" || classifyOFDNamespace(cand.XMLName.Space) == ofdXMLUnknown || len(cand.List) == 0 {
+					continue
+				}
+				scope, scopeErr := verView.buildVersionSignatureScope(ctx, loc, cand.Signatures)
+				if scopeErr != nil {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					continue
+				}
+				matches := 0
+				for _, entry := range cand.List {
+					sigPath := r.resolvePackagePath(signatureRefPath(loc, entry.BaseLoc))
+					if !validPackagePath(sigPath) || !r.hasPackageFile(sigPath) {
+						continue
+					}
+					if verView.versionSignatureMatches(ctx, scope, entry) {
+						matches++
+					}
+				}
+				if matches == 0 {
+					continue
+				}
+				item := candidate{
+					path:    loc,
+					current: ver.Current,
+					sameDir: preferredDir != "" && path.Dir(loc) == preferredDir,
+					index:   ver.Index,
+					matches: matches,
+				}
+				better := best.path == ""
+				if !better && item.current != best.current {
+					better = item.current
+				} else if !better && item.sameDir != best.sameDir {
+					better = item.sameDir
+				} else if !better && item.index != best.index {
+					better = item.index > best.index
+				} else if !better && item.matches != best.matches {
+					better = item.matches > best.matches
+				} else if !better {
+					better = item.path < best.path
+				}
+				if better {
+					best = item
 				}
 			}
-			if matches == 0 {
-				continue
-			}
-			item := candidate{
-				path:    loc,
-				current: ver.Current,
-				sameDir: preferredDir != "" && path.Dir(loc) == preferredDir,
-				index:   ver.Index,
-				matches: matches,
-			}
-			better := best.path == ""
-			if !better && item.current != best.current {
-				better = item.current
-			} else if !better && item.sameDir != best.sameDir {
-				better = item.sameDir
-			} else if !better && item.index != best.index {
-				better = item.index > best.index
-			} else if !better && item.matches != best.matches {
-				better = item.matches > best.matches
-			} else if !better {
-				better = item.path < best.path
-			}
-			if better {
-				best = item
-			}
+			return nil
+		}(); err != nil {
+			return "", err
 		}
 	}
 	return best.path, ctx.Err()
@@ -1419,7 +1463,8 @@ func (r *Reader) retireVersionFiles(ctx context.Context, candidates map[string]b
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	view := *r
+	view := r.detachedCopy()
+	defer view.releaseZipScratch()
 	if err := view.initRootContext(ctx); err != nil {
 		return err
 	}
@@ -1445,19 +1490,23 @@ func (r *Reader) retireVersionFiles(ctx context.Context, candidates map[string]b
 	}
 	delete(candidates, "OFD.xml")
 	delete(candidates, r.resolvePackagePath("OFD.xml"))
-	for name := range candidates {
-		if err := ctx.Err(); err != nil {
-			return err
+	if len(candidates) != 0 {
+		for name := range candidates {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			delete(r.files, name)
 		}
-		delete(r.files, name)
-	}
-	if r.zip != nil {
-		pruneReaderZip(r, func(file *zip.File) bool {
-			return !candidates[cleanPackagePath(file.Name)]
-		})
-	}
-	if src := r.encryptedSource(); src != nil {
-		r.setEncryptedSource(src.omit(candidates))
+		if r.fastZip != nil && r.zip == nil {
+			r.markPackageFilesDeleted(candidates)
+		} else if r.zip != nil {
+			pruneReaderZip(r, func(file *zip.File) bool {
+				return !candidates[cleanPackagePath(file.Name)]
+			})
+		}
+		if src := r.encryptedSource(); src != nil {
+			r.setEncryptedSource(src.omit(candidates))
+		}
 	}
 	return nil
 }

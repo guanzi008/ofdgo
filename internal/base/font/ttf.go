@@ -16,8 +16,88 @@ package font
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/binary"
+	"slices"
 )
+
+// kernPair 保存kern格式0字偶距对的键值与调整值
+type kernPair struct {
+	key   uint32
+	value uint16
+}
+
+// NormalizeKern 校验并修复kern表子表计数与格式0对表结构，无效表返回nil
+// 入参: data 原始kern表数据, numGlyphs 字形总数
+// 返回: []byte 规范化kern表数据, bool 是否发生修改或移除
+func NormalizeKern(data []byte, numGlyphs uint16) ([]byte, bool) {
+	if len(data) == 0 {
+		return nil, false
+	}
+	if len(data) < 4 {
+		return nil, true
+	}
+	if binary.BigEndian.Uint32(data[0:4]) == 0x00010000 {
+		return normalizeAppleKern(data)
+	}
+	if binary.BigEndian.Uint16(data[0:2]) != 0 {
+		return nil, true
+	}
+	declared := int(binary.BigEndian.Uint16(data[2:4]))
+	if declared == 0 {
+		return nil, true
+	}
+	var subtables [][]byte
+	offset := 4
+	rewrote := false
+	for i := 0; i < declared; i++ {
+		if offset+6 > len(data) {
+			rewrote = true
+			break
+		}
+		subVersion := binary.BigEndian.Uint16(data[offset : offset+2])
+		subLen := int(binary.BigEndian.Uint16(data[offset+2 : offset+4]))
+		coverage := binary.BigEndian.Uint16(data[offset+4 : offset+6])
+		if subVersion != 0 || subLen < 6 || offset+subLen > len(data) {
+			rewrote = true
+			break
+		}
+		sub := data[offset : offset+subLen]
+		offset += subLen
+		if coverage>>8 == 0 {
+			norm, changed, ok := normalizeKernFormat0(sub, coverage, numGlyphs)
+			if !ok {
+				rewrote = true
+				continue
+			}
+			if changed {
+				rewrote = true
+			}
+			subtables = append(subtables, norm)
+			continue
+		}
+		subtables = append(subtables, sub)
+	}
+	if offset != len(data) {
+		rewrote = true
+	}
+	if len(subtables) == 0 {
+		return nil, true
+	}
+	if !rewrote {
+		return data, false
+	}
+	total := 4
+	for _, sub := range subtables {
+		total += len(sub)
+	}
+	out := make([]byte, 4, total)
+	binary.BigEndian.PutUint16(out[2:4], uint16(len(subtables)))
+	for _, sub := range subtables {
+		out = append(out, sub...)
+	}
+	return out, true
+}
 
 // NormalizeOS2 去除已知版本OS/2表的冗余零尾部，保留所有标准字段
 // 入参: data 原始表数据
@@ -54,6 +134,13 @@ func NormalizeOS2(data []byte) []byte {
 // 入参: data 原始字体数据, fixCmap 是否修复cmap, fixName 是否修复name
 // 返回: bool 是否修复, []byte 修复后数据, map[rune]uint16 字符映射, bool 是否缺失cmap, error 错误信息
 func fixTrueType(data []byte, fixCmap, fixName bool) (bool, []byte, map[rune]uint16, bool, error) {
+	return fixTrueTypeMode(data, fixCmap, false, fixName)
+}
+
+// fixTrueTypeMode 按需修复TrueType/OpenType字体表，repairMissingCmap仅在缺失可用cmap时补建标准cmap
+// 入参: data 原始字体数据, fixCmap 是否强制重建含私用区cmap, repairMissingCmap 缺失cmap时是否补建标准cmap, fixName 是否修复name
+// 返回: bool 是否修复, []byte 修复后数据, map[rune]uint16 字符映射, bool 是否缺失cmap, error 错误信息
+func fixTrueTypeMode(data []byte, fixCmap, repairMissingCmap, fixName bool) (bool, []byte, map[rune]uint16, bool, error) {
 	original := data
 	data, err := DefaultCFF2Font(data)
 	if err != nil {
@@ -110,11 +197,7 @@ func fixTrueType(data []byte, fixCmap, fixName bool) (bool, []byte, map[rune]uin
 	rawCFF := existingTables["CFF "]
 	if rawCFF != nil {
 		isCFFSfnt = true
-		sanitized, err := SanitizeCFF(rawCFF)
-		if err != nil {
-			return false, data, nil, false, err
-		}
-		normalized, err := NormalizeCFFCharstringsAt(sanitized, headUnits)
+		normalized, err := sanitizeAndNormalizeCFF(rawCFF, headUnits)
 		if err != nil {
 			return false, data, nil, false, err
 		}
@@ -146,6 +229,9 @@ func fixTrueType(data []byte, fixCmap, fixName bool) (bool, []byte, map[rune]uin
 		}
 	}
 	missingName := existingTables["name"] == nil
+	if !missingName && fixName && SFNTName(&SFNT{Tables: existingTables}, 6, 4, 1) == "" {
+		missingName = true
+	}
 	missingPost := existingTables["post"] == nil
 	var numGlyphs uint16
 	if !missingMaxp {
@@ -212,7 +298,21 @@ func fixTrueType(data []byte, fixCmap, fixName bool) (bool, []byte, map[rune]uin
 	if !missingPost && hasBadPostTable(existingTables["post"], numGlyphs, !isCFFSfnt) {
 		missingPost = true
 	}
-	if !fixCmap && !missingHead && !missingMaxp && !missingHhea && !missingHmtx &&
+	if rawKern, ok := existingTables["kern"]; ok {
+		if len(rawKern) == 0 {
+			delete(existingTables, "kern")
+			malformedDirectory = true
+		} else if kern, changed := NormalizeKern(rawKern, numGlyphs); changed {
+			if kern == nil {
+				delete(existingTables, "kern")
+			} else {
+				existingTables["kern"] = kern
+			}
+			malformedDirectory = true
+		}
+	}
+	needCmapFix := fixCmap || (repairMissingCmap && missingCmap)
+	if !needCmapFix && !missingHead && !missingMaxp && !missingHhea && !missingHmtx &&
 		!missingOS2 && !(missingName && fixName) && !missingPost && !malformedDirectory {
 		return false, data, nil, missingCmap, nil
 	}
@@ -271,7 +371,7 @@ func fixTrueType(data []byte, fixCmap, fixName bool) (bool, []byte, map[rune]uin
 		newTables["OS/2"] = BuildOS2TableWithMetrics(ascender, descender)
 	}
 	var mapping map[rune]uint16
-	if fixCmap {
+	if needCmapFix {
 		if !missingCmap {
 			mapping = ParseCmapMappings(newTables["cmap"])
 		}
@@ -281,8 +381,13 @@ func fixTrueType(data []byte, fixCmap, fixName bool) (bool, []byte, map[rune]uin
 		if mapping == nil {
 			mapping = make(map[rune]uint16, numGlyphs)
 		}
-		newTables["cmap"] = buildPackedCmapTable(numGlyphs, mapping)
-		AddPackedGlyphMapping(mapping, numGlyphs)
+		if fixCmap {
+			newTables["cmap"] = buildPackedCmapTable(numGlyphs, mapping)
+			AddPackedGlyphMapping(mapping, numGlyphs)
+		} else {
+			newTables["cmap"] = BuildCmapTable(numGlyphs, mapping)
+			mapping = nil
+		}
 	}
 	if missingName && fixName {
 		newTables["name"] = buildNameTable()
@@ -431,4 +536,131 @@ func supportedCmapFormat(format, platformID, encodingID uint16) bool {
 	default:
 		return false
 	}
+}
+
+// normalizeAppleKern 校验并修复Apple AAT格式kern表的子表计数与边界
+// 入参: data 原始kern表数据
+// 返回: []byte 规范化kern表数据, bool 是否发生修改或移除
+func normalizeAppleKern(data []byte) ([]byte, bool) {
+	if len(data) < 8 {
+		return nil, true
+	}
+	declared := binary.BigEndian.Uint32(data[4:8])
+	if declared == 0 {
+		return nil, true
+	}
+	offset := 8
+	valid := uint32(0)
+	for valid < declared {
+		if offset+8 > len(data) {
+			break
+		}
+		subLen := binary.BigEndian.Uint32(data[offset : offset+4])
+		if subLen < 8 || uint64(offset)+uint64(subLen) > uint64(len(data)) {
+			break
+		}
+		offset += int(subLen)
+		valid++
+	}
+	if valid == 0 {
+		return nil, true
+	}
+	if valid == declared && offset == len(data) {
+		return data, false
+	}
+	out := make([]byte, offset)
+	copy(out, data[:offset])
+	binary.BigEndian.PutUint32(out[4:8], valid)
+	return out, true
+}
+
+// kernBinarySearchHeader 计算kern格式0子表二分查找头参数
+// 入参: count 字偶距对数
+// 返回: uint16 搜索范围, uint16 入口选择器, uint16 范围偏移
+func kernBinarySearchHeader(count int) (uint16, uint16, uint16) {
+	pow2, entrySelector := 1, uint16(0)
+	for pow2*2 <= count {
+		pow2 *= 2
+		entrySelector++
+	}
+	searchRange := uint16(pow2 * 6)
+	rangeShift := uint16(count*6) - searchRange
+	return searchRange, entrySelector, rangeShift
+}
+
+// normalizeKernFormat0 校验并规范化OpenType kern格式0子表
+// 入参: sub 原始格式0子表, coverage 子表覆盖标记, numGlyphs 字形总数
+// 返回: []byte 规范化子表, bool 是否修改, bool 是否有效
+func normalizeKernFormat0(sub []byte, coverage, numGlyphs uint16) ([]byte, bool, bool) {
+	if len(sub) < 14 {
+		return nil, true, false
+	}
+	nPairs := int(binary.BigEndian.Uint16(sub[6:8]))
+	if nPairs == 0 || 14+nPairs*6 > len(sub) || 14+nPairs*6 > 0xFFFF {
+		return nil, true, false
+	}
+	expectSearch, entrySelector, expectShift := kernBinarySearchHeader(nPairs)
+	clean := len(sub) == 14+nPairs*6 &&
+		binary.BigEndian.Uint16(sub[8:10]) == expectSearch &&
+		binary.BigEndian.Uint16(sub[10:12]) == entrySelector &&
+		binary.BigEndian.Uint16(sub[12:14]) == expectShift
+	if clean {
+		var prev uint32
+		for i := 0; i < nPairs; i++ {
+			off := 14 + i*6
+			left := binary.BigEndian.Uint16(sub[off : off+2])
+			right := binary.BigEndian.Uint16(sub[off+2 : off+4])
+			key := uint32(left)<<16 | uint32(right)
+			if numGlyphs > 0 && (left >= numGlyphs || right >= numGlyphs) || i > 0 && key <= prev {
+				clean = false
+				break
+			}
+			prev = key
+		}
+	}
+	if clean {
+		return sub, false, true
+	}
+	pairs := make([]kernPair, 0, nPairs)
+	for i := 0; i < nPairs; i++ {
+		off := 14 + i*6
+		left := binary.BigEndian.Uint16(sub[off : off+2])
+		right := binary.BigEndian.Uint16(sub[off+2 : off+4])
+		if numGlyphs > 0 && (left >= numGlyphs || right >= numGlyphs) {
+			continue
+		}
+		pairs = append(pairs, kernPair{
+			key:   uint32(left)<<16 | uint32(right),
+			value: binary.BigEndian.Uint16(sub[off+4 : off+6]),
+		})
+	}
+	if len(pairs) == 0 {
+		return nil, true, false
+	}
+	slices.SortStableFunc(pairs, func(a, b kernPair) int {
+		return cmp.Compare(a.key, b.key)
+	})
+	dedup := pairs[:0]
+	for _, pair := range pairs {
+		if len(dedup) > 0 && pair.key == dedup[len(dedup)-1].key {
+			continue
+		}
+		dedup = append(dedup, pair)
+	}
+	subLen := 14 + len(dedup)*6
+	searchRange, entrySelector, rangeShift := kernBinarySearchHeader(len(dedup))
+	out := make([]byte, subLen)
+	binary.BigEndian.PutUint16(out[2:4], uint16(subLen))
+	binary.BigEndian.PutUint16(out[4:6], coverage)
+	binary.BigEndian.PutUint16(out[6:8], uint16(len(dedup)))
+	binary.BigEndian.PutUint16(out[8:10], searchRange)
+	binary.BigEndian.PutUint16(out[10:12], entrySelector)
+	binary.BigEndian.PutUint16(out[12:14], rangeShift)
+	for i, pair := range dedup {
+		off := 14 + i*6
+		binary.BigEndian.PutUint16(out[off:off+2], uint16(pair.key>>16))
+		binary.BigEndian.PutUint16(out[off+2:off+4], uint16(pair.key))
+		binary.BigEndian.PutUint16(out[off+4:off+6], pair.value)
+	}
+	return out, true, true
 }

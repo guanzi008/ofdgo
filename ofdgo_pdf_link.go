@@ -233,7 +233,7 @@ func (r *Reader) PDFDestination(dest Dest) (PDFDestinationTarget, bool) {
 	if r == nil {
 		return PDFDestinationTarget{}, false
 	}
-	if d := r.pdfDestinations; d != nil && d.root == r.documentRoot {
+	if d := r.currentPDFDestinations(); d != nil && d.root == r.documentRoot {
 		target, ok := d.targets[pdfDestinationKey(dest)]
 		return target, ok
 	}
@@ -282,7 +282,9 @@ func (p *pdfImporter) annotations(ctx context.Context, page *pdfgo.Page, strict 
 			opened = nil
 		}
 		if len(opened) != 0 {
-			p.editor.pages[p.page].Actions = append(p.editor.pages[p.page].Actions, opened...)
+			if targetIdx := p.targetEditorPage(); targetIdx >= 0 {
+				p.editor.pages[targetIdx].Actions = append(p.editor.pages[targetIdx].Actions, opened...)
+			}
 		}
 		if annotation.Reference != (pdfgo.Reference{}) && annotation.Subtype != "Popup" {
 			parents[annotation.Reference] = i
@@ -328,27 +330,33 @@ func (p *pdfImporter) annotations(ctx context.Context, page *pdfgo.Page, strict 
 	}
 	for i, annotation := range annotations {
 		if err := ctx.Err(); err != nil {
+			p.currentAnnotIndex = -1
 			return err
 		}
 		if attached[i] {
 			continue
 		}
+		p.currentAnnotIndex = i
 		var markup *pdfgo.ThreeDMarkup
 		if len(markups) != 0 {
 			markup = markups[i]
 		}
 		savedDataLen := len(p.annotationData)
 		savedBindingsLen := len(p.annotationBindings)
+		savedPreparedLen := len(p.preparedAnnotations)
 		savedText, savedPath, savedImage, savedLinks := p.report.TextObjects, p.report.PathObjects, p.report.ImageObjects, p.report.Links
 		if err := p.convertAnnotation(ctx, page, annotation, markup, &markupState, strict); err != nil {
 			p.annotationData = p.annotationData[:savedDataLen]
 			p.annotationBindings = p.annotationBindings[:savedBindingsLen]
+			p.preparedAnnotations = p.preparedAnnotations[:savedPreparedLen]
 			p.report.TextObjects, p.report.PathObjects, p.report.ImageObjects, p.report.Links = savedText, savedPath, savedImage, savedLinks
 			if err := p.recoverAnnotationObject(ctx, "Annotation", annotation.Dictionary, err); err != nil {
+				p.currentAnnotIndex = -1
 				return err
 			}
 		}
 	}
+	p.currentAnnotIndex = -1
 	return nil
 }
 
@@ -748,8 +756,8 @@ func (p *pdfImporter) linkAction(annotation pdfgo.Annotation, strict bool, curre
 			default:
 				return nil, nil
 			}
-			action.Goto = &Goto{Dest: &Dest{Type: "XYZ", PageID: p.editor.pages[index].ID}}
-			p.editor.setPDFDestination(*action.Goto.Dest, pdfgo.DestinationTarget{Mode: "XYZ", KeepLeft: true, KeepTop: true, KeepZoom: true})
+			action.Goto = &Goto{Dest: &Dest{Type: "XYZ", PageID: p.sourcePageID(index)}}
+			p.recordPDFDestination(*action.Goto.Dest, pdfgo.DestinationTarget{Mode: "XYZ", KeepLeft: true, KeepTop: true, KeepZoom: true})
 			*currentPage = index
 		case pdfgo.Name("URI"):
 			value, err := p.reader.Resolve(a["URI"])
@@ -794,6 +802,10 @@ func (p *pdfImporter) linkAction(annotation pdfgo.Annotation, strict bool, curre
 		}
 		targetPage := p.pages[destination.Page]
 		if targetPage == nil {
+			if p.selectedOnly && p.sourcePages[destination.Page] {
+				p.prunedAction = true
+				return nil, nil
+			}
 			if !strict {
 				p.addWarning(pdfgo.Diagnostic{Page: p.page + 1, Message: "PDF link targets a page outside the document page tree; link omitted"})
 				return nil, nil
@@ -874,7 +886,7 @@ func (p *pdfImporter) linkAction(annotation pdfgo.Annotation, strict bool, curre
 			dest.Zoom = nil
 			p.warning(pdfgo.Diagnostic{Page: p.page + 1, Message: "PDF destination zoom outside OFD range; current zoom retained"})
 		}
-		p.editor.setPDFDestination(*dest, target)
+		p.recordPDFDestination(*dest, target)
 		action.Goto = &Goto{Dest: dest}
 		*currentPage = p.pageIndexes[destination.Page]
 	}
@@ -1078,7 +1090,7 @@ func (p *pdfImporter) embeddedLinkAction(object pdfgo.Object, strict bool) (*Act
 				return err
 			}
 		}
-		reader, err := pdfgo.NewReaderWithOptions(bytes.NewReader(file.data), int64(len(file.data)), pdfgo.ReaderOptions{Warning: p.warning})
+		reader, err := pdfgo.NewReaderWithOptions(bytes.NewReader(file.data), int64(len(file.data)), pdfgo.ReaderOptions{Warning: p.warning, MaxStreamBytes: p.runtime.pdfMaxStreamBytes()})
 		if err != nil {
 			return err
 		}

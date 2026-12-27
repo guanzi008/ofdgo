@@ -23,6 +23,9 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"hash/maphash"
+	"image"
+	"io"
 	"maps"
 	"math"
 	"runtime"
@@ -30,19 +33,49 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	codecpdf "github.com/xiaoqidun/ofdgo/internal/codec/pdf"
 	"github.com/xiaoqidun/pdfgo"
 )
 
+// pdfInputBlockShift与pdfInputCacheSlots控制本地文件PDF随机读取的固定块只读页缓存规格(32KB×16槽=512KB)
+const (
+	pdfInputBlockShift = 15
+	pdfInputBlockSize  = 1 << pdfInputBlockShift
+	pdfInputCacheSlots = 16
+	pdfInputPassBytes  = 4096
+)
+
 // pdfObjectChunkLimit限制导入暂存片段容量，pdfWarningPageLimit限制同类告警的页级展开条数
 const (
-	pdfObjectChunkLimit = 256
+	pdfObjectChunkLimit = 1024
 	pdfWarningPageLimit = 8
 )
 
 // ErrPDFPassword 表示PDF需要正确的用户或所有者密码
 var ErrPDFPassword = errors.New("pdf password required")
+
+// pdfInputCacheSlot 保存单个32KB只读页缓存槽的并发锁、块索引与数据切片
+type pdfInputCacheSlot struct {
+	mu     sync.RWMutex
+	block  int64
+	length int
+	data   []byte
+}
+
+// pdfInputPageCache 为非内存PDF输入提供并发安全的512KB直接映射只读页缓存，折叠小块ReadFile系统调用
+type pdfInputPageCache struct {
+	input *Input
+	size  int64
+	slots [pdfInputCacheSlots]pdfInputCacheSlot
+}
+
+// pdfDualMapHash 使用双种子maphash实现轻量级hash.Hash接口，用于进程内颜色空间与页面内容高速去重
+type pdfDualMapHash struct {
+	h1 maphash.Hash
+	h2 maphash.Hash
+}
 
 // pdfWarningKey 按页码和原始消息聚合重复告警
 type pdfWarningKey struct {
@@ -99,6 +132,7 @@ type PDFReferenceResolver func(context.Context, PDFReference) (PDFReferenceSourc
 // 转换失败后可用Reset重建，输入及回调在会话存续期间须保持有效
 type pdfImport struct {
 	input             *Input
+	inputCache        *pdfInputPageCache
 	importer          *pdfImporter
 	options           ImportOptions
 	docID             string
@@ -109,8 +143,92 @@ type pdfImport struct {
 	syncMu            *sync.RWMutex
 	live              *pdfLiveReader
 	targetSync        *pdfLiveReader
+	workerPool        *pdfPageWorkerPool
 	err               error
+	navigationPending bool
 	finished          bool
+	transferred       bool
+	oneShot           bool
+}
+
+// pdfPageWorker 保存可复用的PDF并发页面转换工作协程上下文及主编辑器资源映射表
+type pdfPageWorker struct {
+	slot       int
+	input      *pdfWorkerInput
+	reader     *pdfgo.Reader
+	renderer   *Renderer
+	editor     *Editor
+	importer   *pdfImporter
+	idMap      map[string]string
+	serialOnly bool
+	dirty      atomic.Bool
+}
+
+// pdfPageWorkerPool 管理常驻可复用的PDF并发页面转换工作槽，消除高频小批量翻页的冷启动与字体重复注册
+type pdfPageWorkerPool struct {
+	workers []*pdfPageWorker
+}
+
+// pdfDestUndoEntry 保存单条PDF目标映射的增量回滚记录
+type pdfDestUndoEntry struct {
+	key     pdfDestKey
+	prev    PDFDestinationTarget
+	existed bool
+}
+
+// pdfPageUndoLog 记录单页PDF转换或提交期间增量追加的映射键，取消时逆向回滚
+type pdfPageUndoLog struct {
+	destHad                 bool
+	destEntries             []pdfDestUndoEntry
+	attachmentIDs           []pdfAttachmentKey
+	mediaResources          []pdfMediaFileKey
+	mediaInstances          []pdfMediaInstanceKey
+	modelAttachments        []*pdfgo.Stream
+	fontWarnings            []string
+	halftoneWarnings        []*pdfgo.Halftone
+	halftoneWarningMessages []string
+	isolatedGroupImages     []pdfIsolatedGroupKey
+	renditionsHad           bool
+	renditionMedia          []pdfgo.Reference
+}
+
+// pdfPageCommitTx 保存单页提交前的轻量回滚快照与增量回滚日志
+type pdfPageCommitTx struct {
+	savedPage          PageContent
+	savedSource        *editorSource
+	savedOwnedReader   *Reader
+	savedOwnedOwner    *Editor
+	savedOwnedTx       *EditorChanges
+	savedOrigins       map[string]*editorObjectOrigin
+	savedUsedRefs      bool
+	savedReport        ImportReport
+	savedWarnings      pdfWarningState
+	hadBodyCounts      bool
+	savedStructure     pdfStructureSnapshot
+	savedPendingAnnots int
+	savedPendingAux    int
+	undo               pdfPageUndoLog
+}
+
+// pdfPendingPageAnnotation 暂存批量转换期间单页已准备好的注解XML与逻辑结构绑定
+type pdfPendingPageAnnotation struct {
+	editorIdx int
+	data      []byte
+	bindings  []pdfStructureObjectBinding
+}
+
+// pdfImportConfig 配置PDF内部按需选页下推与一次性导入行为
+type pdfImportConfig struct {
+	pages     []int
+	pageRange string
+	oneShot   bool
+}
+
+// pdfPreparedImageMeta 传递工作Goroutine已完成预处理的图像尺寸、格式与摘要
+type pdfPreparedImageMeta struct {
+	size     image.Point
+	format   string
+	checksum [32]byte
 }
 
 // pdfLiveReader 维护渐进PDF转换的常驻增量阅读器状态，采用写时复制兼容并发只读视图
@@ -122,13 +240,15 @@ type pdfLiveReader struct {
 	readyPages     map[string]bool
 	sourceFiles    map[string][]byte
 	syncedDestLen  int
+	syncedOutlines []byte
 	pageLocs       map[string]bool
 	docResPath     string
 }
 
-// pdfImportInput 将输入读取绑定到当前转换上下文
+// pdfImportInput 将输入读取绑定到当前转换上下文，非内存源自动启用32KB×16槽只读页缓存
 type pdfImportInput struct {
 	input    *Input
+	cache    *pdfInputPageCache
 	importer *pdfImporter
 }
 
@@ -143,11 +263,18 @@ type pdfImporter struct {
 	matrix                  pdfgo.Matrix
 	patternOffset           pdfgo.Point
 	page                    int
+	editorPage              int
 	pageActionPage          int
 	fontIDs                 map[*pdfgo.Font]string
 	fonts                   map[*pdfgo.Font]*pdfImportedFont
+	fontsByRef              map[pdfSharedFontRefKey]pdfWorkerRefFont
 	fontPrograms            map[pdfFontProgramKey]*pdfImportedFont
 	symbolFonts             map[*pdfgo.Font]*pdfImportedFont
+	externalFonts           map[string]*Font
+	glyphUnitBounds         map[pdfGlyphBoundsKey]pdfCachedGlyphBounds
+	glyphWarnings           map[pdfGlyphWarnKey]error
+	ephemeral               bool
+	resourceOwners          []*Editor
 	fontWarnings            map[string]bool
 	clipTexts               map[*pdfgo.TextClip]pdfClipTextEntry
 	textOrigins             map[*pdfgo.ReplacementText]pdfObjectOrigin
@@ -166,6 +293,11 @@ type pdfImporter struct {
 	pageOrder               []*pdfgo.Page
 	pageIDs                 map[pdfgo.Reference]string
 	pageIndexes             map[pdfgo.Reference]int
+	selectedOnly            bool
+	sourcePages             map[pdfgo.Reference]bool
+	prunedAction            bool
+	workerImageChecksums    map[string][32]byte
+	workerFontChecksums     map[string][32]byte
 	destinationBoxes        map[pdfgo.Reference]Box
 	imageIDs                map[pdfImageKey][]pdfImageResource
 	imageContents           *renderCache[pdfImageContentKey, pdfImageContent]
@@ -176,9 +308,18 @@ type pdfImporter struct {
 	movieBounds             map[*Movie]Box
 	renditions              *pdfRenditionImport
 	maskClips               map[*pdfgo.SoftMask]pdfgo.Path
+	maskClipFailed          map[*pdfgo.SoftMask]error
+	compositePool           *pdfCompositePool
+	localBuf                *pdfCompositeLocalBuf
+	nodeArena               *pdfNodeArena
+	inParallelTiles         *atomic.Int32
+	activePageWorkers       *atomic.Int32
+	textItemsScratch        []pdfTextGlyphItem
+	recentTexts             []pdfRecentTextRecord
 	pageBox                 pdfgo.Rectangle
 	pageWidth               float64
 	pageHeight              float64
+	localCoords             bool
 	warning                 func(pdfgo.Diagnostic)
 	warningIndex            map[pdfWarningKey]int
 	warningMsgPages         map[string]int
@@ -190,12 +331,22 @@ type pdfImporter struct {
 	compositeCache          *pdfCompositeCache
 	compositeNodes          []pdfCompositeNode
 	compositeSpace          *pdfgo.ColorSpace
+	implicitOverprint       bool
 	compositeBackdropPage   *pdfgo.Page
 	compositeBackdropLoaded bool
 	compositeBackdropNodes  []pdfCompositeNode
 	patternCells            *renderCache[pdfPatternCellKey, pdfPatternCell]
 	patternOrigins          map[*Pattern]pdfObjectOrigin
 	annotationData          []byte
+	collectAnnotations      bool
+	preparedAnnotations     []pdfPreparedAnnotation
+	preRenderedWidgets      map[int]pdfPreRenderedWidget
+	preRenderChainValid     bool
+	currentAnnotIndex       int
+	batchAnnotations        bool
+	pendingAnnotations      []pdfPendingPageAnnotation
+	pendingAuxiliary        *[][]byte
+	committedAnnotObjects   map[string]map[string]bool
 	resolveFile             pdfgo.FileResolver
 	resolveReference        codecpdf.ReferenceSourceResolver
 	references              *codecpdf.ReferenceCache
@@ -205,10 +356,12 @@ type pdfImporter struct {
 	transferBackdrop        bool
 	transferModel           pdfgo.Name
 	compression             CompressionOptions
+	fastPreview             bool
 	imageWorkers            int
 	imageScaleBoost         float64
 	sharedImages            *pdfSharedImageCache
 	sharedFonts             *pdfSharedFontCache
+	sharedThreeD            *pdfSharedThreeDCache
 	formRefCounts           map[pdfgo.Reference]int
 	seenFormPages           map[pdfgo.Reference]int
 	pageSeenForms           map[pdfgo.Reference]bool
@@ -217,6 +370,7 @@ type pdfImporter struct {
 	recordForms             bool
 	formRecords             map[string]pdfFormRecord
 	isolatedGroupImages     map[pdfIsolatedGroupKey]pdfIsolatedGroupImage
+	undoLog                 *pdfPageUndoLog
 }
 
 // pdfObjectBuffer 分块收集导入对象，提交前只整理一次连续数据
@@ -234,8 +388,9 @@ type pdfObjectSequence struct {
 
 // pdfObjectOrigin 保存图元的来源区段，混合区域同时保留参与合成的区段
 type pdfObjectOrigin struct {
-	sequence *pdfgo.ContentSequence
-	related  []*pdfgo.ContentSequence
+	sequence    *pdfgo.ContentSequence
+	related     []*pdfgo.ContentSequence
+	replacement bool
 }
 
 // pdfOriginSet 按首次出现顺序收集来源，仅在出现不同区段时分配去重表
@@ -245,9 +400,11 @@ type pdfOriginSet struct {
 	started bool
 }
 
-// pdfWorkerInput 为并发工作视图提供带取消检查的独立输入包装
+// pdfWorkerInput 为并发工作视图提供带取消检查、共享只读页缓存与动态上下文切换的独立输入包装
 type pdfWorkerInput struct {
+	mu    sync.RWMutex
 	input *Input
+	cache *pdfInputPageCache
 	ctx   context.Context
 }
 
@@ -258,25 +415,82 @@ type pdfPageCompositeMeta struct {
 	transferBackdrop bool
 }
 
-// pdfPageWorkResult 保存单个工作Goroutine完成的页面正文转换及增量资源
+// pdfPageWorkResult 保存单个工作Goroutine完成的页面正文转换、预处注解及增量资源
 type pdfPageWorkResult struct {
-	pageIndex        int
-	workerSlot       int
-	objects          []GraphicObject
-	bindings         []pdfStructureBinding
-	observed         []*pdfgo.ContentSequence
-	addedResources   []editorResource
-	addedFonts       map[string]*FontResource
-	addedMetrics     map[string]FontMetrics
-	addedForms       map[string]pdfFormRecord
-	optimizedImages  map[[32]byte]CompressionOptions
-	compositeSpace   *pdfgo.ColorSpace
-	transferModel    pdfgo.Name
-	transferBackdrop bool
-	report           ImportReport
-	warnings         []pdfWarningEntry
-	needsSerial      bool
-	err              error
+	pageIndex           int
+	workerSlot          int
+	objects             []GraphicObject
+	bindings            []pdfStructureBinding
+	observed            []*pdfgo.ContentSequence
+	addedResources      []editorResource
+	addedFonts          map[string]*FontResource
+	addedFontHashes     map[string][32]byte
+	addedMetrics        map[string]FontMetrics
+	addedImages         map[string]pdfPreparedImageMeta
+	addedForms          map[string]pdfFormRecord
+	optimizedImages     map[[32]byte]CompressionOptions
+	compositeSpace      *pdfgo.ColorSpace
+	transferModel       pdfgo.Name
+	transferBackdrop    bool
+	bodyReport          ImportReport
+	report              ImportReport
+	annotationsHandled  bool
+	preparedAnnotations []pdfPreparedAnnotation
+	preRenderedWidgets  map[int]pdfPreRenderedWidget
+	warnings            []pdfWarningEntry
+	needsSerial         bool
+	err                 error
+}
+
+// pdfRemapState 承载零接口装箱的强类型图形对象资源标识重映射状态
+type pdfRemapState struct {
+	idMap      map[string]string
+	chained    bool
+	seenText   map[*TextObject]struct{}
+	seenPath   map[*PathObject]struct{}
+	seenImage  map[*ImageObject]struct{}
+	seenComp   map[*CompositeObject]struct{}
+	seenBlock  map[*PageBlock]struct{}
+	seenColor  map[*FillColor]struct{}
+	seenShdCol map[*ShdColor]struct{}
+	seenAxial  map[*AxialShd]struct{}
+	seenRadial map[*RadialShd]struct{}
+	seenGour   map[*GouraudShd]struct{}
+	seenLaGour map[*LaGouraudShd]struct{}
+	seenPat    map[*Pattern]struct{}
+	seenClips  map[*Clips]struct{}
+	seenBorder map[*ImageBorder]struct{}
+}
+
+// newPDFInputPageCache 仅在底层输入非纯内存源时创建固定块只读页缓存
+// 入参: input 输入源
+// 返回: *pdfInputPageCache 页缓存实例，纯内存源或空文件返回nil
+func newPDFInputPageCache(input *Input) *pdfInputPageCache {
+	if input == nil || input.mem.Load() != nil {
+		return nil
+	}
+	switch input.reader.(type) {
+	case *bytes.Reader, *strings.Reader:
+		return nil
+	}
+	size := input.Size()
+	if size <= 0 {
+		return nil
+	}
+	c := &pdfInputPageCache{input: input, size: size}
+	for i := range c.slots {
+		c.slots[i].block = -1
+	}
+	return c
+}
+
+// newPDFDualMapHash 初始化绑定进程双种子的128位高速非加密流式哈希器
+// 返回: *pdfDualMapHash 哈希器实例
+func newPDFDualMapHash() *pdfDualMapHash {
+	h := &pdfDualMapHash{}
+	h.h1.SetSeed(pdfFastHashSeed1)
+	h.h2.SetSeed(pdfFastHashSeed2)
+	return h
 }
 
 // newPDFImport 建立PDF页面索引和文档信息，不转换页面图元
@@ -284,6 +498,31 @@ type pdfPageWorkResult struct {
 // 入参: ctx 取消Context, input 调用方持有的输入源, options 转换选项
 // 返回: *pdfImport 增量转换会话, error 读取错误
 func newPDFImport(ctx context.Context, input *Input, options ImportOptions) (*pdfImport, error) {
+	return newPDFImportWithConfig(ctx, input, options, pdfImportConfig{})
+}
+
+// importPDFForConvert 在Convert路径下按需选页下推并一次性导入PDF文档，跳过全书深拷贝与未选页转换
+// 入参: ctx 取消Context, input 随机输入源, options 导入选项, pages 零基页索引，可为nil, pageRange 一基页码表达式
+// 返回: *Editor 编辑文档, ImportReport 导入报告, bool 是否已下推完成选页, error 导入错误
+func importPDFForConvert(ctx context.Context, input *Input, options ImportOptions, pages []int, pageRange string) (*Editor, ImportReport, bool, error) {
+	hasSelection := len(pages) > 0 || strings.TrimSpace(pageRange) != ""
+	session, err := newPDFImportWithConfig(ctx, input, options, pdfImportConfig{
+		pages:     pages,
+		pageRange: pageRange,
+		oneShot:   true,
+	})
+	if err != nil {
+		return nil, ImportReport{}, hasSelection, err
+	}
+	defer session.Close()
+	editor, report, err := session.Finish(ctx)
+	return editor, report, hasSelection, err
+}
+
+// newPDFImportWithConfig 建立PDF页面索引与文档信息，支持按需选页前置校验下推与一次性模式
+// 入参: ctx 取消Context, input 调用方持有的输入源, options 转换选项, cfg 内部配置
+// 返回: *pdfImport 转换会话, error 读取或页码校验错误
+func newPDFImportWithConfig(ctx context.Context, input *Input, options ImportOptions, cfg pdfImportConfig) (*pdfImport, error) {
 	if options.Runtime == nil {
 		options.Runtime, _ = NewRuntime(RuntimeOptions{})
 	}
@@ -332,8 +571,8 @@ func newPDFImport(ctx context.Context, input *Input, options ImportOptions) (*pd
 	editor.SetRenderBackends(renderer.Backends())
 	editor.fontDirs, editor.fontFS = renderer.FontSources()
 	editor.fontSourcesCache = renderer.fontSourcesCache
-	importer := &pdfImporter{runtime: options.Runtime, ctx: ctx, editor: editor, renderer: renderer, report: ImportReport{InputFormat: FormatPDF, Documents: 1}, rasterDPI: rasterDPI, page: -1, fontIDs: map[*pdfgo.Font]string{}, fonts: map[*pdfgo.Font]*pdfImportedFont{}, pages: map[pdfgo.Reference]*pdfgo.Page{}, pageIDs: map[pdfgo.Reference]string{}, structureBindings: &pdfStructureBindings{}}
-	readOptions := pdfgo.ReaderOptions{Password: options.Password, PasswordUTF8: options.PasswordUTF8, ShapeText: importer.shapePDFText, Workers: conversionWorkers(ctx)}
+	importer := &pdfImporter{runtime: options.Runtime, ctx: ctx, editor: editor, renderer: renderer, report: ImportReport{InputFormat: FormatPDF, Documents: 1}, rasterDPI: rasterDPI, fastPreview: options.FastPreview, page: -1, fontIDs: map[*pdfgo.Font]string{}, fonts: map[*pdfgo.Font]*pdfImportedFont{}, pages: map[pdfgo.Reference]*pdfgo.Page{}, pageIDs: map[pdfgo.Reference]string{}, structureBindings: &pdfStructureBindings{}, sharedImages: newPDFSharedImageCacheWithRuntime(options.Runtime), sharedFonts: newPDFSharedFontCache(), sharedThreeD: newPDFSharedThreeDCache(), compositePool: &pdfCompositePool{}, localBuf: &pdfCompositeLocalBuf{}, nodeArena: acquirePDFNodeArena(), inParallelTiles: &atomic.Int32{}}
+	readOptions := pdfgo.ReaderOptions{Password: options.Password, PasswordUTF8: options.PasswordUTF8, ShapeText: importer.shapePDFText, Workers: conversionWorkers(ctx), CachePolicy: pdfgo.CacheStreaming, MaxStreamBytes: options.Runtime.pdfMaxStreamBytes()}
 	if !options.Strict {
 		importer.warning = func(warning pdfgo.Diagnostic) {
 			warning.Page = importer.page + 1
@@ -341,7 +580,8 @@ func newPDFImport(ctx context.Context, input *Input, options ImportOptions) (*pd
 		}
 		readOptions.Warning = importer.warning
 	}
-	reader, err := pdfgo.NewReaderWithOptions(&pdfImportInput{input: input, importer: importer}, input.Size(), readOptions)
+	inputCache := newPDFInputPageCache(input)
+	reader, err := pdfgo.NewReaderWithOptions(&pdfImportInput{input: input, cache: inputCache, importer: importer}, input.Size(), readOptions)
 	if err != nil {
 		return nil, wrapPDFOpenError(err, len(options.Password) > 0)
 	}
@@ -366,25 +606,9 @@ func newPDFImport(ctx context.Context, input *Input, options ImportOptions) (*pd
 			profile = intent.Profile
 		}
 		if applicable {
-			reopenOptions := readOptions
-			reopenOptions.DeviceColorProfile = profile
-			suppressOpenWarnings := true
-			if reopenOptions.Warning != nil {
-				reopenWarning := reopenOptions.Warning
-				reopenOptions.Warning = func(warning pdfgo.Diagnostic) {
-					if !suppressOpenWarnings {
-						reopenWarning(warning)
-					}
-				}
-			}
-			reopened, err := pdfgo.NewReaderWithOptions(&pdfImportInput{input: input, importer: importer}, input.Size(), reopenOptions)
-			suppressOpenWarnings = false
-			if err != nil {
+			if err := reader.SetDeviceColorProfile(profile); err != nil {
 				return nil, fmt.Errorf("import PDF device color profile: %w", err)
 			}
-			reader.Close()
-			reader = reopened
-			importer.reader = reader
 		} else {
 			if options.Strict {
 				return nil, &pdfgo.UnsupportedError{Feature: "PDF output intent conversion"}
@@ -396,7 +620,7 @@ func newPDFImport(ctx context.Context, input *Input, options ImportOptions) (*pd
 	importer.resolveFile = adaptPDFFileResolver(options.ResolveFile)
 	importer.resolveReference = adaptPDFReferenceResolver(options.ResolveReference)
 	importer.compression = options.Compression
-	importer.references = &codecpdf.ReferenceCache{}
+	importer.references = &codecpdf.ReferenceCache{MaxStreamBytes: importer.runtime.pdfMaxStreamBytes()}
 	defer func() {
 		if !keep {
 			importer.references.Close()
@@ -406,33 +630,85 @@ func newPDFImport(ctx context.Context, input *Input, options ImportOptions) (*pd
 	if err := progress.report("pages", 0, 0); err != nil {
 		return nil, err
 	}
-	err = reader.WalkPages(ctx, func(index int, page *pdfgo.Page) error {
-		_, width, height := codecpdf.PageMatrix(page)
-		if _, err := editor.AddPage(width, height); err != nil {
-			return err
+	hasSelection := len(cfg.pages) > 0 || strings.TrimSpace(cfg.pageRange) != ""
+	if hasSelection {
+		var allPages []*pdfgo.Page
+		err = reader.WalkPages(ctx, func(_ int, page *pdfgo.Page) error {
+			allPages = append(allPages, page)
+			return nil
+		})
+		if err != nil {
+			return nil, err
 		}
-		importer.pages[page.Reference] = page
-		importer.pageOrder = append(importer.pageOrder, page)
-		importer.pageIDs[page.Reference] = editor.pages[index].ID
-		importer.pageIndexes[page.Reference] = index
-		return progress.report("pages", index+1, 0)
-	})
-	if err != nil {
-		return nil, err
+		if len(allPages) == 0 {
+			return nil, fmt.Errorf("PDF contains no pages")
+		}
+		selected := cfg.pages
+		if strings.TrimSpace(cfg.pageRange) != "" {
+			selected, err = ParsePageRange(cfg.pageRange, len(allPages))
+			if err != nil {
+				return nil, err
+			}
+		}
+		indices, err := exportPageIndices(len(allPages), selected)
+		if err != nil {
+			return nil, err
+		}
+		if len(indices) < len(allPages) {
+			importer.selectedOnly = true
+			importer.sourcePages = make(map[pdfgo.Reference]bool, len(allPages))
+			for _, page := range allPages {
+				importer.sourcePages[page.Reference] = true
+			}
+		}
+		for newIdx, srcIdx := range indices {
+			page := allPages[srcIdx]
+			_, width, height := codecpdf.PageMatrix(page)
+			if _, err := editor.AddPage(pdfRoundMM(width), pdfRoundMM(height)); err != nil {
+				return nil, err
+			}
+			importer.pages[page.Reference] = page
+			importer.pageOrder = append(importer.pageOrder, page)
+			importer.pageIDs[page.Reference] = editor.pages[newIdx].ID
+			importer.pageIndexes[page.Reference] = newIdx
+			if err := progress.report("pages", newIdx+1, len(indices)); err != nil {
+				return nil, err
+			}
+		}
+	} else {
+		err = reader.WalkPages(ctx, func(index int, page *pdfgo.Page) error {
+			_, width, height := codecpdf.PageMatrix(page)
+			if _, err := editor.AddPage(pdfRoundMM(width), pdfRoundMM(height)); err != nil {
+				return err
+			}
+			importer.pages[page.Reference] = page
+			importer.pageOrder = append(importer.pageOrder, page)
+			importer.pageIDs[page.Reference] = editor.pages[index].ID
+			importer.pageIndexes[page.Reference] = index
+			return progress.report("pages", index+1, 0)
+		})
+		if err != nil {
+			return nil, err
+		}
 	}
+	navigationPending := false
 	if len(editor.pages) != 0 {
 		importer.page = -1
 		if err := importer.documentMetadata(ctx, options.Strict); err != nil {
 			return nil, fmt.Errorf("import PDF metadata: %w", err)
 		}
-		if err := importer.documentAttachments(ctx); err != nil {
-			return nil, fmt.Errorf("import PDF attachments: %w", err)
-		}
-		if err := importer.outlines(ctx); err != nil {
-			return nil, fmt.Errorf("import PDF outlines: %w", err)
-		}
-		if err := importer.documentOpenActions(ctx); err != nil {
-			return nil, fmt.Errorf("import PDF document actions: %w", err)
+		if options.LazyNavigation {
+			navigationPending = true
+		} else {
+			if err := importer.documentAttachments(ctx); err != nil {
+				return nil, fmt.Errorf("import PDF attachments: %w", err)
+			}
+			if err := importer.outlines(ctx); err != nil {
+				return nil, fmt.Errorf("import PDF outlines: %w", err)
+			}
+			if err := importer.documentOpenActions(ctx); err != nil {
+				return nil, fmt.Errorf("import PDF document actions: %w", err)
+			}
 		}
 		if options.Strict {
 			if err := importer.prepareStructure(ctx); err != nil {
@@ -448,7 +724,7 @@ func newPDFImport(ctx context.Context, input *Input, options ImportOptions) (*pd
 		return nil, err
 	}
 	keep = true
-	return &pdfImport{input: input, importer: importer, options: options, docID: editor.Info.DocID, ready: make([]bool, len(editor.pages)), syncMu: &sync.RWMutex{}}, nil
+	return &pdfImport{input: input, inputCache: inputCache, importer: importer, options: options, docID: editor.Info.DocID, ready: make([]bool, len(editor.pages)), syncMu: &sync.RWMutex{}, navigationPending: navigationPending, oneShot: cfg.oneShot}, nil
 }
 
 // hashPDFObject 按确定性规范序列化PDF对象写入哈希，间接引用保留对象编号
@@ -579,7 +855,7 @@ func clearGraphicObjectID(object *GraphicObject) {
 // 入参: space 颜色空间定义, profileData ICC配置文件字节
 // 返回: [32]byte 颜色空间特征摘要
 func colorSpaceResourceDigest(space ColorSpace, profileData []byte) [32]byte {
-	h := sha256.New()
+	h := newPDFDualMapHash()
 	var buf [8]byte
 	writeU64 := func(v uint64) {
 		binary.LittleEndian.PutUint64(buf[:], v)
@@ -694,6 +970,582 @@ func adaptPDFReferenceResolver(resolver PDFReferenceResolver) codecpdf.Reference
 			Password:     source.Password,
 			PasswordUTF8: source.PasswordUTF8,
 		}, nil
+	}
+}
+
+// remapGraphicObjects 强类型零装箱递归重映射图形对象中的字体、图像、颜色空间及复合图形资源标识
+// 入参: objects 待重映射对象切片, idMap 旧标识到新标识映射表
+func remapGraphicObjects(objects []GraphicObject, idMap map[string]string) {
+	if len(idMap) == 0 || len(objects) == 0 {
+		return
+	}
+	hasChange := false
+	chained := false
+	for k, v := range idMap {
+		if k == v {
+			continue
+		}
+		hasChange = true
+		if !chained {
+			if next, ok := idMap[v]; ok && next != v {
+				chained = true
+			}
+		}
+	}
+	if !hasChange {
+		return
+	}
+	state := pdfRemapState{idMap: idMap, chained: chained}
+	for i := range objects {
+		state.remapOne(&objects[i])
+	}
+}
+
+// cloneMemoryPageContent 深拷贝单页内容，仅保留Objects供常驻阅读器零XML往返直挂
+// 入参: ctx 取消上下文, page 编辑器内存页面
+// 返回: *PageContent 独立隔离的页面内容副本, error 取消错误
+func cloneMemoryPageContent(ctx context.Context, page PageContent) (*PageContent, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	copied := page
+	copied.XMLName = xml.Name{Space: ofdNamespace2016, Local: "Page"}
+	copied.pageResources = nil
+	copied.Template = slices.Clone(page.Template)
+	copied.PageRes = slices.Clone(page.PageRes)
+	copied.Actions = cloneEditorData(page.Actions)
+	if len(page.Content.Layer) != 0 {
+		layers := make([]Layer, len(page.Content.Layer))
+		for i, srcLayer := range page.Content.Layer {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			layer := Layer{ID: srcLayer.ID, Type: srcLayer.Type, DrawParam: srcLayer.DrawParam}
+			if len(srcLayer.Objects) != 0 {
+				objects := make([]GraphicObject, len(srcLayer.Objects))
+				for j, object := range srcLayer.Objects {
+					if j&255 == 0 {
+						if err := ctx.Err(); err != nil {
+							return nil, err
+						}
+					}
+					objects[j] = copyEditorGraphicObject(object)
+				}
+				layer.Objects = objects
+			} else {
+				layer = copyEditorLayer(srcLayer)
+			}
+			layers[i] = layer
+		}
+		copied.Content.Layer = layers
+	} else {
+		copied.Content.Layer = nil
+	}
+	return &copied, ctx.Err()
+}
+
+// isPDFImportCanceled 判断导入错误是否源于上下文取消或超时
+// 入参: ctx 取消上下文, err 返回错误
+// 返回: bool 是否为取消或超时错误
+func isPDFImportCanceled(ctx context.Context, err error) bool {
+	return err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx != nil && ctx.Err() != nil)
+}
+
+// pdfUsesDefaultBackends 判断PDF导入依赖的渲染后端是否均为默认实现，决定是否启用并行页面导入
+// 入参: b 渲染器后端组合
+// 返回: bool 是否全为默认后端
+func pdfUsesDefaultBackends(b RenderBackends) bool {
+	def := defaultRenderBackends()
+	return sameBackend(b.FontResources, def.FontResources) &&
+		sameBackend(b.Fonts, def.Fonts) &&
+		sameBackend(b.Geometry, def.Geometry) &&
+		sameBackend(b.Compiler, def.Compiler) &&
+		sameBackend(b.Raster, def.Raster) &&
+		sameBackend(b.SVG, def.SVG) &&
+		sameBackend(b.PDF, def.PDF) &&
+		sameBackend(b.XPS, def.XPS)
+}
+
+// cloneResourceFilesByKind 深拷贝资源类别到声明文件路径的二级映射表
+// 入参: src 源映射表
+// 返回: map[string]map[string]string 独立副本
+func cloneResourceFilesByKind(src map[string]map[string]string) map[string]map[string]string {
+	if len(src) == 0 {
+		return make(map[string]map[string]string)
+	}
+	dst := make(map[string]map[string]string, len(src))
+	for k, bucket := range src {
+		dst[k] = maps.Clone(bucket)
+	}
+	return dst
+}
+
+// readAt 并发安全地从32KB直接映射只读页缓存读取区间字节，超大块直接透传避免污染缓存
+// 入参: ctx 取消Context, dst 目标缓冲, off 起始文件偏移
+// 返回: int 实际读取字节数, error 读取、EOF或取消错误
+func (c *pdfInputPageCache) readAt(ctx context.Context, dst []byte, off int64) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	if off < 0 {
+		return 0, fmt.Errorf("negative read offset")
+	}
+	if off >= c.size {
+		return 0, io.EOF
+	}
+	if len(dst) > pdfInputPassBytes {
+		return c.input.ReadAt(dst, off)
+	}
+	total := 0
+	for total < len(dst) {
+		curOff := off + int64(total)
+		if curOff >= c.size {
+			return total, io.EOF
+		}
+		blockIdx := curOff >> pdfInputBlockShift
+		inBlock := int(curOff & (pdfInputBlockSize - 1))
+		slot := &c.slots[blockIdx&(pdfInputCacheSlots-1)]
+		slot.mu.RLock()
+		if slot.block == blockIdx {
+			avail := slot.length - inBlock
+			if avail <= 0 {
+				slot.mu.RUnlock()
+				return total, io.EOF
+			}
+			n := copy(dst[total:], slot.data[inBlock:slot.length])
+			slot.mu.RUnlock()
+			total += n
+			continue
+		}
+		slot.mu.RUnlock()
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		slot.mu.Lock()
+		if slot.block != blockIdx {
+			if slot.data == nil {
+				slot.data = make([]byte, pdfInputBlockSize)
+			}
+			slot.block = -1
+			slot.length = 0
+			blockStart := blockIdx << pdfInputBlockShift
+			want := int(min(int64(pdfInputBlockSize), c.size-blockStart))
+			filled := 0
+			var readErr error
+			for filled < want {
+				nr, err := c.input.ReadAt(slot.data[filled:want], blockStart+int64(filled))
+				filled += nr
+				if err != nil {
+					readErr = err
+					break
+				}
+				if nr == 0 {
+					readErr = io.ErrUnexpectedEOF
+					break
+				}
+			}
+			if readErr != nil && !errors.Is(readErr, io.EOF) {
+				slot.mu.Unlock()
+				return total, readErr
+			}
+			if filled == 0 {
+				slot.mu.Unlock()
+				return total, io.EOF
+			}
+			slot.block = blockIdx
+			slot.length = filled
+		}
+		if inBlock >= slot.length {
+			slot.mu.Unlock()
+			return total, io.EOF
+		}
+		n := copy(dst[total:], slot.data[inBlock:slot.length])
+		slot.mu.Unlock()
+		total += n
+	}
+	return total, nil
+}
+
+// Write 将字节流同时写入两路独立maphash累加器
+// 入参: p 输入字节切片
+// 返回: int 写入字节数, error 恒为nil
+func (h *pdfDualMapHash) Write(p []byte) (int, error) {
+	_, _ = h.h1.Write(p)
+	_, _ = h.h2.Write(p)
+	return len(p), nil
+}
+
+// Sum 输出32字节去重键副本以兼容既有摘要映射表类型
+// 入参: b 目标追加切片
+// 返回: []byte 追加32字节指纹后的切片
+func (h *pdfDualMapHash) Sum(b []byte) []byte {
+	var out [32]byte
+	s1 := h.h1.Sum64()
+	s2 := h.h2.Sum64()
+	binary.LittleEndian.PutUint64(out[0:8], s1)
+	binary.LittleEndian.PutUint64(out[8:16], s2)
+	binary.LittleEndian.PutUint64(out[16:24], s1^s2)
+	out[24] = 0x5B
+	return append(b, out[:]...)
+}
+
+// Reset 重置双路maphash状态
+func (h *pdfDualMapHash) Reset() {
+	h.h1.Reset()
+	h.h2.Reset()
+}
+
+// Size 返回输出指纹字节数
+// 返回: int 32字节
+func (h *pdfDualMapHash) Size() int { return 32 }
+
+// BlockSize 返回推荐块大小
+// 返回: int 64字节
+func (h *pdfDualMapHash) BlockSize() int { return 64 }
+
+// remapID 原地替换单个非空资源标识
+// 入参: id 待替换标识指针
+func (s *pdfRemapState) remapID(id *string) {
+	if *id == "" {
+		return
+	}
+	if next, ok := s.idMap[*id]; ok {
+		*id = next
+	}
+}
+
+// remapShdColor 原地重映射渐变节点颜色空间标识
+// 入参: color 渐变颜色指针
+func (s *pdfRemapState) remapShdColor(color *ShdColor) {
+	if color == nil {
+		return
+	}
+	if s.chained {
+		if _, ok := s.seenShdCol[color]; ok {
+			return
+		}
+		if s.seenShdCol == nil {
+			s.seenShdCol = make(map[*ShdColor]struct{}, 8)
+		}
+		s.seenShdCol[color] = struct{}{}
+	}
+	s.remapID(&color.ColorSpace)
+}
+
+// remapColor 递归重映射填充或描边颜色及其渐变、底纹中的资源标识
+// 入参: color 填充或描边颜色指针
+func (s *pdfRemapState) remapColor(color *FillColor) {
+	if color == nil {
+		return
+	}
+	if s.chained {
+		if _, ok := s.seenColor[color]; ok {
+			return
+		}
+		if s.seenColor == nil {
+			s.seenColor = make(map[*FillColor]struct{}, 16)
+		}
+		s.seenColor[color] = struct{}{}
+	}
+	s.remapID(&color.ColorSpace)
+	if color.AxialShd != nil {
+		skip := false
+		if s.chained {
+			if _, ok := s.seenAxial[color.AxialShd]; ok {
+				skip = true
+			} else {
+				if s.seenAxial == nil {
+					s.seenAxial = make(map[*AxialShd]struct{}, 4)
+				}
+				s.seenAxial[color.AxialShd] = struct{}{}
+			}
+		}
+		if !skip {
+			for i := range color.AxialShd.Segment {
+				s.remapShdColor(&color.AxialShd.Segment[i].Color)
+			}
+		}
+	}
+	if color.RadialShd != nil {
+		skip := false
+		if s.chained {
+			if _, ok := s.seenRadial[color.RadialShd]; ok {
+				skip = true
+			} else {
+				if s.seenRadial == nil {
+					s.seenRadial = make(map[*RadialShd]struct{}, 4)
+				}
+				s.seenRadial[color.RadialShd] = struct{}{}
+			}
+		}
+		if !skip {
+			for i := range color.RadialShd.Segment {
+				s.remapShdColor(&color.RadialShd.Segment[i].Color)
+			}
+		}
+	}
+	if color.GouraudShd != nil {
+		skip := false
+		if s.chained {
+			if _, ok := s.seenGour[color.GouraudShd]; ok {
+				skip = true
+			} else {
+				if s.seenGour == nil {
+					s.seenGour = make(map[*GouraudShd]struct{}, 4)
+				}
+				s.seenGour[color.GouraudShd] = struct{}{}
+			}
+		}
+		if !skip {
+			for i := range color.GouraudShd.Point {
+				s.remapShdColor(&color.GouraudShd.Point[i].Color)
+			}
+			s.remapShdColor(color.GouraudShd.BackColor)
+		}
+	}
+	if color.LaGouraudShd != nil {
+		skip := false
+		if s.chained {
+			if _, ok := s.seenLaGour[color.LaGouraudShd]; ok {
+				skip = true
+			} else {
+				if s.seenLaGour == nil {
+					s.seenLaGour = make(map[*LaGouraudShd]struct{}, 4)
+				}
+				s.seenLaGour[color.LaGouraudShd] = struct{}{}
+			}
+		}
+		if !skip {
+			for i := range color.LaGouraudShd.Point {
+				s.remapShdColor(&color.LaGouraudShd.Point[i].Color)
+			}
+			s.remapShdColor(color.LaGouraudShd.BackColor)
+		}
+	}
+	if color.Pattern != nil {
+		if _, ok := s.seenPat[color.Pattern]; !ok {
+			if s.seenPat == nil {
+				s.seenPat = make(map[*Pattern]struct{}, 4)
+			}
+			s.seenPat[color.Pattern] = struct{}{}
+			cell := &color.Pattern.CellContent
+			s.remapID(&cell.Thumbnail)
+			for i := range cell.Objects {
+				s.remapOne(&cell.Objects[i])
+			}
+			for i := range cell.TextObject {
+				s.remapText(&cell.TextObject[i])
+			}
+			for i := range cell.PathObject {
+				s.remapPath(&cell.PathObject[i])
+			}
+			for i := range cell.ImageObject {
+				s.remapImage(&cell.ImageObject[i])
+			}
+			for i := range cell.CompositeObject {
+				s.remapComposite(&cell.CompositeObject[i])
+			}
+			for i := range cell.PageBlock {
+				s.remapPageBlock(&cell.PageBlock[i])
+			}
+		}
+	}
+}
+
+// remapClips 递归重映射裁剪区域内文本与路径对象的资源标识
+// 入参: clips 裁剪集合指针
+func (s *pdfRemapState) remapClips(clips *Clips) {
+	if clips == nil {
+		return
+	}
+	if _, ok := s.seenClips[clips]; ok {
+		return
+	}
+	if s.seenClips == nil {
+		s.seenClips = make(map[*Clips]struct{}, 8)
+	}
+	s.seenClips[clips] = struct{}{}
+	for i := range clips.Clip {
+		for j := range clips.Clip[i].Area {
+			area := &clips.Clip[i].Area[j]
+			s.remapID(&area.DrawParam)
+			for k := range area.Text {
+				s.remapText(&area.Text[k])
+			}
+			for k := range area.Path {
+				s.remapPath(&area.Path[k])
+			}
+		}
+	}
+}
+
+// remapText 原地重映射文本对象的字体、绘制参数、颜色与裁剪资源标识
+// 入参: text 文本对象指针
+func (s *pdfRemapState) remapText(text *TextObject) {
+	if text == nil {
+		return
+	}
+	if s.chained {
+		if _, ok := s.seenText[text]; ok {
+			return
+		}
+		if s.seenText == nil {
+			s.seenText = make(map[*TextObject]struct{}, 16)
+		}
+		s.seenText[text] = struct{}{}
+	}
+	s.remapID(&text.Font)
+	s.remapID(&text.DrawParam)
+	if text.FillColor != nil {
+		s.remapColor(text.FillColor)
+	}
+	if text.StrokeColor != nil {
+		s.remapColor((*FillColor)(text.StrokeColor))
+	}
+	if text.Clips != nil {
+		s.remapClips(text.Clips)
+	}
+}
+
+// remapPath 原地重映射路径对象的绘制参数、颜色与裁剪资源标识
+// 入参: path 路径对象指针
+func (s *pdfRemapState) remapPath(path *PathObject) {
+	if path == nil {
+		return
+	}
+	if s.chained {
+		if _, ok := s.seenPath[path]; ok {
+			return
+		}
+		if s.seenPath == nil {
+			s.seenPath = make(map[*PathObject]struct{}, 16)
+		}
+		s.seenPath[path] = struct{}{}
+	}
+	s.remapID(&path.DrawParam)
+	if path.FillColor != nil {
+		s.remapColor(path.FillColor)
+	}
+	if path.StrokeColor != nil {
+		s.remapColor((*FillColor)(path.StrokeColor))
+	}
+	if path.Clips != nil {
+		s.remapClips(path.Clips)
+	}
+}
+
+// remapImage 原地重映射图像对象的媒体、遮罩、替代、边框与裁剪资源标识
+// 入参: img 图像对象指针
+func (s *pdfRemapState) remapImage(img *ImageObject) {
+	if img == nil {
+		return
+	}
+	if s.chained {
+		if _, ok := s.seenImage[img]; ok {
+			return
+		}
+		if s.seenImage == nil {
+			s.seenImage = make(map[*ImageObject]struct{}, 8)
+		}
+		s.seenImage[img] = struct{}{}
+	}
+	s.remapID(&img.ResourceID)
+	s.remapID(&img.ImageMask)
+	s.remapID(&img.Substitution)
+	s.remapID(&img.DrawParam)
+	if img.Clips != nil {
+		s.remapClips(img.Clips)
+	}
+	if img.Border != nil {
+		skip := false
+		if s.chained {
+			if _, ok := s.seenBorder[img.Border]; ok {
+				skip = true
+			} else {
+				if s.seenBorder == nil {
+					s.seenBorder = make(map[*ImageBorder]struct{}, 4)
+				}
+				s.seenBorder[img.Border] = struct{}{}
+			}
+		}
+		if !skip && img.Border.BorderColor != nil {
+			s.remapColor((*FillColor)(img.Border.BorderColor))
+		}
+	}
+}
+
+// remapComposite 原地重映射复合图形对象的引用、绘制参数与裁剪资源标识
+// 入参: comp 复合图形对象指针
+func (s *pdfRemapState) remapComposite(comp *CompositeObject) {
+	if comp == nil {
+		return
+	}
+	if s.chained {
+		if _, ok := s.seenComp[comp]; ok {
+			return
+		}
+		if s.seenComp == nil {
+			s.seenComp = make(map[*CompositeObject]struct{}, 8)
+		}
+		s.seenComp[comp] = struct{}{}
+	}
+	s.remapID(&comp.ResourceID)
+	s.remapID(&comp.DrawParam)
+	if comp.Clips != nil {
+		s.remapClips(comp.Clips)
+	}
+}
+
+// remapPageBlock 递归重映射页块内全部图形对象的资源标识
+// 入参: block 页块指针
+func (s *pdfRemapState) remapPageBlock(block *PageBlock) {
+	if block == nil {
+		return
+	}
+	if s.chained {
+		if _, ok := s.seenBlock[block]; ok {
+			return
+		}
+		if s.seenBlock == nil {
+			s.seenBlock = make(map[*PageBlock]struct{}, 8)
+		}
+		s.seenBlock[block] = struct{}{}
+	}
+	for i := range block.Objects {
+		s.remapOne(&block.Objects[i])
+	}
+	for i := range block.TextObject {
+		s.remapText(&block.TextObject[i])
+	}
+	for i := range block.PathObject {
+		s.remapPath(&block.PathObject[i])
+	}
+	for i := range block.ImageObject {
+		s.remapImage(&block.ImageObject[i])
+	}
+	for i := range block.CompositeObject {
+		s.remapComposite(&block.CompositeObject[i])
+	}
+	for i := range block.PageBlock {
+		s.remapPageBlock(&block.PageBlock[i])
+	}
+}
+
+// remapOne 分派重映射单个图形包装对象
+// 入参: obj 图形对象指针
+func (s *pdfRemapState) remapOne(obj *GraphicObject) {
+	switch obj.Type {
+	case "TextObject", "Text":
+		s.remapText(obj.TextObject)
+	case "PathObject", "Path":
+		s.remapPath(obj.PathObject)
+	case "ImageObject":
+		s.remapImage(obj.ImageObject)
+	case "CompositeObject":
+		s.remapComposite(obj.CompositeObject)
 	}
 }
 
@@ -824,1201 +1676,6 @@ func (p *pdfImporter) restoreWarningState(state pdfWarningState) {
 	}
 }
 
-// remapGraphicObjects 递归重映射图形对象中的字体、图像、颜色空间及复合图形资源标识
-// 入参: objects 待重映射对象切片, idMap 旧标识到新标识映射表
-func remapGraphicObjects(objects []GraphicObject, idMap map[string]string) {
-	if len(idMap) == 0 {
-		return
-	}
-	seen := make(map[any]bool)
-	remapID := func(id *string) {
-		if id == nil || *id == "" || seen[id] {
-			return
-		}
-		seen[id] = true
-		if next, ok := idMap[*id]; ok {
-			*id = next
-		}
-	}
-	var remapColor func(color *FillColor)
-	var remapClips func(clips *Clips)
-	var remapText func(text *TextObject)
-	var remapPath func(path *PathObject)
-	var remapImage func(img *ImageObject)
-	var remapComposite func(comp *CompositeObject)
-	var remapPageBlock func(block *PageBlock)
-	var remapOne func(obj *GraphicObject)
-	remapShdColor := func(color *ShdColor) {
-		if color == nil || seen[color] {
-			return
-		}
-		seen[color] = true
-		remapID(&color.ColorSpace)
-	}
-	remapColor = func(color *FillColor) {
-		if color == nil || seen[color] {
-			return
-		}
-		seen[color] = true
-		remapID(&color.ColorSpace)
-		if color.AxialShd != nil && !seen[color.AxialShd] {
-			seen[color.AxialShd] = true
-			for i := range color.AxialShd.Segment {
-				remapShdColor(&color.AxialShd.Segment[i].Color)
-			}
-		}
-		if color.RadialShd != nil && !seen[color.RadialShd] {
-			seen[color.RadialShd] = true
-			for i := range color.RadialShd.Segment {
-				remapShdColor(&color.RadialShd.Segment[i].Color)
-			}
-		}
-		if color.GouraudShd != nil && !seen[color.GouraudShd] {
-			seen[color.GouraudShd] = true
-			for i := range color.GouraudShd.Point {
-				remapShdColor(&color.GouraudShd.Point[i].Color)
-			}
-			remapShdColor(color.GouraudShd.BackColor)
-		}
-		if color.LaGouraudShd != nil && !seen[color.LaGouraudShd] {
-			seen[color.LaGouraudShd] = true
-			for i := range color.LaGouraudShd.Point {
-				remapShdColor(&color.LaGouraudShd.Point[i].Color)
-			}
-			remapShdColor(color.LaGouraudShd.BackColor)
-		}
-		if color.Pattern != nil && !seen[color.Pattern] {
-			seen[color.Pattern] = true
-			cell := &color.Pattern.CellContent
-			remapID(&cell.Thumbnail)
-			for i := range cell.Objects {
-				remapOne(&cell.Objects[i])
-			}
-			for i := range cell.TextObject {
-				remapText(&cell.TextObject[i])
-			}
-			for i := range cell.PathObject {
-				remapPath(&cell.PathObject[i])
-			}
-			for i := range cell.ImageObject {
-				remapImage(&cell.ImageObject[i])
-			}
-			for i := range cell.CompositeObject {
-				remapComposite(&cell.CompositeObject[i])
-			}
-			for i := range cell.PageBlock {
-				remapPageBlock(&cell.PageBlock[i])
-			}
-		}
-	}
-	remapClips = func(clips *Clips) {
-		if clips == nil || seen[clips] {
-			return
-		}
-		seen[clips] = true
-		for i := range clips.Clip {
-			if seen[&clips.Clip[i]] {
-				continue
-			}
-			seen[&clips.Clip[i]] = true
-			for j := range clips.Clip[i].Area {
-				area := &clips.Clip[i].Area[j]
-				if seen[area] {
-					continue
-				}
-				seen[area] = true
-				remapID(&area.DrawParam)
-				for k := range area.Text {
-					remapText(&area.Text[k])
-				}
-				for k := range area.Path {
-					remapPath(&area.Path[k])
-				}
-			}
-		}
-	}
-	remapText = func(text *TextObject) {
-		if text == nil || seen[text] {
-			return
-		}
-		seen[text] = true
-		remapID(&text.Font)
-		remapID(&text.DrawParam)
-		remapColor(text.FillColor)
-		remapColor((*FillColor)(text.StrokeColor))
-		remapClips(text.Clips)
-	}
-	remapPath = func(path *PathObject) {
-		if path == nil || seen[path] {
-			return
-		}
-		seen[path] = true
-		remapID(&path.DrawParam)
-		remapColor(path.FillColor)
-		remapColor((*FillColor)(path.StrokeColor))
-		remapClips(path.Clips)
-	}
-	remapImage = func(img *ImageObject) {
-		if img == nil || seen[img] {
-			return
-		}
-		seen[img] = true
-		remapID(&img.ResourceID)
-		remapID(&img.ImageMask)
-		remapID(&img.Substitution)
-		remapID(&img.DrawParam)
-		remapClips(img.Clips)
-		if img.Border != nil && !seen[img.Border] {
-			seen[img.Border] = true
-			remapColor((*FillColor)(img.Border.BorderColor))
-		}
-	}
-	remapComposite = func(comp *CompositeObject) {
-		if comp == nil || seen[comp] {
-			return
-		}
-		seen[comp] = true
-		remapID(&comp.ResourceID)
-		remapID(&comp.DrawParam)
-		remapClips(comp.Clips)
-	}
-	remapPageBlock = func(block *PageBlock) {
-		if block == nil || seen[block] {
-			return
-		}
-		seen[block] = true
-		for i := range block.Objects {
-			remapOne(&block.Objects[i])
-		}
-		for i := range block.TextObject {
-			remapText(&block.TextObject[i])
-		}
-		for i := range block.PathObject {
-			remapPath(&block.PathObject[i])
-		}
-		for i := range block.ImageObject {
-			remapImage(&block.ImageObject[i])
-		}
-		for i := range block.CompositeObject {
-			remapComposite(&block.CompositeObject[i])
-		}
-		for i := range block.PageBlock {
-			remapPageBlock(&block.PageBlock[i])
-		}
-	}
-	remapOne = func(obj *GraphicObject) {
-		if obj == nil || seen[obj] {
-			return
-		}
-		seen[obj] = true
-		switch obj.Type {
-		case "TextObject", "Text":
-			remapText(&obj.TextObject)
-		case "PathObject", "Path":
-			remapPath(&obj.PathObject)
-		case "ImageObject":
-			remapImage(&obj.ImageObject)
-		case "CompositeObject":
-			remapComposite(&obj.CompositeObject)
-		}
-	}
-	for i := range objects {
-		remapOne(&objects[i])
-	}
-}
-
-// cloneMemoryPageContent 深拷贝单页内容，仅保留Objects供常驻阅读器零XML往返直挂
-// 入参: ctx 取消上下文, page 编辑器内存页面
-// 返回: *PageContent 独立隔离的页面内容副本, error 取消错误
-func cloneMemoryPageContent(ctx context.Context, page PageContent) (*PageContent, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	copied := page
-	copied.XMLName = xml.Name{Space: ofdNamespace2016, Local: "Page"}
-	copied.pageResources = nil
-	copied.Template = slices.Clone(page.Template)
-	copied.PageRes = slices.Clone(page.PageRes)
-	copied.Actions = cloneEditorData(page.Actions)
-	if len(page.Content.Layer) != 0 {
-		layers := make([]Layer, len(page.Content.Layer))
-		for i, srcLayer := range page.Content.Layer {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			layer := Layer{ID: srcLayer.ID, Type: srcLayer.Type, DrawParam: srcLayer.DrawParam}
-			if len(srcLayer.Objects) != 0 {
-				objects := make([]GraphicObject, len(srcLayer.Objects))
-				for j, object := range srcLayer.Objects {
-					if j&255 == 0 {
-						if err := ctx.Err(); err != nil {
-							return nil, err
-						}
-					}
-					objects[j] = copyEditorGraphicObject(object)
-				}
-				layer.Objects = objects
-			} else {
-				layer = copyEditorLayer(srcLayer)
-			}
-			layers[i] = layer
-		}
-		copied.Content.Layer = layers
-	} else {
-		copied.Content.Layer = nil
-	}
-	return &copied, ctx.Err()
-}
-
-// isPDFImportCanceled 判断导入错误是否源于上下文取消或超时
-// 入参: ctx 取消上下文, err 返回错误
-// 返回: bool 是否为取消或超时错误
-func isPDFImportCanceled(ctx context.Context, err error) bool {
-	return err != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx != nil && ctx.Err() != nil)
-}
-
-// pdfUsesDefaultBackends 判断PDF导入依赖的渲染后端是否均为默认实现，决定是否启用并行页面导入
-// 入参: b 渲染器后端组合
-// 返回: bool 是否全为默认后端
-func pdfUsesDefaultBackends(b RenderBackends) bool {
-	def := defaultRenderBackends()
-	return sameBackend(b.FontResources, def.FontResources) &&
-		sameBackend(b.Fonts, def.Fonts) &&
-		sameBackend(b.Geometry, def.Geometry) &&
-		sameBackend(b.Compiler, def.Compiler) &&
-		sameBackend(b.Raster, def.Raster) &&
-		sameBackend(b.SVG, def.SVG) &&
-		sameBackend(b.PDF, def.PDF) &&
-		sameBackend(b.XPS, def.XPS)
-}
-
-// Format 返回源文档格式标识
-// 返回: string 文档格式
-func (p *pdfImport) Format() string {
-	if p == nil || p.importer == nil {
-		return ""
-	}
-	return "pdf"
-}
-
-// DocumentCount 返回源文档数量
-// 返回: int 文档数量
-func (p *pdfImport) DocumentCount() int {
-	if p == nil || p.importer == nil {
-		return 0
-	}
-	return 1
-}
-
-// PageCount 返回文档页数
-// 返回: int 页面总数
-func (p *pdfImport) PageCount() int { return len(p.ready) }
-
-// Ready 返回指定页是否转换完成
-// 入参: index 页面索引，从0开始
-// 返回: bool 页面是否就绪
-func (p *pdfImport) Ready(index int) bool {
-	return index >= 0 && index < len(p.ready) && p.ready[index]
-}
-
-// SetEncryption 设置转换文档的输出加密方式，不改变PDF读取凭据
-// 入参: options 加密选项，nil取消输出加密
-// 返回: error 加密配置错误
-func (p *pdfImport) SetEncryption(options *EncryptionOptions) error {
-	if p.importer == nil {
-		return fmt.Errorf("PDF import is closed")
-	}
-	if p.finished || p.importer.editor == nil {
-		return fmt.Errorf("PDF import is finished")
-	}
-	if err := p.importer.editor.SetEncryption(options); err != nil {
-		return err
-	}
-	if p.encryptionOptions != nil {
-		clear(p.encryptionOptions.Password)
-	}
-	p.encryptionOptions = cloneEncryptionOptions(options)
-	return nil
-}
-
-// ConvertPage 转换指定页面，已完成的页面不重复处理
-// 入参: ctx 取消上下文, index 页面索引，从0开始
-// 返回: error 转换或取消错误
-func (p *pdfImport) ConvertPage(ctx context.Context, index int) (err error) {
-	if p.importer == nil {
-		return fmt.Errorf("PDF import is closed")
-	}
-	if p.finished || p.importer.editor == nil {
-		return fmt.Errorf("PDF import is finished")
-	}
-	if p.err != nil {
-		return p.err
-	}
-	if index < 0 || index >= len(p.ready) {
-		return fmt.Errorf("invalid page index: %d", index)
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if p.ready[index] {
-		return nil
-	}
-	importer := p.importer
-	savedPage := cloneEditorData(importer.editor.pages[index])
-	savedSource := importer.editor.source
-	savedOwnedReader := importer.editor.ownedReader
-	savedOwnedOwner := importer.editor.ownedOwner
-	savedOwnedTx := importer.editor.ownedTx
-	if savedSource != nil {
-		importer.editor.ownedOwner = nil
-	}
-	savedOrigins := maps.Clone(importer.editor.origins)
-	savedDestinations := importer.editor.pdfDestinations.clone()
-	savedAttachmentIDs := maps.Clone(importer.attachmentIDs)
-	savedMediaResources := maps.Clone(importer.mediaResources)
-	savedMediaInstances := maps.Clone(importer.mediaInstances)
-	savedModelAttachments := maps.Clone(importer.modelAttachments)
-	savedFontWarnings := maps.Clone(importer.fontWarnings)
-	savedHalftoneWarnings := maps.Clone(importer.halftoneWarnings)
-	savedHalftoneMessages := maps.Clone(importer.halftoneWarningMessages)
-	savedIsolatedGroupImages := maps.Clone(importer.isolatedGroupImages)
-	savedUsedReferences := importer.usedReferences
-	savedRenditionsHad := importer.renditions != nil
-	var savedRenditionMedia map[pdfgo.Reference][]pdfRenditionResource
-	if savedRenditionsHad {
-		savedRenditionMedia = maps.Clone(importer.renditions.media)
-	}
-	savedReport := importer.report
-	savedWarnings := importer.saveWarningState()
-	_, hadBodyCounts := importer.pageBodyCounts[index]
-	savedStructure := importer.structureBindings.snapshot()
-	defer func() {
-		if err == nil {
-			if importer.editor.source == savedSource {
-				importer.editor.ownedOwner = savedOwnedOwner
-			}
-			return
-		}
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
-			if importer.editor.ownedReader != nil && importer.editor.ownedReader != savedOwnedReader {
-				_ = importer.editor.ownedReader.Close()
-			}
-			importer.editor.pages[index] = savedPage
-			importer.editor.source = savedSource
-			importer.editor.origins = savedOrigins
-			importer.editor.ownedReader = savedOwnedReader
-			importer.editor.ownedOwner = savedOwnedOwner
-			importer.editor.ownedTx = savedOwnedTx
-			importer.editor.pdfDestinations = savedDestinations
-			importer.editor.previewPages = nil
-			importer.attachmentIDs = savedAttachmentIDs
-			importer.mediaResources = savedMediaResources
-			importer.mediaInstances = savedMediaInstances
-			importer.modelAttachments = savedModelAttachments
-			importer.fontWarnings = savedFontWarnings
-			importer.halftoneWarnings = savedHalftoneWarnings
-			importer.halftoneWarningMessages = savedHalftoneMessages
-			importer.isolatedGroupImages = savedIsolatedGroupImages
-			importer.usedReferences = savedUsedReferences
-			if !savedRenditionsHad {
-				importer.renditions = nil
-			} else if importer.renditions != nil {
-				importer.renditions.media = savedRenditionMedia
-			}
-			importer.clearPageState()
-			importer.report = savedReport
-			importer.restoreWarningState(savedWarnings)
-			if !hadBodyCounts {
-				delete(importer.pageBodyCounts, index)
-			}
-			if importer.structureBindings != nil {
-				importer.structureBindings.rollbackPage(savedPage.ID, importer.pageOrder[index].Reference, savedStructure)
-			}
-			p.ready[index] = false
-			return
-		}
-		if importer.editor.source == savedSource {
-			importer.editor.ownedOwner = savedOwnedOwner
-		}
-		p.err = err
-	}()
-	ctx = importer.runtime.context(ctx)
-	page := importer.pageOrder[index]
-	importer.beginPage(ctx, index, page)
-	if err := importer.pageOpenActions(ctx, page); err != nil {
-		return fmt.Errorf("import PDF page %d actions: %w", index+1, err)
-	}
-	baseT, baseP, baseI := importer.report.TextObjects, importer.report.PathObjects, importer.report.ImageObjects
-	if err := importer.compositePage(nil, func(visitor pdfgo.Visitor) error { return importer.reader.WalkPage(ctx, page, visitor) }); err != nil {
-		return fmt.Errorf("import PDF page %d: %w", index+1, err)
-	}
-	bodyMeta := pdfPageCompositeMeta{space: importer.compositeSpace, transferModel: importer.transferModel, transferBackdrop: importer.transferBackdrop}
-	if importer.pageBodyCounts == nil {
-		importer.pageBodyCounts = make(map[int][3]int)
-	}
-	importer.pageBodyCounts[index] = [3]int{
-		importer.report.TextObjects - baseT,
-		importer.report.PathObjects - baseP,
-		importer.report.ImageObjects - baseI,
-	}
-	if err := importer.annotations(ctx, page, p.options.Strict); err != nil {
-		return fmt.Errorf("import PDF page %d: %w", index+1, err)
-	}
-	if err := importer.commitAnnotations(); err != nil {
-		return fmt.Errorf("import PDF page %d: %w", index+1, err)
-	}
-	if err := importer.commitObjects(); err != nil {
-		return fmt.Errorf("import PDF page %d: %w", index+1, err)
-	}
-	importer.report.Pages++
-	if err := editorProgress(p.options.OnProgress).withContext(ctx).report("convert", importer.report.Pages, len(p.ready)); err != nil {
-		return err
-	}
-	importer.commitSeenForms(index)
-	if p.pageCompositeMeta == nil {
-		p.pageCompositeMeta = make(map[int]pdfPageCompositeMeta)
-	}
-	p.pageCompositeMeta[index] = bodyMeta
-	p.ready[index] = true
-	return nil
-}
-
-// Reader 创建指定页的独立阅读快照，其他页仅保留尺寸和标识
-// 未包含的页面返回ErrIncompleteDocument；index小于0时仅返回索引，完整编辑或导出须使用Finish
-// 入参: ctx 取消上下文, index 页面索引
-// 返回: *Reader 阅读快照, error 转换或构建错误
-func (p *pdfImport) Reader(ctx context.Context, index int) (*Reader, error) {
-	if p.importer == nil {
-		return nil, fmt.Errorf("PDF import is closed")
-	}
-	if p.finished || p.importer.editor == nil {
-		return nil, fmt.Errorf("PDF import is finished")
-	}
-	if p.err != nil {
-		return nil, p.err
-	}
-	if index >= 0 {
-		if err := p.ConvertPage(ctx, index); err != nil {
-			return nil, err
-		}
-	}
-	if p.live == nil {
-		skeleton, err := p.importer.editor.skeletonReader(ctx)
-		if err != nil {
-			return nil, err
-		}
-		next := &pdfLiveReader{}
-		next.bind(skeleton)
-		p.syncMu.Lock()
-		p.live = next
-		p.syncMu.Unlock()
-	}
-	if err := p.live.sync(ctx, p.importer.editor, index); err != nil {
-		return nil, err
-	}
-	return p.live.snapshot(index), nil
-}
-
-// SyncReader 按页增量同步已转换页面与新增资源到常驻阅读器，保留渲染器已有缓存
-// 入参: ctx 取消上下文, target 常驻阅读器, index 目标页面索引，小于0仅同步文档级新增资源
-// 返回: error 转换或同步错误
-func (p *pdfImport) SyncReader(ctx context.Context, target *Reader, index int) error {
-	if p.importer == nil {
-		return fmt.Errorf("PDF import is closed")
-	}
-	if p.finished || p.importer.editor == nil {
-		return fmt.Errorf("PDF import is finished")
-	}
-	if p.err != nil {
-		return p.err
-	}
-	if target == nil || target.doc == nil {
-		return fmt.Errorf("target reader is not initialized")
-	}
-	if index >= 0 {
-		if index >= len(target.doc.Pages.Page) {
-			return fmt.Errorf("invalid page index: %d", index)
-		}
-		if err := p.ConvertPage(ctx, index); err != nil {
-			return err
-		}
-	}
-	if p.targetSync == nil || p.targetSync.reader != target {
-		next := &pdfLiveReader{}
-		next.bind(target)
-		p.syncMu.Lock()
-		p.targetSync = next
-		p.syncMu.Unlock()
-	}
-	return p.targetSync.sync(ctx, p.importer.editor, index)
-}
-
-// PageSynced 返回指定页面是否已增量同步到目标常驻阅读器
-// 入参: target 常驻阅读器, index 页面索引，从0开始
-// 返回: bool 页面是否已同步
-func (p *pdfImport) PageSynced(target *Reader, index int) bool {
-	if p == nil || target == nil || target.doc == nil || index < 0 || index >= len(target.doc.Pages.Page) {
-		return false
-	}
-	p.syncMu.RLock()
-	defer p.syncMu.RUnlock()
-	if matched, synced := p.targetSync.pageSynced(target, index); matched {
-		return synced
-	}
-	return target.pageReady != nil && target.pageReady[target.doc.Pages.Page[index].ID]
-}
-
-// PageText 直接读取已转换页面的文字，不创建整本文档的阅读快照，不包含注解外观
-// 返回结果独立于转换会话，转换及提取失败时不返回部分文字
-// renderer的Reader不参与提取，提供的渲染器须与本次提取串行使用
-// 入参: ctx 取消上下文, index 零基页面索引, renderer 提取配置及字体来源缓存，nil沿用导入配置
-// 返回: *PageText 页面文字, error 转换、提取或关闭错误
-func (p *pdfImport) PageText(ctx context.Context, index int, renderer *Renderer) (*PageText, error) {
-	if err := p.ConvertPage(ctx, index); err != nil {
-		return nil, err
-	}
-	if p.live == nil {
-		skeleton, err := p.importer.editor.skeletonReader(ctx)
-		if err != nil {
-			return nil, err
-		}
-		next := &pdfLiveReader{}
-		next.bind(skeleton)
-		p.syncMu.Lock()
-		p.live = next
-		p.syncMu.Unlock()
-	}
-	if err := p.live.sync(ctx, p.importer.editor, index); err != nil {
-		return nil, err
-	}
-	if renderer == nil {
-		renderer = p.importer.renderer
-	}
-	renderer = renderer.childRenderer(p.live.reader)
-	return renderer.PageTextContext(ctx, &p.importer.editor.pages[index])
-}
-
-// PDFDestination 准备链接来源页并查询实时PDF定位语义，不修改已交付的阅读快照
-// 入参: ctx 取消上下文, index 链接来源页，小于0仅查询文档动作, dest OFD动作目标
-// 返回: PDFDestinationTarget 定位目标, bool 是否存在, error 页面转换或关闭错误
-func (p *pdfImport) PDFDestination(ctx context.Context, index int, dest Dest) (PDFDestinationTarget, bool, error) {
-	if p.importer == nil {
-		return PDFDestinationTarget{}, false, fmt.Errorf("PDF import is closed")
-	}
-	if p.finished || p.importer.editor == nil {
-		return PDFDestinationTarget{}, false, fmt.Errorf("PDF import is finished")
-	}
-	if p.err != nil {
-		return PDFDestinationTarget{}, false, p.err
-	}
-	if err := ctx.Err(); err != nil {
-		return PDFDestinationTarget{}, false, err
-	}
-	if index >= 0 {
-		if err := p.ConvertPage(ctx, index); err != nil {
-			return PDFDestinationTarget{}, false, err
-		}
-	}
-	if targets := p.importer.editor.pdfDestinations; targets != nil {
-		target, ok := targets.targets[pdfDestinationKey(dest)]
-		return target, ok, nil
-	}
-	return PDFDestinationTarget{}, false, nil
-}
-
-// Finish 转换尚未就绪的页面并补全文档结构，返回独立编辑文档
-// 入参: ctx 取消上下文
-// 返回: *Editor 编辑文档, ImportReport 转换统计, error 转换错误
-func (p *pdfImport) Finish(ctx context.Context) (*Editor, ImportReport, error) {
-	if p.importer == nil {
-		return nil, ImportReport{}, fmt.Errorf("PDF import is closed")
-	}
-	if p.finished || p.importer.editor == nil {
-		return nil, ImportReport{}, fmt.Errorf("PDF import is finished")
-	}
-	if p.err != nil {
-		return nil, ImportReport{}, p.err
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, ImportReport{}, err
-	}
-	p.importer.ctx = p.importer.runtime.context(ctx)
-	if err := p.importer.prepareStructure(p.importer.ctx); err != nil {
-		if !isPDFImportCanceled(ctx, err) {
-			p.err = err
-		}
-		return nil, ImportReport{}, fmt.Errorf("import PDF structure: %w", err)
-	}
-	if err := p.finishPages(ctx); err != nil {
-		if !isPDFImportCanceled(ctx, err) {
-			p.err = err
-		}
-		return nil, ImportReport{}, err
-	}
-	importer := p.importer
-	editor := importer.editor
-	savedPages := cloneEditorData(editor.pages)
-	savedResources := slices.Clone(editor.resources)
-	savedMaxID := editor.maxID
-	savedSource := editor.source
-	savedOwnedReader := editor.ownedReader
-	savedOwnedOwner := editor.ownedOwner
-	savedOwnedTx := editor.ownedTx
-	savedOrigins := maps.Clone(editor.origins)
-	savedReport := importer.report
-	savedWarnings := importer.saveWarningState()
-	savedStructure := importer.structureBindings.snapshotFinish()
-	if savedSource != nil {
-		editor.ownedOwner = nil
-	}
-	rollbackFinish := func() {
-		if editor.ownedReader != nil && editor.ownedReader != savedOwnedReader {
-			_ = editor.ownedReader.Close()
-		}
-		editor.pages = savedPages
-		editor.resources = savedResources
-		editor.maxID = savedMaxID
-		editor.source = savedSource
-		editor.ownedReader = savedOwnedReader
-		editor.ownedOwner = savedOwnedOwner
-		editor.ownedTx = savedOwnedTx
-		editor.origins = savedOrigins
-		editor.previewPages = nil
-		editor.nameCache = nil
-		importer.report = savedReport
-		importer.restoreWarningState(savedWarnings)
-		if importer.structureBindings != nil {
-			importer.structureBindings.rollbackFinish(savedStructure)
-		}
-		p.invalidateLiveAllPages()
-	}
-	importer.ctx = importer.runtime.context(ctx)
-	if err := importer.promoteTemplatePages(importer.ctx); err != nil {
-		if isPDFImportCanceled(ctx, err) {
-			rollbackFinish()
-		} else {
-			if editor.source == savedSource {
-				editor.ownedOwner = savedOwnedOwner
-			}
-			p.err = err
-		}
-		return nil, ImportReport{}, fmt.Errorf("promote PDF templates: %w", err)
-	}
-	p.invalidateLiveAllPages()
-	if err := importer.documentStructures(importer.ctx); err != nil {
-		if isPDFImportCanceled(ctx, err) {
-			rollbackFinish()
-		} else {
-			if editor.source == savedSource {
-				editor.ownedOwner = savedOwnedOwner
-			}
-			p.err = err
-		}
-		return nil, ImportReport{}, fmt.Errorf("import PDF structure: %w", err)
-	}
-	if editor.source == savedSource {
-		editor.ownedOwner = savedOwnedOwner
-	}
-	p.docID = editor.Info.DocID
-	p.finished = true
-	importer.editor = nil
-	return editor, importer.report, nil
-}
-
-// Reset 放弃已转换内容并重建索引，保留文档标识及输出加密策略
-// 失败时保留原会话，已交付的阅读快照不受影响；输入源仍由调用方持有
-// 入参: ctx 本次重建的取消上下文
-// 返回: error 重建错误
-func (p *pdfImport) Reset(ctx context.Context) error {
-	if p.importer == nil {
-		return fmt.Errorf("PDF import is closed")
-	}
-	next, err := newPDFImport(ctx, p.input, p.options)
-	if err != nil {
-		return err
-	}
-	next.docID = p.docID
-	next.importer.editor.Info.DocID = p.docID
-	if p.encryptionOptions != nil {
-		if err := next.SetEncryption(p.encryptionOptions); err != nil {
-			_ = next.Close()
-			return err
-		}
-	}
-	p.Close()
-	*p = *next
-	return nil
-}
-
-// Close 释放PDF索引、引用缓存和转换状态，不关闭调用方的输入源
-// 返回: error 关闭错误
-func (p *pdfImport) Close() error {
-	if p == nil || p.importer == nil {
-		return nil
-	}
-	p.syncMu.Lock()
-	live := p.live
-	p.live, p.targetSync = nil, nil
-	p.syncMu.Unlock()
-	if live != nil && live.reader != nil {
-		_ = live.reader.Close()
-	}
-	if !p.finished && p.importer.editor != nil {
-		_ = p.importer.editor.Close()
-	}
-	p.importer.references.Close()
-	err := p.importer.reader.Close()
-	p.importer = nil
-	p.ready, p.dupTemplates, p.pageCompositeMeta = nil, nil, nil
-	if p.encryptionOptions != nil {
-		clear(p.encryptionOptions.Password)
-		p.encryptionOptions = nil
-	}
-	clear(p.options.Password)
-	p.options = ImportOptions{}
-	p.input = nil
-	return err
-}
-
-// bind 为常驻阅读器初始化增量同步状态
-// 入参: reader 常驻阅读器
-func (l *pdfLiveReader) bind(reader *Reader) {
-	pageLocs := make(map[string]bool, len(reader.doc.Pages.Page))
-	for _, page := range reader.doc.Pages.Page {
-		pageLocs[cleanPackagePath(reader.ResPath(page.BaseLoc))] = true
-	}
-	l.mu.Lock()
-	l.reader = reader
-	l.syncedPages = make(map[int]bool)
-	l.readyPages = maps.Clone(reader.pageReady)
-	l.sourceFiles = make(map[string][]byte)
-	l.pageLocs = pageLocs
-	l.docResPath = reader.ResPath("DocumentRes.xml")
-	l.mu.Unlock()
-}
-
-// isSynced 线程安全地检查指定页面是否已在常驻阅读器中完成同步
-// 入参: index 零基页面索引
-// 返回: bool 是否已同步
-func (l *pdfLiveReader) isSynced(index int) bool {
-	if l == nil {
-		return false
-	}
-	l.mu.RLock()
-	synced := l.syncedPages[index]
-	l.mu.RUnlock()
-	return synced
-}
-
-// pageSynced 线程安全地校验目标阅读器匹配关系及页面同步状态
-// 入参: target 常驻阅读器, index 零基页面索引
-// 返回: bool 目标阅读器是否匹配, bool 页面是否已同步或就绪
-func (l *pdfLiveReader) pageSynced(target *Reader, index int) (bool, bool) {
-	if l == nil {
-		return false, false
-	}
-	l.mu.RLock()
-	if l.reader != target {
-		l.mu.RUnlock()
-		return false, false
-	}
-	synced := l.syncedPages[index] || (l.readyPages != nil && l.readyPages[target.doc.Pages.Page[index].ID])
-	l.mu.RUnlock()
-	return true, synced
-}
-
-// invalidatePages 线程安全地移除受模板变更影响的页面同步标记
-// 入参: pages 受影响的零基页面索引列表
-func (l *pdfLiveReader) invalidatePages(pages ...int) {
-	if l == nil {
-		return
-	}
-	l.mu.Lock()
-	for _, idx := range pages {
-		delete(l.syncedPages, idx)
-	}
-	l.mu.Unlock()
-}
-
-// invalidateAll 线程安全地清空全部已同步页面标记
-func (l *pdfLiveReader) invalidateAll() {
-	if l == nil {
-		return
-	}
-	l.mu.Lock()
-	clear(l.syncedPages)
-	l.mu.Unlock()
-}
-
-// sync 将新增页面、资源、注解、标引及目标映射以准备和原子提交两阶段同步到常驻阅读器
-// 入参: ctx 取消上下文, editor 导入编辑器, index 目标页面索引，-1仅同步资源与元信息
-// 返回: error 编码、加载或取消错误
-func (l *pdfLiveReader) sync(ctx context.Context, editor *Editor, index int) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	target := l.reader
-	needPage := index >= 0 && !l.isSynced(index)
-	needRes := len(editor.resources) > l.syncedResCount
-	needSource := editor.source != nil && editor.source.reader != nil && (len(editor.source.reader.files) > 0 || editor.source.document != nil && len(editor.source.document.CommonData.TemplatePage) != len(target.doc.CommonData.TemplatePage))
-	needDest := editor.pdfDestinations != nil && len(editor.pdfDestinations.targets) != l.syncedDestLen
-	if !needPage && !needRes && !needSource && !needDest && target.encryption == editor.encryption {
-		return nil
-	}
-	var nextFiles map[string][]byte
-	var nextNames map[string]bool
-	var nextReady map[string]bool
-	ensureMaps := func() {
-		if nextFiles == nil {
-			nextFiles = maps.Clone(target.files)
-			if nextFiles == nil {
-				nextFiles = make(map[string][]byte)
-			}
-		}
-		if nextNames == nil {
-			nextNames = maps.Clone(target.fileNames)
-			if nextNames == nil {
-				nextNames = make(map[string]bool)
-			}
-		}
-		if nextReady == nil {
-			nextReady = maps.Clone(target.pageReady)
-			if nextReady == nil {
-				nextReady = make(map[string]bool)
-			}
-		}
-	}
-	var pendingFonts []*Font
-	var pendingMedias []MultiMedia
-	var pendingSpaces []*ColorSpace
-	var pendingTemplates []TemplatePage
-	var defPaths []string
-	nextResCount := l.syncedResCount
-	if needRes {
-		ensureMaps()
-		nextResCount = len(editor.resources)
-		for _, res := range editor.resources[l.syncedResCount:nextResCount] {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			clean := ""
-			if res.name != "" {
-				clean = cleanPackagePath(res.name)
-				if res.data != nil {
-					nextFiles[clean] = res.data
-					nextNames[clean] = true
-				}
-			}
-			if tpl, ok := parseOwnedTemplateResource(res); ok {
-				pendingTemplates = append(pendingTemplates, tpl)
-			}
-			if res.font != nil {
-				f := *res.font
-				if f.FontFile != "" {
-					f.FontFile = target.resourceLocation(l.docResPath, "Res", f.FontFile)
-				}
-				pendingFonts = append(pendingFonts, &f)
-			}
-			if res.image != nil {
-				mm := *res.image
-				if mm.MediaFile != "" {
-					if finalPath := target.resourceLocation(l.docResPath, "Res", mm.MediaFile); finalPath != "" {
-						mm.MediaFile = finalPath
-						pendingMedias = append(pendingMedias, mm)
-					}
-				}
-			}
-			if res.space != nil {
-				cs := *res.space
-				if cs.Profile != "" {
-					cs.Profile = target.resourceLocation(l.docResPath, "Res", cs.Profile)
-				}
-				pendingSpaces = append(pendingSpaces, &cs)
-			}
-			if res.definition() != "" && clean != "" {
-				defPaths = append(defPaths, "/"+clean)
-			}
-		}
-	}
-	var pendingSourceFiles map[string][]byte
-	updateAnnotations := false
-	var pendingAnnotations string
-	updateAttachments := false
-	var pendingAttachments string
-	updateCustomTags := false
-	var pendingCustomTags string
-	updateActions := false
-	var pendingActions []Action
-	if needSource {
-		srcChanged := false
-		for name, data := range editor.source.reader.files {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if l.pageLocs[name] || name == "OFD.xml" || name == "Doc_0/Document.xml" || name == target.documentRoot {
-				continue
-			}
-			if prev, ok := l.sourceFiles[name]; ok && sameByteSlice(prev, data) {
-				continue
-			}
-			ensureMaps()
-			nextFiles[name] = data
-			nextNames[name] = true
-			if pendingSourceFiles == nil {
-				pendingSourceFiles = make(map[string][]byte)
-			}
-			pendingSourceFiles[name] = data
-			srcChanged = true
-		}
-		if srcDoc := editor.source.document; srcDoc != nil {
-			if len(srcDoc.CommonData.TemplatePage) != len(target.doc.CommonData.TemplatePage) {
-				pendingTemplates = append(pendingTemplates, srcDoc.CommonData.TemplatePage...)
-			}
-			if srcDoc.Annotations != "" && (target.doc.Annotations != srcDoc.Annotations || srcChanged) {
-				updateAnnotations = true
-				pendingAnnotations = srcDoc.Annotations
-			}
-			if srcDoc.Attachments.Path != "" && (target.doc.Attachments.Path != srcDoc.Attachments.Path || srcChanged) {
-				updateAttachments = true
-				pendingAttachments = srcDoc.Attachments.Path
-			}
-			if srcDoc.CustomTags.Path != "" && (target.doc.CustomTags.Path != srcDoc.CustomTags.Path || srcChanged) {
-				updateCustomTags = true
-				pendingCustomTags = srcDoc.CustomTags.Path
-			}
-			if len(srcDoc.Actions) != len(target.doc.Actions) {
-				updateActions = true
-				pendingActions = cloneEditorData(srcDoc.Actions)
-			}
-		}
-	}
-	var pendingMemPath string
-	var pendingMemPage *PageContent
-	var pendingHeader PageContent
-	if needPage {
-		page := target.doc.Pages.Page[index]
-		pagePath := cleanPackagePath(target.ResPath(page.BaseLoc))
-		memPage, err := cloneMemoryPageContent(ctx, editor.pages[index])
-		if err != nil {
-			return err
-		}
-		ensureMaps()
-		delete(nextFiles, pagePath)
-		nextNames[pagePath] = true
-		nextReady[page.ID] = true
-		pendingMemPath = pagePath
-		pendingMemPage = memPage
-		pendingHeader = PageContent{Area: memPage.Area, Template: slices.Clone(memPage.Template), PageRes: slices.Clone(memPage.PageRes)}
-	}
-	var pendingDest *pdfDestinations
-	pendingDestLen := l.syncedDestLen
-	if needDest {
-		pendingDest = editor.pdfDestinations.clone()
-		pendingDestLen = len(editor.pdfDestinations.targets)
-	}
-	var pendingParsed []*parsedRes
-	if len(defPaths) > 0 {
-		parseView := Reader{
-			ofd:           target.ofd,
-			rootDir:       target.rootDir,
-			documentIndex: target.documentIndex,
-			documentRoot:  target.documentRoot,
-			files:         nextFiles,
-			fileIndex:     target.fileIndex,
-			encrypted:     target.encryptedSource(),
-			runtime:       target.runtime,
-			resFileCache:  make(map[string]*parsedRes, len(defPaths)),
-		}
-		for _, defPath := range defPaths {
-			fullPath := target.ResPath(defPath)
-			if target.resourcesRead[fullPath] {
-				continue
-			}
-			parsed, err := parseView.parseResFileContext(ctx, fullPath)
-			if err != nil {
-				return err
-			}
-			if parsed != nil {
-				pendingParsed = append(pendingParsed, parsed)
-			}
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if len(pendingFonts) != 0 || len(pendingMedias) != 0 || len(pendingSpaces) != 0 {
-		if target.resourceFilesByKind == nil {
-			target.resourceFilesByKind = make(map[string]map[string]string)
-		}
-		recordKind := func(kind, id string) {
-			bucket := target.resourceFilesByKind[kind]
-			if bucket == nil {
-				bucket = make(map[string]string)
-				target.resourceFilesByKind[kind] = bucket
-			}
-			bucket[id] = l.docResPath
-		}
-		if len(pendingFonts) != 0 {
-			if target.docFonts == nil {
-				target.docFonts = &resourceIndex[*Font]{}
-			}
-			if target.fontCache == nil {
-				target.fontCache = make(map[string]*Font, len(pendingFonts))
-			}
-			for _, f := range pendingFonts {
-				target.docFonts.put(f.ID, f)
-				target.fontCache[f.ID] = f
-				recordKind("Font", f.ID)
-			}
-		}
-		if len(pendingMedias) != 0 {
-			if target.docMedias == nil {
-				target.docMedias = &resourceIndex[MultiMedia]{}
-			}
-			if target.mediaCache == nil {
-				target.mediaCache = make(map[string]MultiMedia, len(pendingMedias))
-			}
-			if target.docResPaths == nil {
-				target.docResPaths = &resourceIndex[string]{}
-			}
-			if target.resMap == nil {
-				target.resMap = make(map[string]string, len(pendingMedias))
-			}
-			for _, mm := range pendingMedias {
-				target.docMedias.put(mm.ID, mm)
-				target.mediaCache[mm.ID] = mm
-				target.docResPaths.put(mm.ID, mm.MediaFile)
-				target.resMap[mm.ID] = mm.MediaFile
-				recordKind("MultiMedia", mm.ID)
-			}
-		}
-		if len(pendingSpaces) != 0 {
-			if target.docColorSpaces == nil {
-				target.docColorSpaces = &resourceIndex[*ColorSpace]{}
-			}
-			if target.colorSpaceCache == nil {
-				target.colorSpaceCache = make(map[string]*ColorSpace, len(pendingSpaces))
-			}
-			for _, cs := range pendingSpaces {
-				target.docColorSpaces.put(cs.ID, cs)
-				target.colorSpaceCache[cs.ID] = cs
-				recordKind("ColorSpace", cs.ID)
-			}
-		}
-	}
-	if len(pendingParsed) != 0 {
-		loadState := &resLoadState{}
-		for _, parsed := range pendingParsed {
-			target.applyParsedRes(parsed, loadState)
-		}
-	}
-	if len(pendingSourceFiles) != 0 {
-		maps.Copy(l.sourceFiles, pendingSourceFiles)
-	}
-	if len(pendingTemplates) != 0 {
-		existingTpl := make(map[string]bool, len(target.doc.CommonData.TemplatePage))
-		for _, tpl := range target.doc.CommonData.TemplatePage {
-			existingTpl[tpl.ID] = true
-		}
-		for _, tpl := range pendingTemplates {
-			if !existingTpl[tpl.ID] {
-				target.doc.CommonData.TemplatePage = append(target.doc.CommonData.TemplatePage, tpl)
-				existingTpl[tpl.ID] = true
-			}
-		}
-	}
-	if updateAnnotations {
-		target.doc.Annotations = pendingAnnotations
-		target.relatedPending = true
-		target.annotIndexLoaded = false
-		target.annots = nil
-		target.pageAnnotsLoaded = nil
-		target.annotationFiles = nil
-		target.pageAnnotFiles = nil
-		target.pageAnnotCanon = nil
-		target.annotCanon = nil
-		target.annotCanonLen = 0
-	}
-	if updateAttachments {
-		target.doc.Attachments = Attachments{Path: pendingAttachments}
-	}
-	if updateCustomTags {
-		target.doc.CustomTags = CustomTags{Path: pendingCustomTags}
-	}
-	if updateActions {
-		target.doc.Actions = pendingActions
-	}
-	if needDest {
-		target.pdfDestinations = pendingDest
-		l.syncedDestLen = pendingDestLen
-	}
-	target.encryption = editor.encryption
-	target.bindEncryptionHold()
-	if pendingMemPage != nil {
-		target.injectMemoryPage(pendingMemPath, pendingMemPage)
-		delete(target.pageHeaderCache, pendingMemPath)
-		if target.pageHeaders != nil {
-			target.pageHeaders.put(pendingMemPath, pendingHeader, nil)
-		}
-	}
-	if nextFiles != nil {
-		target.files = nextFiles
-		target.fileNames = nextNames
-		target.pageReady = nextReady
-		target.imageCatalog = nil
-		target.resourceInfoCache = nil
-		target.fontResourcesRead = false
-	}
-	if pendingMemPage != nil || nextFiles != nil {
-		l.mu.Lock()
-		if pendingMemPage != nil {
-			l.syncedPages[index] = true
-		}
-		if nextFiles != nil {
-			l.readyPages = nextReady
-		}
-		l.mu.Unlock()
-	}
-	if needRes {
-		l.syncedResCount = nextResCount
-	}
-	return nil
-}
-
-// snapshot 从常驻阅读器派生单页就绪的独立只读视图
-// 入参: index 就绪页面索引，-1表示无就绪页面
-// 返回: *Reader 独立阅读快照
-func (l *pdfLiveReader) snapshot(index int) *Reader {
-	base := l.reader
-	next := *base
-	doc := *base.doc
-	next.doc = &doc
-	next.closer = nil
-	next.encHold = nil
-	base.cloneMutableState(&next)
-	next.files = maps.Clone(base.files)
-	next.fileNames = maps.Clone(base.fileNames)
-	next.pageReady = make(map[string]bool)
-	if index >= 0 {
-		next.pageReady[next.doc.Pages.Page[index].ID] = true
-	}
-	next.bindEncryptionHold()
-	return &next
-}
-
-// ReadAt 读取当前操作需要的数据，不取得输入所有权
-// 入参: data 目标缓冲, offset 文件偏移
-// 返回: int 读取字节数, error 读取或取消错误
-func (r *pdfImportInput) ReadAt(data []byte, offset int64) (int, error) {
-	if err := r.importer.ctx.Err(); err != nil {
-		return 0, err
-	}
-	return r.input.ReadAt(data, offset)
-}
-
 // beginPage 初始化当前页面的坐标变换及全部逐页临时状态
 // 入参: ctx 取消上下文, index 页面索引, page PDF页面
 func (p *pdfImporter) beginPage(ctx context.Context, index int, page *pdfgo.Page) {
@@ -2028,15 +1685,23 @@ func (p *pdfImporter) beginPage(ctx context.Context, index int, page *pdfgo.Page
 	p.matrix = matrix
 	p.patternOffset = pdfgo.Point{}
 	p.page = index
+	p.editorPage = p.resolveEditorPageIndex(index)
 	p.rasterWarned = false
 	p.pageBox = page.CropBox
 	p.pageWidth = width
 	p.pageHeight = height
+	p.localCoords = false
 	p.objects = nil
 	p.maskClips = make(map[*pdfgo.SoftMask]pdfgo.Path)
+	p.maskClipFailed = nil
 	p.clipTexts = make(map[*pdfgo.TextClip]pdfClipTextEntry)
 	p.compositeCache = nil
-	p.compositeNodes = nil
+	clear(p.compositeNodes)
+	if cap(p.compositeNodes) > 8192 {
+		p.compositeNodes = nil
+	} else {
+		p.compositeNodes = p.compositeNodes[:0]
+	}
 	p.compositeSpace = nil
 	p.compositeBackdropPage = nil
 	p.compositeBackdropLoaded = false
@@ -2046,6 +1711,7 @@ func (p *pdfImporter) beginPage(ctx context.Context, index int, page *pdfgo.Page
 	p.patternCells = nil
 	p.patternOrigins = nil
 	p.textOrigins = nil
+	p.recentTexts = p.recentTexts[:0]
 	p.clipPaths = nil
 	p.localFormCounts = nil
 	p.neighborFormRefs = nil
@@ -2053,6 +1719,11 @@ func (p *pdfImporter) beginPage(ctx context.Context, index int, page *pdfgo.Page
 	p.imageScaleBoost = 0
 	p.annotationData = nil
 	p.annotationBindings = nil
+	p.collectAnnotations = false
+	p.preparedAnnotations = nil
+	p.preRenderedWidgets = nil
+	p.preRenderChainValid = false
+	p.currentAnnotIndex = -1
 	p.movieBounds = nil
 }
 
@@ -2061,10 +1732,21 @@ func (p *pdfImporter) clearPageState() {
 	p.patternOffset = pdfgo.Point{}
 	p.movieBounds = nil
 	p.objects = nil
+	p.recentTexts = p.recentTexts[:0]
 	p.annotationData = nil
 	p.annotationBindings = nil
+	p.collectAnnotations = false
+	p.preparedAnnotations = nil
+	p.preRenderedWidgets = nil
+	p.preRenderChainValid = false
+	p.currentAnnotIndex = -1
 	p.compositeCache = nil
-	p.compositeNodes = nil
+	clear(p.compositeNodes)
+	if cap(p.compositeNodes) > 8192 {
+		p.compositeNodes = nil
+	} else {
+		p.compositeNodes = p.compositeNodes[:0]
+	}
 	p.compositeSpace = nil
 	p.compositeBackdropPage = nil
 	p.compositeBackdropLoaded = false
@@ -2072,15 +1754,20 @@ func (p *pdfImporter) clearPageState() {
 	p.transferModel = ""
 	p.transferBackdrop = false
 	p.maskClips = nil
+	p.maskClipFailed = nil
 	p.patternCells = nil
 	p.patternOrigins = nil
 	p.clipTexts = nil
 	p.textOrigins = nil
+	p.recentTexts = p.recentTexts[:0]
 	p.clipPaths = nil
 	p.localFormCounts = nil
 	p.neighborFormRefs = nil
 	p.pageSeenForms = nil
 	p.imageScaleBoost = 0
+	if p.nodeArena != nil {
+		p.nodeArena.reset()
+	}
 }
 
 // hasReferenceDocuments 判断当前导入器是否可能存在来自非主文档的引用对象
@@ -2094,7 +1781,7 @@ func (p *pdfImporter) hasReferenceDocuments() bool {
 // 返回: *pdfgo.Page 目标页面，不可用时为空, error 取消或调用方解析错误
 func (p *pdfImporter) referencePage(ctx context.Context, source *pdfgo.Reader, reference pdfgo.ReferenceXObject) (*pdfgo.Page, error) {
 	if p.references == nil {
-		p.references = &codecpdf.ReferenceCache{}
+		p.references = &codecpdf.ReferenceCache{MaxStreamBytes: p.runtime.pdfMaxStreamBytes()}
 	}
 	page, err := p.references.Resolve(ctx, source, reference, p.resolveFile, p.resolveReference, p.warning)
 	if page != nil {
@@ -2232,6 +1919,11 @@ func (p *pdfImporter) commitObjects() error {
 	if err != nil {
 		return err
 	}
+	objects, mergedText, err := p.mergeAdjacentTextObjects(objects)
+	if err != nil {
+		return err
+	}
+	p.report.TextObjects -= mergedText
 	objects, err = p.sharedClipObjects(objects)
 	if err != nil {
 		return err
@@ -2243,14 +1935,74 @@ func (p *pdfImporter) commitObjects() error {
 			return err
 		}
 	}
-	if err := p.objectValidation().appendOwnedObjects(p.ctx, p.page, objects); err != nil {
+	targetIdx := p.targetEditorPage()
+	if targetIdx < 0 {
+		p.objects = nil
+		return nil
+	}
+	if err := p.objectValidation().appendOwnedObjects(p.ctx, targetIdx, objects); err != nil {
 		return err
 	}
 	if p.structureBindings != nil {
-		p.structureBindings.append(p.editor.pages[p.page].ID, objects, bindings)
+		p.structureBindings.append(p.editor.pages[targetIdx].ID, objects, bindings)
 	}
 	p.objects = nil
 	return nil
+}
+
+// resolveEditorPageIndex 将PDF源页零基索引映射到当前编辑器页面切片中的实时下标，已删除页返回-1
+// 入参: sourceIndex PDF源页零基索引
+// 返回: int 编辑器当前页面下标，未找到时返回-1
+func (p *pdfImporter) resolveEditorPageIndex(sourceIndex int) int {
+	if p == nil || p.editor == nil || sourceIndex < 0 {
+		return -1
+	}
+	if sourceIndex >= len(p.pageOrder) {
+		if sourceIndex < len(p.editor.pages) {
+			return sourceIndex
+		}
+		return -1
+	}
+	targetID := p.pageIDs[p.pageOrder[sourceIndex].Reference]
+	if targetID == "" {
+		if sourceIndex < len(p.editor.pages) {
+			return sourceIndex
+		}
+		return -1
+	}
+	if sourceIndex < len(p.editor.pages) && p.editor.pages[sourceIndex].ID == targetID {
+		return sourceIndex
+	}
+	for i := range p.editor.pages {
+		if p.editor.pages[i].ID == targetID {
+			return i
+		}
+	}
+	return -1
+}
+
+// targetEditorPage 返回当前正在转换页面对应的编辑器实时下标
+// 返回: int 编辑器当前页面下标
+func (p *pdfImporter) targetEditorPage() int {
+	if p.editorPage >= 0 && p.editorPage < len(p.editor.pages) {
+		return p.editorPage
+	}
+	return p.resolveEditorPageIndex(p.page)
+}
+
+// sourcePageID 返回PDF源页索引对应的初始OFD页面标识
+// 入参: sourceIndex PDF源页零基索引
+// 返回: string 页面标识
+func (p *pdfImporter) sourcePageID(sourceIndex int) string {
+	if sourceIndex >= 0 && sourceIndex < len(p.pageOrder) {
+		if id := p.pageIDs[p.pageOrder[sourceIndex].Reference]; id != "" {
+			return id
+		}
+	}
+	if sourceIndex >= 0 && sourceIndex < len(p.editor.pages) {
+		return p.editor.pages[sourceIndex].ID
+	}
+	return ""
 }
 
 // mergeColorSpaceResource 将工作Goroutine产生的颜色空间资源按特征去重合并到主编辑器
@@ -2348,21 +2100,6 @@ func (p *pdfImporter) hasDocumentStructure() bool {
 	}
 	value, err := p.reader.Resolve(raw)
 	return err != nil || value != nil
-}
-
-// pageHasStructureMarks 检查结构绑定表中是否已记录指定页面的标记内容
-// 入参: pageRef 页面间接引用
-// 返回: bool 页面是否包含结构标记
-func (p *pdfImporter) pageHasStructureMarks(pageRef pdfgo.Reference) bool {
-	if p.structureBindings == nil || pageRef == (pdfgo.Reference{}) {
-		return false
-	}
-	for key := range p.structureBindings.marked {
-		if key.reader == p.reader && key.page == pageRef {
-			return true
-		}
-	}
-	return false
 }
 
 // resourcesHaveStructure 递归检查页面资源中的XObject、Pattern与软蒙版组是否携带结构绑定字段
@@ -2486,17 +2223,14 @@ func (p *pdfImporter) resourcesHaveStructure(ctx context.Context, resources pdfg
 	return inspect(resources, 0)
 }
 
-// pageContentFingerprint 计算页面正文内容流、资源、尺寸及旋转的确定性指纹，含结构绑定或直接流时跳过复用
-// 入参: ctx 取消上下文, page PDF页面
+// pageContentFingerprintDirect 在已确认页面无结构标记的前提下计算内容流与资源的确定性指纹
+// 入参: ctx 取消Context, page PDF页面
 // 返回: [32]byte 内容指纹, bool 是否满足安全复用条件
-func (p *pdfImporter) pageContentFingerprint(ctx context.Context, page *pdfgo.Page) ([32]byte, bool) {
+func (p *pdfImporter) pageContentFingerprintDirect(ctx context.Context, page *pdfgo.Page) ([32]byte, bool) {
 	if page == nil || page.Dictionary["StructParents"] != nil || ctx.Err() != nil {
 		return [32]byte{}, false
 	}
-	if p.hasDocumentStructure() && (p.pageHasStructureMarks(page.Reference) || p.resourcesHaveStructure(ctx, page.Resources)) {
-		return [32]byte{}, false
-	}
-	h := sha256.New()
+	h := newPDFDualMapHash()
 	var buf [8]byte
 	writeU64 := func(v uint64) {
 		binary.LittleEndian.PutUint64(buf[:], v)
@@ -2564,6 +2298,2969 @@ func (p *pdfImporter) pageContentFingerprint(ctx context.Context, page *pdfgo.Pa
 	return sum, true
 }
 
+// canParallelAnnotations 检查当前页全部注解是否仅依赖静态外观与本页背景，不含文档级目标、附件、媒体或触发动作
+// 入参: ctx 工作上下文, annotations 当前页全部注解, strict 是否严格模式
+// 返回: bool 是否可在工作Goroutine并发预处理
+func (p *pdfImporter) canParallelAnnotations(ctx context.Context, annotations []pdfgo.Annotation, strict bool) bool {
+	if len(annotations) == 0 {
+		return true
+	}
+	markups, err := p.reader.ReadThreeDMarkups(ctx, annotations)
+	if err != nil || len(markups) != 0 {
+		return false
+	}
+	for _, annot := range annotations {
+		switch annot.Subtype {
+		case "Stamp", "Watermark", "Highlight", "Underline", "Squiggly", "StrikeOut", "Text", "FreeText", "Line", "Square", "Circle", "Polygon", "PolyLine", "Caret", "Ink", "Popup", "Widget", "Redact":
+		default:
+			return false
+		}
+		if annot.Dictionary["AA"] != nil || annot.Dictionary["OC"] != nil {
+			return false
+		}
+		if annot.Subtype != "Widget" && annot.Dictionary["A"] != nil {
+			return false
+		}
+		if annot.Subtype == "Widget" {
+			if strict {
+				return false
+			}
+			field, err := p.reader.ReadField(annot)
+			if err != nil || field["AA"] != nil || field["OC"] != nil {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// rollbackPageUndo 按增量回滚日志逆向撤回本页新增的PDF目标、附件、媒体、告警与组缓存条目
+// 入参: log 增量回滚日志
+func (p *pdfImporter) rollbackPageUndo(log *pdfPageUndoLog) {
+	if log == nil {
+		return
+	}
+	if !log.destHad {
+		p.editor.pdfDestinations = nil
+	} else if p.editor.pdfDestinations != nil {
+		for i := len(log.destEntries) - 1; i >= 0; i-- {
+			entry := log.destEntries[i]
+			if entry.existed {
+				p.editor.pdfDestinations.targets[entry.key] = entry.prev
+			} else {
+				delete(p.editor.pdfDestinations.targets, entry.key)
+			}
+		}
+	}
+	for i := len(log.attachmentIDs) - 1; i >= 0; i-- {
+		delete(p.attachmentIDs, log.attachmentIDs[i])
+	}
+	for i := len(log.mediaResources) - 1; i >= 0; i-- {
+		delete(p.mediaResources, log.mediaResources[i])
+	}
+	for i := len(log.mediaInstances) - 1; i >= 0; i-- {
+		delete(p.mediaInstances, log.mediaInstances[i])
+	}
+	for i := len(log.modelAttachments) - 1; i >= 0; i-- {
+		delete(p.modelAttachments, log.modelAttachments[i])
+	}
+	for i := len(log.fontWarnings) - 1; i >= 0; i-- {
+		delete(p.fontWarnings, log.fontWarnings[i])
+	}
+	for i := len(log.halftoneWarnings) - 1; i >= 0; i-- {
+		delete(p.halftoneWarnings, log.halftoneWarnings[i])
+	}
+	for i := len(log.halftoneWarningMessages) - 1; i >= 0; i-- {
+		delete(p.halftoneWarningMessages, log.halftoneWarningMessages[i])
+	}
+	for i := len(log.isolatedGroupImages) - 1; i >= 0; i-- {
+		delete(p.isolatedGroupImages, log.isolatedGroupImages[i])
+	}
+	if !log.renditionsHad {
+		p.renditions = nil
+	} else if p.renditions != nil {
+		for i := len(log.renditionMedia) - 1; i >= 0; i-- {
+			delete(p.renditions.media, log.renditionMedia[i])
+		}
+	}
+}
+
+// recordPDFDestination 写入PDF跳转目标并在活动事务内追加增量回滚记录
+// 入参: dest OFD跳转目标, target PDF原始定位语义
+func (p *pdfImporter) recordPDFDestination(dest Dest, target pdfgo.DestinationTarget) {
+	if p.undoLog != nil {
+		key := pdfDestinationKey(dest)
+		var prev PDFDestinationTarget
+		existed := false
+		if p.editor.pdfDestinations != nil {
+			prev, existed = p.editor.pdfDestinations.targets[key]
+		}
+		p.undoLog.destEntries = append(p.undoLog.destEntries, pdfDestUndoEntry{key: key, prev: prev, existed: existed})
+	}
+	p.editor.setPDFDestination(dest, target)
+}
+
+// recordUndoAttachmentID 记录本页新增附件键以便取消时回滚
+// 入参: key 附件去重键
+func (p *pdfImporter) recordUndoAttachmentID(key pdfAttachmentKey) {
+	if p.undoLog != nil {
+		p.undoLog.attachmentIDs = append(p.undoLog.attachmentIDs, key)
+	}
+}
+
+// recordUndoMediaResource 记录本页新增媒体资源键以便取消时回滚
+// 入参: key 媒体文件键
+func (p *pdfImporter) recordUndoMediaResource(key pdfMediaFileKey) {
+	if p.undoLog != nil {
+		p.undoLog.mediaResources = append(p.undoLog.mediaResources, key)
+	}
+}
+
+// recordUndoMediaInstance 记录本页新增媒体实例键以便取消时回滚
+// 入参: key 媒体实例键
+func (p *pdfImporter) recordUndoMediaInstance(key pdfMediaInstanceKey) {
+	if p.undoLog != nil {
+		p.undoLog.mediaInstances = append(p.undoLog.mediaInstances, key)
+	}
+}
+
+// recordUndoModelAttachment 记录本页新增三维模型附件键以便取消时回滚
+// 入参: stream 模型数据流指针
+func (p *pdfImporter) recordUndoModelAttachment(stream *pdfgo.Stream) {
+	if p.undoLog != nil {
+		p.undoLog.modelAttachments = append(p.undoLog.modelAttachments, stream)
+	}
+}
+
+// recordUndoFontWarning 记录本页新增字体去重告警键以便取消时回滚
+// 入参: key 告警去重键
+func (p *pdfImporter) recordUndoFontWarning(key string) {
+	if p.undoLog != nil {
+		p.undoLog.fontWarnings = append(p.undoLog.fontWarnings, key)
+	}
+}
+
+// recordUndoHalftoneWarning 记录本页新增半调去重指针以便取消时回滚
+// 入参: h 半调对象指针
+func (p *pdfImporter) recordUndoHalftoneWarning(h *pdfgo.Halftone) {
+	if p.undoLog != nil {
+		p.undoLog.halftoneWarnings = append(p.undoLog.halftoneWarnings, h)
+	}
+}
+
+// recordUndoHalftoneMessage 记录本页新增半调去重消息键以便取消时回滚
+// 入参: msg 告警消息
+func (p *pdfImporter) recordUndoHalftoneMessage(msg string) {
+	if p.undoLog != nil {
+		p.undoLog.halftoneWarningMessages = append(p.undoLog.halftoneWarningMessages, msg)
+	}
+}
+
+// recordUndoIsolatedGroupImage 记录本页新增隔离组光栅缓存键以便取消时回滚
+// 入参: key 隔离组缓存键
+func (p *pdfImporter) recordUndoIsolatedGroupImage(key pdfIsolatedGroupKey) {
+	if p.undoLog != nil {
+		p.undoLog.isolatedGroupImages = append(p.undoLog.isolatedGroupImages, key)
+	}
+}
+
+// recordUndoRenditionMedia 记录本页新增屏幕媒体映射键以便取消时回滚
+// 入参: screen 屏幕注解间接引用
+func (p *pdfImporter) recordUndoRenditionMedia(screen pdfgo.Reference) {
+	if p.undoLog != nil {
+		p.undoLog.renditionMedia = append(p.undoLog.renditionMedia, screen)
+	}
+}
+
+// stageOrCommitAnnotations 在批量转换期间暂存单页注解数据，单页即时转换则立即提交
+// 返回: error 注解提交或取消错误
+func (p *pdfImporter) stageOrCommitAnnotations() error {
+	if !p.batchAnnotations {
+		return p.commitAnnotations()
+	}
+	if err := p.ctx.Err(); err != nil {
+		return err
+	}
+	if len(p.annotationData) == 0 {
+		return nil
+	}
+	targetIdx := p.targetEditorPage()
+	if targetIdx < 0 {
+		p.annotationData, p.annotationBindings = nil, nil
+		return nil
+	}
+	p.pendingAnnotations = append(p.pendingAnnotations, pdfPendingPageAnnotation{
+		editorIdx: targetIdx,
+		data:      bytes.Clone(p.annotationData),
+		bindings:  slices.Clone(p.annotationBindings),
+	})
+	p.annotationData, p.annotationBindings = nil, nil
+	return nil
+}
+
+// pendingAuxiliaryLen 返回当前批量暂存的PDF辅助标引数量
+// 返回: int 暂存条目数
+func (p *pdfImporter) pendingAuxiliaryLen() int {
+	if p == nil || p.pendingAuxiliary == nil {
+		return 0
+	}
+	return len(*p.pendingAuxiliary)
+}
+
+// recordCommittedAnnotObjects 登记已成功提交到编辑器的页级注解图元标识，供逻辑结构快速校验
+// 入参: pageID OFD页面标识, ids 注解图元标识列表
+func (p *pdfImporter) recordCommittedAnnotObjects(pageID string, ids []string) {
+	if p == nil || len(ids) == 0 {
+		return
+	}
+	pageKey := editorResourceID(pageID)
+	if pageKey == "" {
+		return
+	}
+	if p.committedAnnotObjects == nil {
+		p.committedAnnotObjects = make(map[string]map[string]bool)
+	}
+	set := p.committedAnnotObjects[pageKey]
+	if set == nil {
+		set = make(map[string]bool, len(ids))
+		p.committedAnnotObjects[pageKey] = set
+	}
+	for _, id := range ids {
+		if objKey := editorResourceID(id); objKey != "" {
+			set[objKey] = true
+		}
+	}
+}
+
+// flushPendingAnnotations 将批量暂存的辅助标引及各页注解数据一次性提交至编辑器并登记全部结构绑定
+// 入参: ctx 取消Context
+// 返回: error 注解提交或取消错误
+func (p *pdfImporter) flushPendingAnnotations(ctx context.Context) error {
+	if p == nil {
+		return nil
+	}
+	if p.pendingAuxiliary != nil && len(*p.pendingAuxiliary) != 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		items := *p.pendingAuxiliary
+		if err := p.editor.addAuxiliaryStructureXMLBatch(ctx, CustomTag{TypeID: pdfAuxiliaryTagType, NameSpace: pdfStructureNamespace}, items); err != nil {
+			return err
+		}
+		clear(items)
+		*p.pendingAuxiliary = nil
+	}
+	if len(p.pendingAnnotations) == 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	indexes := make([]int, 0, len(p.pendingAnnotations))
+	datas := make([][]byte, 0, len(p.pendingAnnotations))
+	posByPage := make(map[int]int, len(p.pendingAnnotations))
+	for _, item := range p.pendingAnnotations {
+		if item.editorIdx < 0 || item.editorIdx >= len(p.editor.pages) || len(item.data) == 0 {
+			continue
+		}
+		if pos, ok := posByPage[item.editorIdx]; ok {
+			datas[pos] = append(datas[pos], item.data...)
+			continue
+		}
+		posByPage[item.editorIdx] = len(indexes)
+		indexes = append(indexes, item.editorIdx)
+		datas = append(datas, item.data)
+	}
+	if len(indexes) > 0 {
+		if err := p.editor.appendPageAnnotations(ctx, indexes, datas, true); err != nil {
+			return err
+		}
+	}
+	for _, item := range p.pendingAnnotations {
+		if item.editorIdx < 0 || item.editorIdx >= len(p.editor.pages) {
+			continue
+		}
+		pageID := p.editor.pages[item.editorIdx].ID
+		for _, binding := range item.bindings {
+			p.recordCommittedAnnotObjects(pageID, binding.ids)
+			if binding.source.object != (pdfgo.Reference{}) {
+				if p.structureBindings.objects == nil {
+					p.structureBindings.objects = make(map[pdfStructureObject][]StructureReference)
+				}
+				p.structureBindings.objects[binding.source] = append(p.structureBindings.objects[binding.source], StructureReference{PageID: pageID, ObjectIDs: binding.ids})
+			}
+			for _, content := range binding.content {
+				ref := p.structureBindings.reference(pageID, content.sequence)
+				ref.ObjectIDs = append(ref.ObjectIDs, binding.ids[content.start:content.end]...)
+			}
+		}
+	}
+	clear(p.pendingAnnotations)
+	p.pendingAnnotations = nil
+	return nil
+}
+
+// Format 返回源文档格式标识
+// 返回: string 文档格式
+func (p *pdfImport) Format() string {
+	if p == nil || p.importer == nil {
+		return ""
+	}
+	return "pdf"
+}
+
+// DocumentCount 返回源文档数量
+// 返回: int 文档数量
+func (p *pdfImport) DocumentCount() int {
+	if p == nil || p.importer == nil {
+		return 0
+	}
+	return 1
+}
+
+// PageCount 返回文档页数
+// 返回: int 页面总数
+func (p *pdfImport) PageCount() int { return len(p.ready) }
+
+// Ready 返回指定页是否转换完成
+// 入参: index 页面索引，从0开始
+// 返回: bool 页面是否就绪
+func (p *pdfImport) Ready(index int) bool {
+	if p == nil {
+		return false
+	}
+	if p.syncMu != nil {
+		p.syncMu.RLock()
+		defer p.syncMu.RUnlock()
+	}
+	return index >= 0 && index < len(p.ready) && p.ready[index]
+}
+
+// setReady 线程安全地更新单页就绪状态标记
+// 入参: index 页面索引, ready 是否已就绪
+func (p *pdfImport) setReady(index int, ready bool) {
+	if p.syncMu != nil {
+		p.syncMu.Lock()
+		p.ready[index] = ready
+		p.syncMu.Unlock()
+		return
+	}
+	p.ready[index] = ready
+}
+
+// needsReset 判断PDF导入会话是否因不可恢复错误而需要Reset重建
+// 返回: bool 是否需要重置会话
+func (p *pdfImport) needsReset() bool {
+	return p != nil && p.err != nil
+}
+
+// ensureNavigation 补齐延后解析的大纲、附件与文档打开动作，遇取消完整回滚且不置不可恢复错误
+// 入参: ctx 取消Context
+// 返回: error 解析或取消错误
+func (p *pdfImport) ensureNavigation(ctx context.Context) (err error) {
+	if p.importer == nil {
+		return fmt.Errorf("PDF import is closed")
+	}
+	if p.finished || p.importer.editor == nil {
+		return fmt.Errorf("PDF import is finished")
+	}
+	if p.err != nil {
+		return p.err
+	}
+	if !p.navigationPending {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	importer := p.importer
+	savedSource := importer.editor.source
+	savedOwnedReader := importer.editor.ownedReader
+	savedOwnedOwner := importer.editor.ownedOwner
+	savedOwnedTx := importer.editor.ownedTx
+	if savedSource != nil {
+		importer.editor.ownedOwner = nil
+	}
+	savedOrigins := maps.Clone(importer.editor.origins)
+	savedOutlines := slices.Clone(importer.editor.outlines)
+	savedDestinations := importer.editor.pdfDestinations.clone()
+	savedAttachmentIDs := maps.Clone(importer.attachmentIDs)
+	savedMediaResources := maps.Clone(importer.mediaResources)
+	savedMediaInstances := maps.Clone(importer.mediaInstances)
+	savedRenditionsHad := importer.renditions != nil
+	var savedRenditionMedia map[pdfgo.Reference][]pdfRenditionResource
+	if savedRenditionsHad {
+		savedRenditionMedia = maps.Clone(importer.renditions.media)
+	}
+	savedReport := importer.report
+	savedWarnings := importer.saveWarningState()
+	savedPage := importer.page
+	defer func() {
+		importer.page = savedPage
+		if err == nil {
+			if importer.editor.source == savedSource {
+				importer.editor.ownedOwner = savedOwnedOwner
+			}
+			return
+		}
+		if isPDFImportCanceled(ctx, err) {
+			if importer.editor.ownedReader != nil && importer.editor.ownedReader != savedOwnedReader {
+				_ = importer.editor.ownedReader.Close()
+			}
+			importer.editor.source = savedSource
+			importer.editor.origins = savedOrigins
+			importer.editor.ownedReader = savedOwnedReader
+			importer.editor.ownedOwner = savedOwnedOwner
+			importer.editor.ownedTx = savedOwnedTx
+			importer.editor.outlines = savedOutlines
+			importer.editor.pdfDestinations = savedDestinations
+			importer.editor.previewPages = nil
+			importer.attachmentIDs = savedAttachmentIDs
+			importer.mediaResources = savedMediaResources
+			importer.mediaInstances = savedMediaInstances
+			if !savedRenditionsHad {
+				importer.renditions = nil
+			} else if importer.renditions != nil {
+				importer.renditions.media = savedRenditionMedia
+			}
+			importer.report = savedReport
+			importer.restoreWarningState(savedWarnings)
+			return
+		}
+		if importer.editor.source == savedSource {
+			importer.editor.ownedOwner = savedOwnedOwner
+		}
+		p.err = err
+	}()
+	runCtx := importer.runtime.context(ctx)
+	importer.ctx = runCtx
+	importer.page = -1
+	if err := importer.documentAttachments(runCtx); err != nil {
+		return fmt.Errorf("import PDF attachments: %w", err)
+	}
+	if err := importer.outlines(runCtx); err != nil {
+		return fmt.Errorf("import PDF outlines: %w", err)
+	}
+	if err := importer.documentOpenActions(runCtx); err != nil {
+		return fmt.Errorf("import PDF document actions: %w", err)
+	}
+	p.navigationPending = false
+	return nil
+}
+
+// Step 渐进推进单步PDF转换：依次转换未就绪页，全部页就绪后补齐延后导航
+// 入参: ctx 取消Context
+// 返回: bool 全部页面与导航是否已就绪, error 转换或取消错误
+func (p *pdfImport) Step(ctx context.Context) (bool, error) {
+	if p.importer == nil {
+		return false, fmt.Errorf("PDF import is closed")
+	}
+	if p.finished || p.importer.editor == nil {
+		return false, fmt.Errorf("PDF import is finished")
+	}
+	if p.err != nil {
+		return false, p.err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	for i := range p.ready {
+		if !p.ready[i] {
+			if err := p.ConvertPage(ctx, i); err != nil {
+				return false, err
+			}
+			for j := i + 1; j < len(p.ready); j++ {
+				if !p.ready[j] {
+					return false, nil
+				}
+			}
+			return !p.navigationPending, nil
+		}
+	}
+	if p.navigationPending {
+		if err := p.ensureNavigation(ctx); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// convertPages 批量转换指定零基页码列表，多页未就绪时启用多核并行，遇取消回滚未提交页并保留已完成页
+// 入参: ctx 取消Context, pages 目标零基页码列表
+// 返回: error 转换或取消错误
+func (p *pdfImport) convertPages(ctx context.Context, pages []int) error {
+	if p.importer == nil {
+		return fmt.Errorf("PDF import is closed")
+	}
+	if p.finished || p.importer.editor == nil {
+		return fmt.Errorf("PDF import is finished")
+	}
+	if p.err != nil {
+		return p.err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	seen := make(map[int]bool, len(pages))
+	pending := make([]int, 0, len(pages))
+	for _, index := range pages {
+		if index < 0 || index >= len(p.ready) {
+			return fmt.Errorf("invalid page index: %d", index)
+		}
+		if seen[index] || p.ready[index] {
+			continue
+		}
+		seen[index] = true
+		pending = append(pending, index)
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	if len(pending) == 1 {
+		return p.ConvertPage(ctx, pending[0])
+	}
+	importer := p.importer
+	runCtx := importer.runtime.context(ctx)
+	importer.ctx = runCtx
+	prevBatch := importer.batchAnnotations
+	importer.batchAnnotations = true
+	if importer.pendingAuxiliary == nil {
+		var aux [][]byte
+		importer.pendingAuxiliary = &aux
+	}
+	defer func() {
+		importer.batchAnnotations = prevBatch
+	}()
+	workers := 1
+	if runtime.GOOS != "js" && runtime.GOARCH != "wasm" && pdfUsesDefaultBackends(importer.renderer.Backends()) && p.options.ResolveFile == nil && p.options.ResolveReference == nil {
+		workers = min(len(pending), conversionWorkers(runCtx))
+	}
+	if workers <= 1 {
+		for _, index := range pending {
+			if err := p.ConvertPage(ctx, index); err != nil {
+				return err
+			}
+		}
+		return importer.flushPendingAnnotations(runCtx)
+	}
+	if err := p.finishPagesParallel(runCtx, pending, pending, nil, workers); err != nil {
+		if !isPDFImportCanceled(ctx, err) {
+			p.err = err
+		}
+		return err
+	}
+	return importer.flushPendingAnnotations(runCtx)
+}
+
+// SetEncryption 设置转换文档的输出加密方式，不改变PDF读取凭据
+// 入参: options 加密选项，nil取消输出加密
+// 返回: error 加密配置错误
+func (p *pdfImport) SetEncryption(options *EncryptionOptions) error {
+	if p.importer == nil {
+		return fmt.Errorf("PDF import is closed")
+	}
+	if p.finished || p.importer.editor == nil {
+		return fmt.Errorf("PDF import is finished")
+	}
+	if err := p.importer.editor.SetEncryption(options); err != nil {
+		return err
+	}
+	if p.encryptionOptions != nil {
+		clear(p.encryptionOptions.Password)
+	}
+	p.encryptionOptions = cloneEncryptionOptions(options)
+	return nil
+}
+
+// ConvertPage 转换指定页面，已完成的页面不重复处理
+// 入参: ctx 取消上下文, index 页面索引，从0开始
+// 返回: error 转换或取消错误
+func (p *pdfImport) ConvertPage(ctx context.Context, index int) (err error) {
+	if p.importer == nil {
+		return fmt.Errorf("PDF import is closed")
+	}
+	if p.finished || p.importer.editor == nil {
+		return fmt.Errorf("PDF import is finished")
+	}
+	if p.err != nil {
+		return p.err
+	}
+	if index < 0 || index >= len(p.ready) {
+		return fmt.Errorf("invalid page index: %d", index)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if p.ready[index] {
+		return nil
+	}
+	importer := p.importer
+	if p.transferred && importer.resolveEditorPageIndex(index) < 0 {
+		p.setReady(index, true)
+		return nil
+	}
+	tx := p.beginPageCommit(index, true)
+	defer func() {
+		p.finishPageCommit(ctx, index, tx, true, true, &err)
+	}()
+	ctx = importer.runtime.context(ctx)
+	page := importer.pageOrder[index]
+	importer.beginPage(ctx, index, page)
+	if err := importer.pageOpenActions(ctx, page); err != nil {
+		return fmt.Errorf("import PDF page %d actions: %w", index+1, err)
+	}
+	baseT, baseP, baseI := importer.report.TextObjects, importer.report.PathObjects, importer.report.ImageObjects
+	if err := importer.compositePage(nil, func(visitor pdfgo.Visitor) error { return importer.reader.WalkPage(ctx, page, visitor) }); err != nil {
+		return fmt.Errorf("import PDF page %d: %w", index+1, err)
+	}
+	bodyMeta := pdfPageCompositeMeta{space: importer.compositeSpace, transferModel: importer.transferModel, transferBackdrop: importer.transferBackdrop}
+	if importer.pageBodyCounts == nil {
+		importer.pageBodyCounts = make(map[int][3]int)
+	}
+	importer.pageBodyCounts[index] = [3]int{
+		importer.report.TextObjects - baseT,
+		importer.report.PathObjects - baseP,
+		importer.report.ImageObjects - baseI,
+	}
+	if err := importer.annotations(ctx, page, p.options.Strict); err != nil {
+		return fmt.Errorf("import PDF page %d: %w", index+1, err)
+	}
+	if err := importer.stageOrCommitAnnotations(); err != nil {
+		return fmt.Errorf("import PDF page %d: %w", index+1, err)
+	}
+	beforeCommitText := importer.report.TextObjects
+	if err := importer.commitObjects(); err != nil {
+		return fmt.Errorf("import PDF page %d: %w", index+1, err)
+	}
+	if merged := beforeCommitText - importer.report.TextObjects; merged > 0 {
+		counts := importer.pageBodyCounts[index]
+		counts[0] -= merged
+		importer.pageBodyCounts[index] = counts
+	}
+	importer.report.Pages++
+	if err := editorProgress(p.options.OnProgress).withContext(ctx).report("convert", importer.report.Pages, len(p.ready)); err != nil {
+		return err
+	}
+	importer.commitSeenForms(index)
+	if p.pageCompositeMeta == nil {
+		p.pageCompositeMeta = make(map[int]pdfPageCompositeMeta)
+	}
+	p.pageCompositeMeta[index] = bodyMeta
+	p.setReady(index, true)
+	return nil
+}
+
+// Reader 创建指定页的独立阅读快照，其他页仅保留尺寸和标识
+// 未包含的页面返回ErrIncompleteDocument；index小于0时仅返回索引，完整编辑或导出须使用Finish
+// 入参: ctx 取消上下文, index 页面索引
+// 返回: *Reader 阅读快照, error 转换或构建错误
+func (p *pdfImport) Reader(ctx context.Context, index int) (*Reader, error) {
+	if p.importer == nil {
+		return nil, fmt.Errorf("PDF import is closed")
+	}
+	if p.finished || p.importer.editor == nil {
+		return nil, fmt.Errorf("PDF import is finished")
+	}
+	if p.err != nil {
+		return nil, p.err
+	}
+	if index >= 0 {
+		if err := p.ConvertPage(ctx, index); err != nil {
+			return nil, err
+		}
+	}
+	if err := p.importer.flushPendingAnnotations(ctx); err != nil {
+		return nil, err
+	}
+	if p.live == nil {
+		skeleton, err := p.importer.editor.skeletonReader(ctx)
+		if err != nil {
+			return nil, err
+		}
+		next := &pdfLiveReader{}
+		next.bind(skeleton)
+		p.syncMu.Lock()
+		p.live = next
+		p.syncMu.Unlock()
+	}
+	if err := p.live.sync(ctx, p.importer.editor, index); err != nil {
+		return nil, err
+	}
+	return p.live.snapshot(index), nil
+}
+
+// SyncReader 按页增量同步已转换页面与新增资源到常驻阅读器，保留渲染器已有缓存
+// 入参: ctx 取消上下文, target 常驻阅读器, index 目标页面索引，小于0仅同步文档级新增资源
+// 返回: error 转换或同步错误
+func (p *pdfImport) SyncReader(ctx context.Context, target *Reader, index int) error {
+	if p.importer == nil {
+		return fmt.Errorf("PDF import is closed")
+	}
+	if p.finished || p.importer.editor == nil {
+		return fmt.Errorf("PDF import is finished")
+	}
+	if p.err != nil {
+		return p.err
+	}
+	if target == nil || target.doc == nil {
+		return fmt.Errorf("target reader is not initialized")
+	}
+	if index >= 0 {
+		if index >= len(target.doc.Pages.Page) {
+			return fmt.Errorf("invalid page index: %d", index)
+		}
+		if err := p.ConvertPage(ctx, index); err != nil {
+			return err
+		}
+	}
+	if err := p.importer.flushPendingAnnotations(ctx); err != nil {
+		return err
+	}
+	if p.targetSync == nil || p.targetSync.reader != target {
+		next := &pdfLiveReader{}
+		next.bind(target)
+		p.syncMu.Lock()
+		p.targetSync = next
+		p.syncMu.Unlock()
+	}
+	return p.targetSync.sync(ctx, p.importer.editor, index)
+}
+
+// SyncReaderPages 批量按需转换目标页面并将新增资源与多页内容单次原子同步至已有常驻阅读器
+// 入参: ctx 取消上下文, target 常驻阅读器, pages 目标零基页索引列表
+// 返回: error 转换或同步错误
+func (p *pdfImport) SyncReaderPages(ctx context.Context, target *Reader, pages []int) error {
+	if p.importer == nil {
+		return fmt.Errorf("PDF import is closed")
+	}
+	if p.finished || p.importer.editor == nil {
+		return fmt.Errorf("PDF import is finished")
+	}
+	if p.err != nil {
+		return p.err
+	}
+	if target == nil || target.doc == nil {
+		return fmt.Errorf("target reader is not initialized")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	seen := make(map[int]bool, len(pages))
+	valid := make([]int, 0, len(pages))
+	for _, index := range pages {
+		if index < 0 || index >= len(target.doc.Pages.Page) {
+			return fmt.Errorf("invalid page index: %d", index)
+		}
+		if seen[index] {
+			continue
+		}
+		seen[index] = true
+		valid = append(valid, index)
+	}
+	if len(valid) > 0 {
+		if err := p.convertPages(ctx, valid); err != nil {
+			return err
+		}
+	}
+	if err := p.importer.flushPendingAnnotations(ctx); err != nil {
+		return err
+	}
+	if p.targetSync == nil || p.targetSync.reader != target {
+		next := &pdfLiveReader{}
+		next.bind(target)
+		p.syncMu.Lock()
+		p.targetSync = next
+		p.syncMu.Unlock()
+	}
+	return p.targetSync.syncPages(ctx, p.importer.editor, valid)
+}
+
+// PageSynced 返回指定页面是否已增量同步到目标常驻阅读器
+// 入参: target 常驻阅读器, index 页面索引，从0开始
+// 返回: bool 页面是否已同步
+func (p *pdfImport) PageSynced(target *Reader, index int) bool {
+	if p == nil || target == nil || target.doc == nil || index < 0 || index >= len(target.doc.Pages.Page) {
+		return false
+	}
+	p.syncMu.RLock()
+	defer p.syncMu.RUnlock()
+	if matched, synced := p.targetSync.pageSynced(target, index); matched {
+		return synced
+	}
+	ready := target.currentPageReady()
+	return ready != nil && ready[target.doc.Pages.Page[index].ID]
+}
+
+// PageText 直接读取已转换页面的文字，不创建整本文档的阅读快照，不包含注解外观
+// 返回结果独立于转换会话，转换及提取失败时不返回部分文字
+// renderer的Reader不参与提取，提供的渲染器须与本次提取串行使用
+// 入参: ctx 取消上下文, index 零基页面索引, renderer 提取配置及字体来源缓存，nil沿用导入配置
+// 返回: *PageText 页面文字, error 转换、提取或关闭错误
+func (p *pdfImport) PageText(ctx context.Context, index int, renderer *Renderer) (*PageText, error) {
+	if err := p.ConvertPage(ctx, index); err != nil {
+		return nil, err
+	}
+	if p.live == nil {
+		skeleton, err := p.importer.editor.skeletonReader(ctx)
+		if err != nil {
+			return nil, err
+		}
+		next := &pdfLiveReader{}
+		next.bind(skeleton)
+		p.syncMu.Lock()
+		p.live = next
+		p.syncMu.Unlock()
+	}
+	if err := p.live.sync(ctx, p.importer.editor, index); err != nil {
+		return nil, err
+	}
+	if renderer == nil {
+		renderer = p.importer.renderer
+	}
+	renderer = renderer.childRenderer(p.live.reader)
+	return renderer.PageTextContext(ctx, &p.importer.editor.pages[index])
+}
+
+// PDFDestination 准备链接来源页并查询实时PDF定位语义，不修改已交付的阅读快照
+// 入参: ctx 取消上下文, index 链接来源页，小于0仅查询文档动作, dest OFD动作目标
+// 返回: PDFDestinationTarget 定位目标, bool 是否存在, error 页面转换或关闭错误
+func (p *pdfImport) PDFDestination(ctx context.Context, index int, dest Dest) (PDFDestinationTarget, bool, error) {
+	if p.importer == nil {
+		return PDFDestinationTarget{}, false, fmt.Errorf("PDF import is closed")
+	}
+	if p.finished || p.importer.editor == nil {
+		return PDFDestinationTarget{}, false, fmt.Errorf("PDF import is finished")
+	}
+	if p.err != nil {
+		return PDFDestinationTarget{}, false, p.err
+	}
+	if err := ctx.Err(); err != nil {
+		return PDFDestinationTarget{}, false, err
+	}
+	if index < 0 && p.navigationPending {
+		if err := p.ensureNavigation(ctx); err != nil {
+			return PDFDestinationTarget{}, false, err
+		}
+	}
+	if index >= 0 {
+		if err := p.ConvertPage(ctx, index); err != nil {
+			return PDFDestinationTarget{}, false, err
+		}
+	}
+	if targets := p.importer.editor.pdfDestinations; targets != nil {
+		target, ok := targets.targets[pdfDestinationKey(dest)]
+		return target, ok, nil
+	}
+	return PDFDestinationTarget{}, false, nil
+}
+
+// Finish 转换尚未就绪的页面并补全文档结构，返回独立编辑文档
+// 入参: ctx 取消上下文
+// 返回: *Editor 编辑文档, ImportReport 转换统计, error 转换错误
+func (p *pdfImport) Finish(ctx context.Context) (*Editor, ImportReport, error) {
+	if p.importer == nil {
+		return nil, ImportReport{}, fmt.Errorf("PDF import is closed")
+	}
+	if p.finished || p.importer.editor == nil {
+		return nil, ImportReport{}, fmt.Errorf("PDF import is finished")
+	}
+	if p.err != nil {
+		return nil, ImportReport{}, p.err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, ImportReport{}, err
+	}
+	if p.navigationPending {
+		if err := p.ensureNavigation(ctx); err != nil {
+			return nil, ImportReport{}, err
+		}
+	}
+	p.importer.ctx = p.importer.runtime.context(ctx)
+	if err := p.importer.prepareStructure(p.importer.ctx); err != nil {
+		if !isPDFImportCanceled(ctx, err) {
+			p.err = err
+		}
+		return nil, ImportReport{}, fmt.Errorf("import PDF structure: %w", err)
+	}
+	if err := p.finishPages(ctx); err != nil {
+		if !isPDFImportCanceled(ctx, err) {
+			p.err = err
+		}
+		return nil, ImportReport{}, err
+	}
+	if err := p.importer.flushPendingAnnotations(p.importer.ctx); err != nil {
+		if !isPDFImportCanceled(ctx, err) {
+			p.err = err
+		}
+		return nil, ImportReport{}, err
+	}
+	importer := p.importer
+	editor := importer.editor
+	if p.oneShot {
+		importer.ctx = importer.runtime.context(ctx)
+		if err := importer.promoteTemplatePages(importer.ctx); err != nil {
+			if !isPDFImportCanceled(ctx, err) {
+				p.err = err
+			}
+			return nil, ImportReport{}, fmt.Errorf("promote PDF templates: %w", err)
+		}
+		if err := importer.documentStructures(importer.ctx); err != nil {
+			if !isPDFImportCanceled(ctx, err) {
+				p.err = err
+			}
+			return nil, ImportReport{}, fmt.Errorf("import PDF structure: %w", err)
+		}
+		p.docID = editor.Info.DocID
+		p.finished = true
+		importer.compositePool.reset()
+		importer.compositePool = nil
+		importer.localBuf.release()
+		importer.localBuf = nil
+		releasePDFNodeArena(importer.nodeArena)
+		importer.nodeArena = nil
+		importer.inParallelTiles = nil
+		importer.textItemsScratch = nil
+		importer.editor = nil
+		return editor, importer.report, nil
+	}
+	savedPages := make(map[int]PageContent)
+	savedResources := slices.Clone(editor.resources)
+	savedMaxID := editor.maxID
+	savedSource := editor.source
+	savedOwnedReader := editor.ownedReader
+	savedOwnedOwner := editor.ownedOwner
+	savedOwnedTx := editor.ownedTx
+	var savedOrigins map[string]*editorObjectOrigin
+	if len(editor.origins) != 0 {
+		savedOrigins = maps.Clone(editor.origins)
+	}
+	savedReport := importer.report
+	savedWarnings := importer.saveWarningState()
+	savedStructure := importer.structureBindings.snapshotFinish()
+	if savedSource != nil {
+		editor.ownedOwner = nil
+	}
+	backupModifiedPage := func(pageIndex int) {
+		if _, exists := savedPages[pageIndex]; !exists {
+			savedPages[pageIndex] = copyEditorPage(editor.pages[pageIndex])
+		}
+	}
+	invalidateModifiedPages := func() {
+		if len(savedPages) == 0 {
+			return
+		}
+		changed := make([]int, 0, len(savedPages))
+		for pageIndex := range savedPages {
+			changed = append(changed, pageIndex)
+		}
+		p.invalidateLivePages(changed...)
+	}
+	rollbackFinish := func() {
+		if editor.ownedReader != nil && editor.ownedReader != savedOwnedReader {
+			_ = editor.ownedReader.Close()
+		}
+		for pageIndex, saved := range savedPages {
+			editor.pages[pageIndex] = saved
+		}
+		editor.resources = savedResources
+		editor.maxID = savedMaxID
+		editor.source = savedSource
+		editor.ownedReader = savedOwnedReader
+		editor.ownedOwner = savedOwnedOwner
+		editor.ownedTx = savedOwnedTx
+		editor.origins = savedOrigins
+		editor.previewPages = nil
+		editor.nameCache = nil
+		importer.report = savedReport
+		importer.restoreWarningState(savedWarnings)
+		if importer.structureBindings != nil {
+			importer.structureBindings.rollbackFinish(savedStructure)
+		}
+		invalidateModifiedPages()
+	}
+	importer.ctx = importer.runtime.context(ctx)
+	if err := importer.promoteTemplatePagesWithBackup(importer.ctx, backupModifiedPage); err != nil {
+		if isPDFImportCanceled(ctx, err) {
+			rollbackFinish()
+		} else {
+			if editor.source == savedSource {
+				editor.ownedOwner = savedOwnedOwner
+			}
+			p.err = err
+		}
+		return nil, ImportReport{}, fmt.Errorf("promote PDF templates: %w", err)
+	}
+	invalidateModifiedPages()
+	if err := importer.documentStructures(importer.ctx); err != nil {
+		if isPDFImportCanceled(ctx, err) {
+			rollbackFinish()
+		} else {
+			if editor.source == savedSource {
+				editor.ownedOwner = savedOwnedOwner
+			}
+			p.err = err
+		}
+		return nil, ImportReport{}, fmt.Errorf("import PDF structure: %w", err)
+	}
+	if editor.source == savedSource {
+		editor.ownedOwner = savedOwnedOwner
+	}
+	p.docID = editor.Info.DocID
+	p.finished = true
+	if p.workerPool != nil {
+		p.workerPool.close()
+		p.workerPool = nil
+	}
+	if importer.sharedImages != nil {
+		importer.sharedImages.clear()
+	}
+	importer.compositePool.reset()
+	importer.compositePool = nil
+	importer.editor = nil
+	return editor, importer.report, nil
+}
+
+// Reset 放弃已转换内容并重建索引，保留文档标识及输出加密策略
+// 失败时保留原会话，已交付的阅读快照不受影响；输入源仍由调用方持有
+// 入参: ctx 本次重建的取消上下文
+// 返回: error 重建错误
+func (p *pdfImport) Reset(ctx context.Context) error {
+	if p.importer == nil {
+		return fmt.Errorf("PDF import is closed")
+	}
+	next, err := newPDFImport(ctx, p.input, p.options)
+	if err != nil {
+		return err
+	}
+	next.docID = p.docID
+	next.importer.editor.Info.DocID = p.docID
+	if p.encryptionOptions != nil {
+		if err := next.SetEncryption(p.encryptionOptions); err != nil {
+			_ = next.Close()
+			return err
+		}
+	}
+	p.Close()
+	*p = *next
+	return nil
+}
+
+// Close 释放PDF索引、引用缓存和转换状态，不关闭调用方的输入源
+// 返回: error 关闭错误
+func (p *pdfImport) Close() error {
+	if p == nil || p.importer == nil {
+		return nil
+	}
+	p.syncMu.Lock()
+	live := p.live
+	p.live, p.targetSync = nil, nil
+	p.syncMu.Unlock()
+	if live != nil && live.reader != nil {
+		_ = live.reader.Close()
+	}
+	if p.workerPool != nil {
+		p.workerPool.close()
+		p.workerPool = nil
+	}
+	if p.importer.sharedImages != nil {
+		p.importer.sharedImages.clear()
+	}
+	p.importer.compositePool.reset()
+	p.importer.compositePool = nil
+	p.importer.localBuf.release()
+	p.importer.localBuf = nil
+	releasePDFNodeArena(p.importer.nodeArena)
+	p.importer.nodeArena = nil
+	p.importer.inParallelTiles = nil
+	p.importer.textItemsScratch = nil
+	if !p.finished && !p.transferred && p.importer.editor != nil {
+		_ = p.importer.editor.Close()
+	}
+	p.importer.references.Close()
+	err := p.importer.reader.Close()
+	p.importer = nil
+	p.ready, p.dupTemplates, p.pageCompositeMeta = nil, nil, nil
+	if p.encryptionOptions != nil {
+		clear(p.encryptionOptions.Password)
+		p.encryptionOptions = nil
+	}
+	clear(p.options.Password)
+	p.options = ImportOptions{}
+	p.input = nil
+	return err
+}
+
+// finishPages 按页分组去重相同内容流并调度多核工作池并发转换，主Goroutine按页序确定性合并
+// 入参: ctx 取消Context
+// 返回: error 转换或取消错误
+func (p *pdfImport) finishPages(ctx context.Context) error {
+	var pending []int
+	for index := range p.ready {
+		if !p.ready[index] {
+			pending = append(pending, index)
+		}
+	}
+	return p.finishPagesList(ctx, pending, true)
+}
+
+// finishPagesList 对指定待转换页序执行资源频次扫描、内容指纹去重与多核工作池并发转换
+// 入参: ctx 取消Context, pending 待转换页序, applyTemplates 是否将重复页提升为模板页
+// 返回: error 转换或取消错误
+func (p *pdfImport) finishPagesList(ctx context.Context, pending []int, applyTemplates bool) error {
+	if len(pending) == 0 {
+		return nil
+	}
+	importer := p.importer
+	importer.ctx = importer.runtime.context(ctx)
+	ctx = importer.ctx
+	prevBatch := importer.batchAnnotations
+	importer.batchAnnotations = true
+	if importer.pendingAuxiliary == nil {
+		var aux [][]byte
+		importer.pendingAuxiliary = &aux
+	}
+	defer func() {
+		importer.batchAnnotations = prevBatch
+	}()
+	needRefCounts := len(pending) >= 2 && importer.formRefCounts == nil
+	needFingerprints := applyTemplates && !p.transferred
+	var duplicateOf map[int]int
+	var duplicateGroups map[int][]int
+	var duplicateOrder []int
+	var leaders []int
+	var pageResStruct []bool
+	if needRefCounts {
+		checkStruct := needFingerprints && importer.hasDocumentStructure()
+		formCounts, imageCounts, resStruct := importer.prescanPages(ctx, checkStruct)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		importer.formRefCounts = formCounts
+		importer.sharedImages.setRefCounts(imageCounts)
+		pageResStruct = resStruct
+	}
+	if !needFingerprints {
+		leaders = pending
+	} else {
+		hasDocStruct := importer.hasDocumentStructure()
+		var markedPages map[pdfgo.Reference]bool
+		if hasDocStruct && importer.structureBindings != nil && len(importer.structureBindings.marked) != 0 {
+			markedPages = make(map[pdfgo.Reference]bool, len(importer.structureBindings.marked))
+			for key := range importer.structureBindings.marked {
+				if key.reader == importer.reader && key.page != (pdfgo.Reference{}) {
+					markedPages[key.page] = true
+				}
+			}
+		}
+		pageFP := func(index int) ([32]byte, bool) {
+			page := importer.pageOrder[index]
+			if page == nil || page.Dictionary["StructParents"] != nil || ctx.Err() != nil {
+				return [32]byte{}, false
+			}
+			if hasDocStruct {
+				if markedPages[page.Reference] {
+					return [32]byte{}, false
+				}
+				if pageResStruct != nil {
+					if pageResStruct[index] {
+						return [32]byte{}, false
+					}
+				} else if importer.resourcesHaveStructure(ctx, page.Resources) {
+					return [32]byte{}, false
+				}
+			}
+			return importer.pageContentFingerprintDirect(ctx, page)
+		}
+		fingerprintLeaders := make(map[[32]byte]int)
+		duplicateOf = make(map[int]int)
+		duplicateGroups = make(map[int][]int)
+		for index := range importer.pageOrder {
+			if !p.ready[index] {
+				continue
+			}
+			if fp, ok := pageFP(index); ok {
+				if _, exists := fingerprintLeaders[fp]; !exists {
+					fingerprintLeaders[fp] = index
+				}
+			}
+		}
+		for _, index := range pending {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if fp, ok := pageFP(index); ok {
+				if leader, exists := fingerprintLeaders[fp]; exists {
+					duplicateOf[index] = leader
+					if len(duplicateGroups[leader]) == 0 {
+						duplicateOrder = append(duplicateOrder, leader)
+					}
+					duplicateGroups[leader] = append(duplicateGroups[leader], index)
+					continue
+				}
+				fingerprintLeaders[fp] = index
+			}
+			leaders = append(leaders, index)
+		}
+	}
+	workers := 1
+	if runtime.GOOS != "js" && runtime.GOARCH != "wasm" && pdfUsesDefaultBackends(importer.renderer.Backends()) && p.options.ResolveFile == nil && p.options.ResolveReference == nil && len(leaders) > 1 {
+		workers = min(len(leaders), conversionWorkers(ctx))
+	}
+	if workers <= 1 {
+		for _, index := range pending {
+			if leader, dup := duplicateOf[index]; dup {
+				if err := p.convertDuplicatePage(ctx, index, leader); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := p.ConvertPage(ctx, index); err != nil {
+				return err
+			}
+		}
+	} else {
+		if err := p.finishPagesParallel(ctx, pending, leaders, duplicateOf, workers); err != nil {
+			return err
+		}
+	}
+	if applyTemplates && !p.transferred && len(duplicateOrder) != 0 {
+		if err := p.applyDuplicatePageTemplates(ctx, duplicateOrder, duplicateGroups); err != nil {
+			return err
+		}
+	}
+	return importer.flushPendingAnnotations(ctx)
+}
+
+// finishPagesParallel 启动有界工作Goroutine池并发执行代表页主体转换，主Goroutine按页序确定性归并资源与注释
+// 入参: ctx 取消Context, pending 待转换页序, leaders 唯一内容代表页, duplicateOf 重复页到代表页映射, workers 工作Goroutine数
+// 返回: error 转换或取消错误
+func (p *pdfImport) finishPagesParallel(ctx context.Context, pending, leaders []int, duplicateOf map[int]int, workers int) error {
+	importer := p.importer
+	workCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if importer.sharedImages == nil {
+		importer.sharedImages = newPDFSharedImageCacheWithRuntime(importer.runtime)
+	}
+	if importer.sharedFonts == nil {
+		importer.sharedFonts = newPDFSharedFontCache()
+	}
+	if importer.sharedThreeD == nil {
+		importer.sharedThreeD = newPDFSharedThreeDCache()
+	}
+	sharedImages := importer.sharedImages
+	sharedFonts := importer.sharedFonts
+	sharedThreeD := importer.sharedThreeD
+	structurePrepared := false
+	var lazyTree *pdfgo.StructureTree
+	var pageMarked map[pdfgo.Reference][]pdfStructureContent
+	if importer.structureBindings != nil {
+		if !importer.structureBindings.prepared[importer.reader] {
+			if err := importer.prepareSourceStructure(ctx, importer.reader); err != nil {
+				return err
+			}
+		}
+		structurePrepared = importer.structureBindings.prepared[importer.reader]
+		if structurePrepared {
+			if len(importer.structureBindings.marked) != 0 {
+				pageMarked = make(map[pdfgo.Reference][]pdfStructureContent)
+				for key := range importer.structureBindings.marked {
+					if key.reader == importer.reader {
+						pageMarked[key.page] = append(pageMarked[key.page], key)
+					}
+				}
+			}
+		} else {
+			lazyTree = importer.structureBindings.lazyTrees[importer.reader]
+		}
+	}
+	if p.workerPool == nil {
+		p.workerPool = &pdfPageWorkerPool{}
+	}
+	imgWorkers := max(1, conversionWorkers(workCtx)/max(1, workers))
+	poolWorkers := p.workerPool.acquire(p, workCtx, workers, imgWorkers, sharedImages, sharedFonts, sharedThreeD)
+	var activePages atomic.Int32
+	for _, w := range poolWorkers {
+		w.importer.activePageWorkers = &activePages
+	}
+	defer func() {
+		for _, w := range poolWorkers {
+			w.importer.activePageWorkers = nil
+		}
+	}()
+	window := min(len(leaders), workers*2)
+	jobs := make(chan int, window)
+	results := make(chan pdfPageWorkResult, window)
+	var wg sync.WaitGroup
+	for slot := range workers {
+		worker := poolWorkers[slot]
+		wg.Add(1)
+		go func(w *pdfPageWorker) {
+			defer wg.Done()
+			p.runPageWorker(workCtx, w, jobs, results, &activePages, structurePrepared, lazyTree, pageMarked)
+		}(worker)
+	}
+	readyResults := make(map[int]pdfPageWorkResult)
+	dispatched := 0
+	committedLeaders := 0
+	received := 0
+	nextPos := 0
+	jobsClosed := false
+	closeJobs := func() {
+		if !jobsClosed {
+			close(jobs)
+			jobsClosed = true
+		}
+	}
+	var firstErr error
+	var rootErr error
+	recordWorkerErr := func(err error) {
+		if err != nil && rootErr == nil && (!errors.Is(err, context.Canceled) || ctx.Err() != nil) {
+			rootErr = err
+		}
+	}
+	drainWorkers := func() {
+		cancel()
+		closeJobs()
+		for received < dispatched {
+			drained := <-results
+			received++
+			if len(drained.addedResources) > 0 && drained.workerSlot >= 0 && drained.workerSlot < len(poolWorkers) {
+				poolWorkers[drained.workerSlot].dirty.Store(true)
+			}
+			recordWorkerErr(drained.err)
+		}
+		for _, pendingRes := range readyResults {
+			if len(pendingRes.addedResources) > 0 && pendingRes.workerSlot >= 0 && pendingRes.workerSlot < len(poolWorkers) {
+				poolWorkers[pendingRes.workerSlot].dirty.Store(true)
+			}
+		}
+		wg.Wait()
+	}
+	for nextPos < len(pending) {
+		for !jobsClosed && rootErr == nil && dispatched < len(leaders) && dispatched-committedLeaders < window {
+			jobs <- leaders[dispatched]
+			dispatched++
+		}
+		if dispatched == len(leaders) {
+			closeJobs()
+		}
+		index := pending[nextPos]
+		if leader, dup := duplicateOf[index]; dup && p.ready[leader] {
+			if err := p.convertDuplicatePage(ctx, index, leader); err != nil {
+				firstErr = err
+				break
+			}
+			nextPos++
+			continue
+		}
+		if res, ok := readyResults[index]; ok {
+			delete(readyResults, index)
+			if res.err != nil {
+				if len(res.addedResources) > 0 && res.workerSlot >= 0 && res.workerSlot < len(poolWorkers) {
+					poolWorkers[res.workerSlot].dirty.Store(true)
+				}
+				firstErr = res.err
+				break
+			}
+			if res.needsSerial {
+				if err := p.ConvertPage(ctx, index); err != nil {
+					firstErr = err
+					break
+				}
+			} else if err := p.commitParallelPageResult(ctx, index, res, poolWorkers[res.workerSlot].idMap); err != nil {
+				if len(res.addedResources) > 0 && res.workerSlot >= 0 && res.workerSlot < len(poolWorkers) {
+					poolWorkers[res.workerSlot].dirty.Store(true)
+				}
+				firstErr = err
+				break
+			}
+			committedLeaders++
+			nextPos++
+			continue
+		}
+		res := <-results
+		received++
+		if res.err != nil {
+			recordWorkerErr(res.err)
+			cancel()
+			closeJobs()
+		}
+		readyResults[res.pageIndex] = res
+	}
+	if firstErr != nil {
+		drainWorkers()
+		if ctx.Err() == nil && errors.Is(firstErr, context.Canceled) && rootErr != nil {
+			return rootErr
+		}
+		return firstErr
+	}
+	closeJobs()
+	wg.Wait()
+	return ctx.Err()
+}
+
+// runPageWorker 在可复用的独立阅读器与编辑器上下文中并发执行单页PDF正文图元与独立外观注解转换
+// 入参: ctx 工作上下文, worker 复用的工作协程状态, jobs 页码任务Channel, results 结果Channel, activePages 在途并发页计数, structurePrepared 结构树是否已完成全树预检, lazyTree 惰性结构树根, pageMarked 结构树标记索引
+func (p *pdfImport) runPageWorker(ctx context.Context, worker *pdfPageWorker, jobs <-chan int, results chan<- pdfPageWorkResult, activePages *atomic.Int32, structurePrepared bool, lazyTree *pdfgo.StructureTree, pageMarked map[pdfgo.Reference][]pdfStructureContent) {
+	workerReader := worker.reader
+	workerEditor := worker.editor
+	workerImporter := worker.importer
+	slot := worker.slot
+	for pageIndex := range jobs {
+		activePages.Add(1)
+		res := p.runSinglePageWorkerJob(ctx, worker, workerReader, workerEditor, workerImporter, slot, pageIndex, structurePrepared, lazyTree, pageMarked)
+		activePages.Add(-1)
+		results <- res
+	}
+}
+
+// runSinglePageWorkerJob 在独立工作上下文执行单页PDF正文与注解预处理并返回结果
+// 入参: ctx 工作上下文, worker 工作槽, workerReader 独立PDF阅读器, workerEditor 独立编辑器, workerImporter 独立导入器, slot 槽位号, pageIndex 页索引, structurePrepared 结构树是否全树预检, lazyTree 惰性结构树根, pageMarked 结构树标记索引
+// 返回: pdfPageWorkResult 单页转换产出
+func (p *pdfImport) runSinglePageWorkerJob(ctx context.Context, worker *pdfPageWorker, workerReader *pdfgo.Reader, workerEditor *Editor, workerImporter *pdfImporter, slot, pageIndex int, structurePrepared bool, lazyTree *pdfgo.StructureTree, pageMarked map[pdfgo.Reference][]pdfStructureContent) pdfPageWorkResult {
+	mainImporter := p.importer
+	res := pdfPageWorkResult{pageIndex: pageIndex, workerSlot: slot}
+	if err := ctx.Err(); err != nil {
+		res.err = err
+		return res
+	}
+	if workerEditor.source != nil || worker.serialOnly {
+		res.needsSerial = true
+		return res
+	}
+	mainPage := mainImporter.pageOrder[pageIndex]
+	page := workerReader.BindPage(mainPage)
+	workerImporter.beginPage(ctx, pageIndex, page)
+	workerImporter.report = ImportReport{}
+	workerImporter.resetWarnings()
+	workerImporter.halftoneWarnings = make(map[*pdfgo.Halftone]bool)
+	workerImporter.halftoneWarningMessages = make(map[string]bool)
+	if mainImporter.structureBindings != nil {
+		var wb *pdfStructureBindings
+		if structurePrepared {
+			wb = &pdfStructureBindings{prepared: map[*pdfgo.Reader]bool{workerReader: true}}
+			if list := pageMarked[mainPage.Reference]; len(list) != 0 {
+				wb.marked = make(map[pdfStructureContent]bool, len(list))
+				for _, key := range list {
+					key.reader = workerReader
+					wb.marked[key] = true
+				}
+			}
+		} else {
+			wb = &pdfStructureBindings{
+				lazyChecked: map[*pdfgo.Reader]bool{workerReader: true},
+				lazyTrees:   map[*pdfgo.Reader]*pdfgo.StructureTree{workerReader: lazyTree},
+			}
+		}
+		workerImporter.structureBindings = wb
+	} else {
+		workerImporter.structureBindings = nil
+	}
+	resStart := len(workerEditor.resources)
+	if err := workerImporter.compositePage(nil, func(visitor pdfgo.Visitor) error {
+		return workerReader.WalkPage(ctx, page, visitor)
+	}); err != nil {
+		if len(workerEditor.resources) > resStart || workerEditor.source != nil {
+			worker.dirty.Store(true)
+		}
+		workerImporter.clearPageState()
+		res.err = fmt.Errorf("import PDF page %d: %w", pageIndex+1, err)
+		return res
+	}
+	if workerEditor.source != nil || workerImporter.references != nil || workerImporter.usedReferences {
+		if workerImporter.references != nil {
+			workerImporter.references.Close()
+			workerImporter.references = nil
+		}
+		workerImporter.usedReferences = false
+		if workerEditor.source != nil || len(workerEditor.resources) > resStart {
+			worker.serialOnly = true
+			worker.dirty.Store(true)
+		}
+		workerImporter.clearPageState()
+		res.needsSerial = true
+		return res
+	}
+	var objects []GraphicObject
+	var bindings []pdfStructureBinding
+	if workerImporter.objects.len() != 0 {
+		var err error
+		objects, err = workerImporter.objects.data(ctx)
+		if err != nil {
+			if len(workerEditor.resources) > resStart {
+				worker.dirty.Store(true)
+			}
+			workerImporter.clearPageState()
+			res.err = fmt.Errorf("import PDF page %d: %w", pageIndex+1, err)
+			return res
+		}
+		var mergedText int
+		objects, mergedText, err = workerImporter.mergeAdjacentTextObjects(objects)
+		if err != nil {
+			if len(workerEditor.resources) > resStart {
+				worker.dirty.Store(true)
+			}
+			workerImporter.clearPageState()
+			res.err = fmt.Errorf("import PDF page %d: %w", pageIndex+1, err)
+			return res
+		}
+		workerImporter.report.TextObjects -= mergedText
+		objects, err = workerImporter.sharedClipObjects(objects)
+		if err != nil {
+			if len(workerEditor.resources) > resStart {
+				worker.dirty.Store(true)
+			}
+			workerImporter.clearPageState()
+			res.err = fmt.Errorf("import PDF page %d: %w", pageIndex+1, err)
+			return res
+		}
+		if workerImporter.structureBindings != nil {
+			bindings, err = workerImporter.objects.structureBindings(ctx)
+			if err != nil {
+				if len(workerEditor.resources) > resStart {
+					worker.dirty.Store(true)
+				}
+				workerImporter.clearPageState()
+				res.err = fmt.Errorf("import PDF page %d: %w", pageIndex+1, err)
+				return res
+			}
+		}
+	}
+	bodyReport := workerImporter.report
+	bodyTransferBackdrop := workerImporter.transferBackdrop
+	annotationsHandled := false
+	var preparedAnnots []pdfPreparedAnnotation
+	var preRenderedWidgets map[int]pdfPreRenderedWidget
+	annots, annotListErr := workerImporter.pageAnnotations(ctx, page)
+	if annotListErr == nil && workerEditor.source == nil {
+		if len(annots) == 0 {
+			annotationsHandled = true
+		} else if workerImporter.canParallelAnnotations(ctx, annots, p.options.Strict) {
+			workerImporter.compositeBackdropLoaded = true
+			workerImporter.collectAnnotations = true
+			workerImporter.preparedAnnotations = nil
+			annotErr := workerImporter.annotations(ctx, page, p.options.Strict)
+			workerImporter.collectAnnotations = false
+			if annotErr != nil || workerEditor.source != nil || workerImporter.references != nil || workerImporter.usedReferences {
+				if workerImporter.references != nil {
+					workerImporter.references.Close()
+					workerImporter.references = nil
+				}
+				workerImporter.usedReferences = false
+				workerImporter.preparedAnnotations = nil
+				if workerEditor.source != nil || len(workerEditor.resources) > resStart {
+					worker.serialOnly = true
+					worker.dirty.Store(true)
+				}
+				workerImporter.clearPageState()
+				if annotErr != nil && ctx.Err() != nil {
+					res.err = annotErr
+					return res
+				}
+				res.needsSerial = true
+				return res
+			}
+			annotationsHandled = true
+			preparedAnnots = workerImporter.preparedAnnotations
+			workerImporter.preparedAnnotations = nil
+		} else if !p.options.Strict {
+			var tainted bool
+			preRenderedWidgets, tainted = workerImporter.preRenderPageWidgets(ctx, page, annots)
+			if tainted || workerEditor.source != nil || workerImporter.references != nil || workerImporter.usedReferences {
+				if workerImporter.references != nil {
+					workerImporter.references.Close()
+					workerImporter.references = nil
+				}
+				workerImporter.usedReferences = false
+				if workerEditor.source != nil || len(workerEditor.resources) > resStart {
+					worker.serialOnly = true
+					worker.dirty.Store(true)
+				}
+				workerImporter.clearPageState()
+				res.needsSerial = true
+				return res
+			}
+		}
+	} else if workerEditor.source != nil {
+		worker.serialOnly = true
+		worker.dirty.Store(true)
+		workerImporter.clearPageState()
+		res.needsSerial = true
+		return res
+	}
+	var observed []*pdfgo.ContentSequence
+	if workerImporter.structureBindings != nil {
+		observed = workerImporter.structureBindings.contents
+		rebindSequences(observed, workerReader, mainImporter.reader, page, mainPage)
+		for _, binding := range bindings {
+			rebindSequence(binding.sequence, workerReader, mainImporter.reader, page, mainPage)
+		}
+		for i := range preparedAnnots {
+			for _, binding := range preparedAnnots[i].contentBindings {
+				rebindSequence(binding.sequence, workerReader, mainImporter.reader, page, mainPage)
+			}
+		}
+		for _, pw := range preRenderedWidgets {
+			for _, binding := range pw.contentBindings {
+				rebindSequence(binding.sequence, workerReader, mainImporter.reader, page, mainPage)
+			}
+		}
+	}
+	if len(workerEditor.resources) > resStart {
+		added := slices.Clone(workerEditor.resources[resStart:])
+		res.addedResources = added
+		for i := range added {
+			item := added[i]
+			if item.font != nil {
+				if parsed := workerEditor.fonts[item.font.ID]; parsed != nil {
+					if res.addedFonts == nil {
+						res.addedFonts = make(map[string]*FontResource)
+					}
+					res.addedFonts[item.font.ID] = parsed
+				}
+				if metrics, ok := workerEditor.fontMetrics[item.font.ID]; ok {
+					if res.addedMetrics == nil {
+						res.addedMetrics = make(map[string]FontMetrics)
+					}
+					res.addedMetrics[item.font.ID] = metrics
+				}
+				if item.font.FontFile != "" && len(item.data) != 0 {
+					checksum, ok := workerImporter.workerFontChecksums[item.font.ID]
+					if !ok {
+						checksum = pdfFastDigest32(item.data)
+					}
+					if res.addedFontHashes == nil {
+						res.addedFontHashes = make(map[string][32]byte)
+					}
+					res.addedFontHashes[item.font.ID] = checksum
+				}
+			}
+			if item.image != nil {
+				checksum, ok := workerImporter.workerImageChecksums[item.image.ID]
+				if !ok {
+					checksum = sha256.Sum256(item.data)
+				}
+				if res.addedImages == nil {
+					res.addedImages = make(map[string]pdfPreparedImageMeta)
+				}
+				res.addedImages[item.image.ID] = pdfPreparedImageMeta{
+					size:     workerEditor.images[item.image.ID],
+					format:   strings.ToLower(item.image.Format),
+					checksum: checksum,
+				}
+				if len(workerEditor.optimizedImages) != 0 {
+					if opt, ok := workerEditor.optimizedImages[checksum]; ok {
+						if res.optimizedImages == nil {
+							res.optimizedImages = make(map[[32]byte]CompressionOptions)
+						}
+						res.optimizedImages[checksum] = opt
+					}
+				}
+			}
+			if item.composite != "" && workerImporter.formRecords != nil {
+				if rec, ok := workerImporter.formRecords[item.composite]; ok {
+					if res.addedForms == nil {
+						res.addedForms = make(map[string]pdfFormRecord)
+					}
+					res.addedForms[item.composite] = rec
+				}
+			}
+		}
+	}
+	res.objects = objects
+	res.bindings = bindings
+	res.observed = observed
+	res.compositeSpace = workerImporter.compositeSpace
+	res.transferModel = workerImporter.transferModel
+	res.transferBackdrop = bodyTransferBackdrop
+	res.bodyReport = bodyReport
+	res.report = workerImporter.report
+	res.annotationsHandled = annotationsHandled
+	res.preparedAnnotations = preparedAnnots
+	res.preRenderedWidgets = preRenderedWidgets
+	res.warnings = workerImporter.warningEntries()
+	workerImporter.clearPageState()
+	return res
+}
+
+// commitParallelPageResult 在主Goroutine按页序确定性注册增量资源、重映射对象标识并提交页面与注解
+// 入参: ctx 取消Context, index 页面索引, res 工作Goroutine产出, idMap 该工作Goroutine的资源标识映射表
+// 返回: error 合并或注解转换错误
+func (p *pdfImport) commitParallelPageResult(ctx context.Context, index int, res pdfPageWorkResult, idMap map[string]string) (err error) {
+	importer := p.importer
+	tx := p.beginPageCommit(index, true)
+	defer func() {
+		p.finishPageCommit(ctx, index, tx, true, false, &err)
+	}()
+	ctx = importer.runtime.context(ctx)
+	page := importer.pageOrder[index]
+	importer.beginPage(ctx, index, page)
+	importer.compositeSpace = res.compositeSpace
+	importer.transferModel = res.transferModel
+	importer.transferBackdrop = res.transferBackdrop
+	importer.compositeBackdropPage = page
+	for _, resource := range res.addedResources {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		switch {
+		case resource.font != nil:
+			var mainID string
+			var err error
+			if resource.font.FontFile != "" && len(resource.data) != 0 {
+				parsed := res.addedFonts[resource.font.ID]
+				if parsed == nil {
+					parsed, err = importer.editor.backends.FontResources.OpenFontResource(FontFile{Data: resource.data}, 0)
+					if err != nil {
+						return err
+					}
+				}
+				fontHash, ok := res.addedFontHashes[resource.font.ID]
+				if !ok {
+					fontHash = pdfFastDigest32(resource.data)
+				}
+				mainID, err = importer.editor.addFontResource(parsed, fontHash)
+				if err == nil {
+					if metrics, ok := res.addedMetrics[resource.font.ID]; ok {
+						importer.editor.fontMetrics[mainID] = metrics
+					}
+				}
+			} else {
+				mainID, err = importer.editor.addExternalFont(resource.font.FontName, resource.font.FamilyName, resource.font.Charset, resource.font.Bold, resource.font.Italic)
+			}
+			if err != nil {
+				return err
+			}
+			idMap[resource.font.ID] = mainID
+		case resource.image != nil:
+			var mainID string
+			var err error
+			if meta, ok := res.addedImages[resource.image.ID]; ok && meta.size.X > 0 && meta.size.Y > 0 && meta.format != "" {
+				mainID, err = importer.editor.addOwnedPreparedImageContext(ctx, resource.data, meta.size, meta.format, meta.checksum)
+				if err != nil {
+					return err
+				}
+				if len(res.optimizedImages) != 0 {
+					if opt, ok := res.optimizedImages[meta.checksum]; ok {
+						importer.editor.markOptimizedImageHash(meta.checksum, opt)
+					}
+				}
+			} else {
+				mainID, err = importer.editor.addDecodedImageContext(ctx, resource.data, nil)
+				if err != nil {
+					return err
+				}
+				if len(res.optimizedImages) != 0 {
+					checksum := meta.checksum
+					if !ok || checksum == ([32]byte{}) {
+						checksum = sha256.Sum256(resource.data)
+					}
+					if opt, ok := res.optimizedImages[checksum]; ok {
+						importer.editor.markOptimizedImageHash(checksum, opt)
+					}
+				}
+			}
+			idMap[resource.image.ID] = mainID
+		case resource.space != nil:
+			mainID, err := importer.mergeColorSpaceResource(resource)
+			if err != nil {
+				return err
+			}
+			idMap[resource.space.ID] = mainID
+		case resource.composite != "":
+			rec, ok := res.addedForms[resource.composite]
+			if !ok {
+				return fmt.Errorf("missing parallel composite form %s", resource.composite)
+			}
+			remapped := cloneEditorData(rec.objects)
+			remapGraphicObjects(remapped, idMap)
+			mainID, err := importer.registerMergedForm(ctx, remapped, rec.width, rec.height)
+			if err != nil {
+				return err
+			}
+			idMap[resource.composite] = mainID
+		}
+	}
+	if err := importer.pageOpenActions(ctx, page); err != nil {
+		return fmt.Errorf("import PDF page %d actions: %w", index+1, err)
+	}
+	targetIdx := importer.targetEditorPage()
+	if targetIdx < 0 {
+		p.setReady(index, true)
+		return nil
+	}
+	if len(res.objects) != 0 {
+		remapGraphicObjects(res.objects, idMap)
+		if err := importer.objectValidation().appendOwnedObjects(ctx, targetIdx, res.objects); err != nil {
+			return fmt.Errorf("import PDF page %d: %w", index+1, err)
+		}
+		if importer.structureBindings != nil {
+			for _, seq := range res.observed {
+				importer.structureBindings.observe(ctx, seq)
+			}
+			importer.structureBindings.append(importer.editor.pages[targetIdx].ID, res.objects, res.bindings)
+		}
+	} else if importer.structureBindings != nil {
+		for _, seq := range res.observed {
+			importer.structureBindings.observe(ctx, seq)
+		}
+	}
+	if res.annotationsHandled {
+		for i := range res.preparedAnnotations {
+			prep := res.preparedAnnotations[i]
+			if prep.annotation.Appearance != nil && len(prep.annotation.Appearance.Objects) != 0 {
+				remapGraphicObjects(prep.annotation.Appearance.Objects, idMap)
+			}
+			_, objectIDs, data, err := importer.editor.prepareAnnotationWithIDs(targetIdx, prep.annotation)
+			if err != nil {
+				return fmt.Errorf("import PDF page %d: PDF annotation: %w", index+1, err)
+			}
+			if importer.structureBindings != nil && (prep.hasStructParent || len(prep.contentBindings) != 0) {
+				var binding pdfStructureObjectBinding
+				binding.ids = objectIDs
+				binding.content = prep.contentBindings
+				if prep.hasStructParent {
+					binding.source = pdfStructureObject{reader: importer.reader, page: page.Reference, object: prep.annotRef}
+				}
+				importer.annotationBindings = append(importer.annotationBindings, binding)
+			}
+			importer.annotationData = append(importer.annotationData, bytes.TrimPrefix(data, []byte(xml.Header))...)
+		}
+	} else {
+		if len(res.preRenderedWidgets) != 0 {
+			for idx, pw := range res.preRenderedWidgets {
+				if len(pw.objects) != 0 {
+					remapGraphicObjects(pw.objects, idMap)
+					res.preRenderedWidgets[idx] = pw
+				}
+			}
+			importer.preRenderedWidgets = res.preRenderedWidgets
+			importer.preRenderChainValid = true
+			importer.currentAnnotIndex = -1
+		}
+		err := importer.annotations(ctx, page, p.options.Strict)
+		importer.preRenderedWidgets = nil
+		importer.preRenderChainValid = false
+		importer.currentAnnotIndex = -1
+		if err != nil {
+			return fmt.Errorf("import PDF page %d: %w", index+1, err)
+		}
+	}
+	if err := importer.stageOrCommitAnnotations(); err != nil {
+		return fmt.Errorf("import PDF page %d: %w", index+1, err)
+	}
+	if importer.pageBodyCounts == nil {
+		importer.pageBodyCounts = make(map[int][3]int)
+	}
+	importer.pageBodyCounts[index] = [3]int{res.bodyReport.TextObjects, res.bodyReport.PathObjects, res.bodyReport.ImageObjects}
+	importer.report.TextObjects += res.report.TextObjects
+	importer.report.PathObjects += res.report.PathObjects
+	importer.report.ImageObjects += res.report.ImageObjects
+	importer.report.Links += res.report.Links
+	for _, entry := range res.warnings {
+		w := entry.diagnostic
+		if isPDFFontDedupWarning(w.Message) {
+			if importer.fontWarnings == nil {
+				importer.fontWarnings = make(map[string]bool)
+			}
+			if importer.fontWarnings[w.Message] {
+				continue
+			}
+			importer.recordUndoFontWarning(w.Message)
+			importer.fontWarnings[w.Message] = true
+		}
+		if isPDFHalftoneDedupWarning(w.Message) {
+			if importer.halftoneWarningMessages == nil {
+				importer.halftoneWarningMessages = make(map[string]bool)
+			}
+			if importer.halftoneWarningMessages[w.Message] {
+				continue
+			}
+			importer.recordUndoHalftoneMessage(w.Message)
+			importer.halftoneWarningMessages[w.Message] = true
+		}
+		importer.addWarningCount(w, entry.count)
+	}
+	importer.report.Pages++
+	if err := editorProgress(p.options.OnProgress).withContext(ctx).report("convert", importer.report.Pages, len(p.ready)); err != nil {
+		return err
+	}
+	if p.pageCompositeMeta == nil {
+		p.pageCompositeMeta = make(map[int]pdfPageCompositeMeta)
+	}
+	p.pageCompositeMeta[index] = pdfPageCompositeMeta{space: res.compositeSpace, transferModel: res.transferModel, transferBackdrop: res.transferBackdrop}
+	p.setReady(index, true)
+	return nil
+}
+
+// ensureDuplicatePageTemplate 确保代表页正文已抽离为共享OFD模板页并返回其标识
+// 入参: ctx 取消Context, leader 代表页索引
+// 返回: string 模板页标识，空表示无正文对象, error 创建或取消错误
+func (p *pdfImport) ensureDuplicatePageTemplate(ctx context.Context, leader int) (string, error) {
+	if p.dupTemplates != nil {
+		if tplID, ok := p.dupTemplates[leader]; ok {
+			return tplID, nil
+		}
+	}
+	importer := p.importer
+	editorIdx := importer.resolveEditorPageIndex(leader)
+	if editorIdx < 0 || editorIdx >= len(importer.editor.pages) {
+		return "", nil
+	}
+	page := &importer.editor.pages[editorIdx]
+	if len(page.Content.Layer) == 0 || len(page.Content.Layer[0].Objects) == 0 {
+		if p.dupTemplates == nil {
+			p.dupTemplates = make(map[int]string)
+		}
+		p.dupTemplates[leader] = ""
+		return "", nil
+	}
+	objs := cloneEditorData(page.Content.Layer[0].Objects)
+	for i := range objs {
+		clearGraphicObjectID(&objs[i])
+	}
+	tplID, err := importer.editor.addOwnedTemplatePage(ctx, page.Area, objs, "Background", "")
+	if err != nil {
+		return "", err
+	}
+	page.Content.Layer[0].Objects = nil
+	page.Template = append(page.Template, Template{TemplateID: tplID, ZOrder: "Background"})
+	if p.dupTemplates == nil {
+		p.dupTemplates = make(map[int]string)
+	}
+	p.dupTemplates[leader] = tplID
+	p.invalidateLivePages(leader)
+	return tplID, nil
+}
+
+// convertDuplicatePage 跳过重复内容流页面的图元解释，复用代表页共享模板并独立导入动作与注解
+// 入参: ctx 取消Context, index 当前页面索引, leader 共享内容代表页索引
+// 返回: error 动作、注解或取消错误
+func (p *pdfImport) convertDuplicatePage(ctx context.Context, index, leader int) (err error) {
+	importer := p.importer
+	editorIdx := importer.resolveEditorPageIndex(index)
+	if editorIdx < 0 || editorIdx >= len(importer.editor.pages) {
+		p.setReady(index, true)
+		return nil
+	}
+	tplID, err := p.ensureDuplicatePageTemplate(ctx, leader)
+	if err != nil {
+		return err
+	}
+	tx := p.beginPageCommit(index, false)
+	defer func() {
+		p.finishPageCommit(ctx, index, tx, false, false, &err)
+	}()
+	if tplID != "" {
+		target := &importer.editor.pages[editorIdx]
+		target.Template = append(target.Template, Template{TemplateID: tplID, ZOrder: "Background"})
+	}
+	ctx = importer.runtime.context(ctx)
+	page := importer.pageOrder[index]
+	importer.beginPage(ctx, index, page)
+	if meta, ok := p.pageCompositeMeta[leader]; ok {
+		importer.compositeSpace = meta.space
+		importer.transferModel = meta.transferModel
+		importer.transferBackdrop = meta.transferBackdrop
+	}
+	importer.compositeBackdropPage = page
+	if err := importer.pageOpenActions(ctx, page); err != nil {
+		return fmt.Errorf("import PDF page %d actions: %w", index+1, err)
+	}
+	if err := importer.annotations(ctx, page, p.options.Strict); err != nil {
+		return fmt.Errorf("import PDF page %d: %w", index+1, err)
+	}
+	if err := importer.stageOrCommitAnnotations(); err != nil {
+		return fmt.Errorf("import PDF page %d: %w", index+1, err)
+	}
+	if counts, ok := importer.pageBodyCounts[leader]; ok {
+		importer.report.TextObjects += counts[0]
+		importer.report.PathObjects += counts[1]
+		importer.report.ImageObjects += counts[2]
+	}
+	importer.report.Pages++
+	if err := editorProgress(p.options.OnProgress).withContext(ctx).report("convert", importer.report.Pages, len(p.ready)); err != nil {
+		return err
+	}
+	p.setReady(index, true)
+	p.invalidateLivePages(index)
+	return nil
+}
+
+// applyDuplicatePageTemplates 确保全部重复内容流分组均已绑定共享模板页并失效受影响的实时阅读页
+// 入参: ctx 取消Context, leaders 代表页顺序, groups 代表页到重复页切片映射
+// 返回: error 模板页创建错误
+func (p *pdfImport) applyDuplicatePageTemplates(ctx context.Context, leaders []int, groups map[int][]int) error {
+	for _, leader := range leaders {
+		followers := groups[leader]
+		if len(followers) == 0 {
+			continue
+		}
+		tplID, err := p.ensureDuplicatePageTemplate(ctx, leader)
+		if err != nil {
+			return err
+		}
+		if tplID == "" {
+			continue
+		}
+		for _, follower := range followers {
+			editorIdx := p.importer.resolveEditorPageIndex(follower)
+			if editorIdx < 0 || editorIdx >= len(p.importer.editor.pages) {
+				continue
+			}
+			target := &p.importer.editor.pages[editorIdx]
+			if !slices.ContainsFunc(target.Template, func(item Template) bool { return item.TemplateID == tplID }) {
+				target.Template = append(target.Template, Template{TemplateID: tplID, ZOrder: "Background"})
+				p.invalidateLivePages(follower)
+			}
+		}
+	}
+	return nil
+}
+
+// invalidateLivePages 使常驻增量阅读器中受模板抽离影响的页面重新同步
+// 入参: pages 受影响的页面索引列表
+func (p *pdfImport) invalidateLivePages(pages ...int) {
+	p.syncMu.RLock()
+	live, targetSync := p.live, p.targetSync
+	p.syncMu.RUnlock()
+	live.invalidatePages(pages...)
+	targetSync.invalidatePages(pages...)
+}
+
+// beginPageCommit 记录单页转换或提交前的轻量基线并激活增量回滚日志，避免全书映射克隆
+// 入参: index 目标页面索引, trackBodyCounts 是否记录正文对象计数状态
+// 返回: *pdfPageCommitTx 单页提交事务句柄
+func (p *pdfImport) beginPageCommit(index int, trackBodyCounts bool) *pdfPageCommitTx {
+	importer := p.importer
+	editorIdx := importer.resolveEditorPageIndex(index)
+	var savedPage PageContent
+	if editorIdx >= 0 && editorIdx < len(importer.editor.pages) {
+		savedPage = cloneEditorData(importer.editor.pages[editorIdx])
+	}
+	tx := &pdfPageCommitTx{
+		savedPage:          savedPage,
+		savedSource:        importer.editor.source,
+		savedOwnedReader:   importer.editor.ownedReader,
+		savedOwnedOwner:    importer.editor.ownedOwner,
+		savedOwnedTx:       importer.editor.ownedTx,
+		savedUsedRefs:      importer.usedReferences,
+		savedReport:        importer.report,
+		savedWarnings:      importer.saveWarningState(),
+		savedStructure:     importer.structureBindings.snapshot(),
+		savedPendingAnnots: len(importer.pendingAnnotations),
+		savedPendingAux:    importer.pendingAuxiliaryLen(),
+		undo: pdfPageUndoLog{
+			destHad:       importer.editor.pdfDestinations != nil,
+			renditionsHad: importer.renditions != nil,
+		},
+	}
+	if len(importer.editor.origins) != 0 {
+		tx.savedOrigins = maps.Clone(importer.editor.origins)
+	}
+	if trackBodyCounts {
+		_, tx.hadBodyCounts = importer.pageBodyCounts[index]
+	}
+	if tx.savedSource != nil {
+		importer.editor.ownedOwner = nil
+	}
+	importer.undoLog = &tx.undo
+	return tx
+}
+
+// finishPageCommit 结束单页提交事务，正常时清退日志，取消时按增量日志逆向精准回滚
+// 入参: ctx 取消Context, index 目标页面索引, tx 事务句柄, trackBodyCounts 是否回滚正文对象计数, markFatalOnErr 非取消错误是否写入会话错误, errPtr 返回错误指针
+func (p *pdfImport) finishPageCommit(ctx context.Context, index int, tx *pdfPageCommitTx, trackBodyCounts, markFatalOnErr bool, errPtr *error) {
+	importer := p.importer
+	importer.undoLog = nil
+	err := *errPtr
+	if err == nil {
+		if importer.editor.source == tx.savedSource {
+			importer.editor.ownedOwner = tx.savedOwnedOwner
+		}
+		return
+	}
+	if isPDFImportCanceled(ctx, err) {
+		if importer.editor.ownedReader != nil && importer.editor.ownedReader != tx.savedOwnedReader {
+			_ = importer.editor.ownedReader.Close()
+		}
+		editorIdx := importer.resolveEditorPageIndex(index)
+		if editorIdx >= 0 && editorIdx < len(importer.editor.pages) {
+			importer.editor.pages[editorIdx] = tx.savedPage
+		}
+		importer.editor.source = tx.savedSource
+		importer.editor.origins = tx.savedOrigins
+		importer.editor.ownedReader = tx.savedOwnedReader
+		importer.editor.ownedOwner = tx.savedOwnedOwner
+		importer.editor.ownedTx = tx.savedOwnedTx
+		importer.editor.previewPages = nil
+		importer.rollbackPageUndo(&tx.undo)
+		if tx.savedPendingAnnots <= len(importer.pendingAnnotations) {
+			clear(importer.pendingAnnotations[tx.savedPendingAnnots:])
+			importer.pendingAnnotations = importer.pendingAnnotations[:tx.savedPendingAnnots]
+		}
+		if importer.pendingAuxiliary != nil && tx.savedPendingAux <= len(*importer.pendingAuxiliary) {
+			clear((*importer.pendingAuxiliary)[tx.savedPendingAux:])
+			*importer.pendingAuxiliary = (*importer.pendingAuxiliary)[:tx.savedPendingAux]
+		}
+		importer.usedReferences = tx.savedUsedRefs
+		importer.clearPageState()
+		importer.report = tx.savedReport
+		importer.restoreWarningState(tx.savedWarnings)
+		if trackBodyCounts && !tx.hadBodyCounts {
+			delete(importer.pageBodyCounts, index)
+		}
+		if importer.structureBindings != nil {
+			importer.structureBindings.rollbackPage(tx.savedPage.ID, importer.pageOrder[index].Reference, tx.savedStructure)
+		}
+		p.setReady(index, false)
+		return
+	}
+	if importer.editor.source == tx.savedSource {
+		importer.editor.ownedOwner = tx.savedOwnedOwner
+	}
+	if markFatalOnErr {
+		p.err = err
+	}
+}
+
+// takeEditor 转换指定就绪页面并将底层PDF导入会话移交为编辑器的按需懒加载后备源
+// 入参: ctx 取消Context, readyPages 立即转换的零基页码列表
+// 返回: *Editor 可编辑文档, error 转换或会话错误
+func (p *pdfImport) takeEditor(ctx context.Context, readyPages []int) (*Editor, error) {
+	if p.importer == nil {
+		return nil, fmt.Errorf("PDF import is closed")
+	}
+	if p.finished || p.transferred || p.importer.editor == nil {
+		return nil, fmt.Errorf("PDF import is finished")
+	}
+	if p.err != nil {
+		return nil, p.err
+	}
+	if len(readyPages) > 0 {
+		if err := p.convertPages(ctx, readyPages); err != nil {
+			return nil, err
+		}
+	}
+	if err := p.importer.flushPendingAnnotations(ctx); err != nil {
+		return nil, err
+	}
+	editor := p.importer.editor
+	sourceByID := make(map[string]int, len(p.importer.pageOrder))
+	for i, page := range p.importer.pageOrder {
+		if id := p.importer.pageIDs[page.Reference]; id != "" {
+			sourceByID[id] = i
+		}
+	}
+	p.transferred = true
+	if !p.hasPendingWork() {
+		if err := p.completePending(ctx, false); err != nil {
+			p.transferred = false
+			return nil, err
+		}
+		_ = p.Close()
+		return editor, nil
+	}
+	editor.attachPendingImport(&editorPendingImport{
+		session:        p,
+		lazy:           p,
+		sourcePageByID: sourceByID,
+		baseRevision:   editor.revision,
+	})
+	editor.syncPendingReadySeq()
+	return editor, nil
+}
+
+// hasPendingWork 判断已移交的PDF导入会话是否仍存在未转换页面、未加载导航或未收尾结构
+// 返回: bool 是否仍有待处理导入工作
+func (p *pdfImport) hasPendingWork() bool {
+	if p == nil || p.importer == nil || p.finished {
+		return false
+	}
+	if p.navigationPending {
+		return true
+	}
+	for i := range p.ready {
+		if !p.ready[i] {
+			if !p.transferred || p.importer.resolveEditorPageIndex(i) >= 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// materializePage 按需物化单个尚未转换的PDF源页面并合入当前编辑器
+// 入参: ctx 取消Context, sourceIndex PDF源页零基索引
+// 返回: error 转换或取消错误
+func (p *pdfImport) materializePage(ctx context.Context, sourceIndex int) error {
+	if p == nil || p.importer == nil || p.finished {
+		return nil
+	}
+	if sourceIndex < 0 || sourceIndex >= len(p.ready) || p.Ready(sourceIndex) {
+		return nil
+	}
+	return p.ConvertPage(ctx, sourceIndex)
+}
+
+// materializePages 批量按需物化多个尚未转换的PDF源页面
+// 入参: ctx 取消Context, sourceIndices PDF源页零基索引列表
+// 返回: error 转换或取消错误
+func (p *pdfImport) materializePages(ctx context.Context, sourceIndices []int) error {
+	if p == nil || p.importer == nil || p.finished {
+		return nil
+	}
+	pending := make([]int, 0, len(sourceIndices))
+	for _, idx := range sourceIndices {
+		if idx >= 0 && idx < len(p.ready) && !p.Ready(idx) {
+			if p.importer.resolveEditorPageIndex(idx) < 0 {
+				p.setReady(idx, true)
+				continue
+			}
+			pending = append(pending, idx)
+		}
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	return p.convertPages(ctx, pending)
+}
+
+// ensurePendingNavigation 补齐延后解析的PDF大纲、附件与文档动作，保留用户已显式修改的大纲
+// 入参: ctx 取消Context
+// 返回: error 解析或取消错误
+func (p *pdfImport) ensurePendingNavigation(ctx context.Context) error {
+	if p == nil || p.importer == nil || p.finished || !p.navigationPending {
+		return nil
+	}
+	editor := p.importer.editor
+	savedOutlines := editor.outlines
+	if err := p.ensureNavigation(ctx); err != nil {
+		return err
+	}
+	if len(savedOutlines) != 0 {
+		editor.outlines = savedOutlines
+	}
+	return nil
+}
+
+// stepPending 按单页或延后导航粒度推进懒加载编辑态的后台导入任务
+// 入参: ctx 取消Context
+// 返回: bool 是否已全部完成, error 转换或取消错误
+func (p *pdfImport) stepPending(ctx context.Context) (bool, error) {
+	if p == nil || p.importer == nil || p.finished {
+		return true, nil
+	}
+	for i := range p.ready {
+		if !p.ready[i] {
+			if p.importer.resolveEditorPageIndex(i) < 0 {
+				p.setReady(i, true)
+				continue
+			}
+			if err := p.ConvertPage(ctx, i); err != nil {
+				return false, err
+			}
+			return !p.hasPendingWork(), nil
+		}
+	}
+	if p.navigationPending {
+		if err := p.ensurePendingNavigation(ctx); err != nil {
+			return false, err
+		}
+	}
+	return !p.hasPendingWork(), nil
+}
+
+// completePending 补齐全部剩余未删除PDF页面、延后导航与逻辑结构，已编辑文档跳过破坏对象标识的模板提升
+// 入参: ctx 取消Context, mutated 编辑态是否已产生用户修改
+// 返回: error 转换或结构收尾错误
+func (p *pdfImport) completePending(ctx context.Context, mutated bool) error {
+	if p == nil || p.importer == nil || p.finished {
+		return nil
+	}
+	if p.err != nil {
+		return p.err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if p.navigationPending {
+		if err := p.ensurePendingNavigation(ctx); err != nil {
+			return err
+		}
+	}
+	if !mutated {
+		p.importer.ctx = p.importer.runtime.context(ctx)
+		if err := p.importer.prepareStructure(p.importer.ctx); err != nil {
+			return fmt.Errorf("import PDF structure: %w", err)
+		}
+	}
+	var pending []int
+	for i := range p.ready {
+		if !p.ready[i] {
+			if p.importer.resolveEditorPageIndex(i) < 0 {
+				p.setReady(i, true)
+				continue
+			}
+			pending = append(pending, i)
+		}
+	}
+	if len(pending) > 0 {
+		if err := p.finishPagesList(ctx, pending, !mutated); err != nil {
+			return err
+		}
+	}
+	if err := p.importer.flushPendingAnnotations(ctx); err != nil {
+		return err
+	}
+	if !mutated {
+		p.importer.ctx = p.importer.runtime.context(ctx)
+		if err := p.importer.documentStructures(p.importer.ctx); err != nil {
+			return fmt.Errorf("import PDF structure: %w", err)
+		}
+	}
+	p.finished = true
+	return nil
+}
+
+// bind 为常驻阅读器初始化增量同步状态
+// 入参: reader 常驻阅读器
+func (l *pdfLiveReader) bind(reader *Reader) {
+	reader.ensureLiveStore()
+	pageLocs := make(map[string]bool, len(reader.doc.Pages.Page))
+	for _, page := range reader.doc.Pages.Page {
+		pageLocs[cleanPackagePath(reader.ResPath(page.BaseLoc))] = true
+	}
+	l.mu.Lock()
+	l.reader = reader
+	l.syncedPages = make(map[int]bool)
+	l.readyPages = maps.Clone(reader.currentPageReady())
+	l.sourceFiles = make(map[string][]byte)
+	l.pageLocs = pageLocs
+	l.docResPath = reader.ResPath("DocumentRes.xml")
+	l.mu.Unlock()
+}
+
+// isSynced 线程安全地检查指定页面是否已在常驻阅读器中完成同步
+// 入参: index 零基页面索引
+// 返回: bool 是否已同步
+func (l *pdfLiveReader) isSynced(index int) bool {
+	if l == nil {
+		return false
+	}
+	l.mu.RLock()
+	synced := l.syncedPages[index]
+	l.mu.RUnlock()
+	return synced
+}
+
+// pageSynced 线程安全地校验目标阅读器匹配关系及页面同步状态
+// 入参: target 常驻阅读器, index 零基页面索引
+// 返回: bool 目标阅读器是否匹配, bool 页面是否已同步或就绪
+func (l *pdfLiveReader) pageSynced(target *Reader, index int) (bool, bool) {
+	if l == nil {
+		return false, false
+	}
+	l.mu.RLock()
+	if l.reader != target {
+		l.mu.RUnlock()
+		return false, false
+	}
+	synced := l.syncedPages[index] || (l.readyPages != nil && l.readyPages[target.doc.Pages.Page[index].ID])
+	l.mu.RUnlock()
+	return true, synced
+}
+
+// invalidatePages 线程安全地移除受模板变更影响的页面同步标记
+// 入参: pages 受影响的零基页面索引列表
+func (l *pdfLiveReader) invalidatePages(pages ...int) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	for _, idx := range pages {
+		delete(l.syncedPages, idx)
+	}
+	l.mu.Unlock()
+}
+
+// sync 将新增页面、资源、注解、标引、大纲及目标映射以准备和原子COW发布两阶段同步到常驻阅读器
+// 入参: ctx 取消Context, editor 导入编辑器, index 目标页面索引，-1仅同步资源与元信息
+// 返回: error 编码、加载或取消错误
+func (l *pdfLiveReader) sync(ctx context.Context, editor *Editor, index int) error {
+	if index < 0 {
+		return l.syncPages(ctx, editor, nil)
+	}
+	return l.syncPages(ctx, editor, []int{index})
+}
+
+// syncPages 批量在锁外克隆多页与准备增量资源，随后执行单次写时复制与单次原子快照发布
+// 入参: ctx 取消Context, editor 导入编辑器, pages 目标零基页索引列表，空切片仅同步资源与元信息
+// 返回: error 编码、加载或取消错误
+func (l *pdfLiveReader) syncPages(ctx context.Context, editor *Editor, pages []int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	target := l.reader
+	if l.syncedOutlines == nil && len(editor.outlines) > 0 && len(target.doc.Outlines.OutlineElem) > 0 {
+		l.syncedOutlines = editor.outlines
+	}
+	var needPages []int
+	if len(pages) > 0 {
+		seen := make(map[int]bool, len(pages))
+		for _, idx := range pages {
+			if idx < 0 || idx >= len(target.doc.Pages.Page) || seen[idx] || l.isSynced(idx) {
+				continue
+			}
+			seen[idx] = true
+			needPages = append(needPages, idx)
+		}
+	}
+	needRes := len(editor.resources) > l.syncedResCount
+	needSource := editor.source != nil && editor.source.reader != nil && (len(editor.source.reader.currentFiles()) > 0 || editor.source.document != nil && len(editor.source.document.CommonData.TemplatePage) != len(target.doc.CommonData.TemplatePage))
+	needDest := editor.pdfDestinations != nil && len(editor.pdfDestinations.targets) != l.syncedDestLen
+	needOutlines := len(editor.outlines) > 0 && !sameByteSlice(l.syncedOutlines, editor.outlines)
+	if len(needPages) == 0 && !needRes && !needSource && !needDest && !needOutlines && target.encryption == editor.encryption {
+		return nil
+	}
+	var baseSnap readerLiveSnapshot
+	if prev := target.activeLiveSnapshot(); prev != nil {
+		baseSnap = *prev
+	} else {
+		baseSnap = target.captureLiveSnapshot()
+	}
+	var nextFiles map[string][]byte
+	var nextDeleted map[string]bool
+	var nextReady map[string]bool
+	ensureMaps := func() {
+		if nextFiles == nil {
+			nextFiles = maps.Clone(baseSnap.files)
+			if nextFiles == nil {
+				nextFiles = make(map[string][]byte)
+			}
+			nextDeleted = maps.Clone(baseSnap.deleted)
+		}
+		if nextReady == nil {
+			nextReady = maps.Clone(baseSnap.pageReady)
+			if nextReady == nil {
+				nextReady = make(map[string]bool)
+			}
+		}
+	}
+	var pendingFonts []*Font
+	var pendingMedias []MultiMedia
+	var pendingSpaces []*ColorSpace
+	var pendingTemplates []TemplatePage
+	var defPaths []string
+	var writtenFiles []string
+	overwrote := false
+	nextResCount := l.syncedResCount
+	if needRes {
+		ensureMaps()
+		nextResCount = len(editor.resources)
+		for _, res := range editor.resources[l.syncedResCount:nextResCount] {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			clean := ""
+			if res.name != "" {
+				clean = cleanPackagePath(res.name)
+				if res.data != nil {
+					if prev, exists := baseSnap.files[clean]; !exists || (!sameByteSlice(prev, res.data) && !bytes.Equal(prev, res.data)) {
+						if exists {
+							overwrote = true
+						}
+						nextFiles[clean] = res.data
+						delete(nextDeleted, clean)
+						writtenFiles = append(writtenFiles, clean)
+					}
+				}
+			}
+			if tpl, ok := parseOwnedTemplateResource(res); ok {
+				pendingTemplates = append(pendingTemplates, tpl)
+			}
+			if res.font != nil {
+				f := *res.font
+				if f.FontFile != "" {
+					f.FontFile = target.resourceLocation(l.docResPath, "Res", f.FontFile)
+				}
+				pendingFonts = append(pendingFonts, &f)
+			}
+			if res.image != nil {
+				mm := *res.image
+				if mm.MediaFile != "" {
+					if finalPath := target.resourceLocation(l.docResPath, "Res", mm.MediaFile); finalPath != "" {
+						mm.MediaFile = finalPath
+						pendingMedias = append(pendingMedias, mm)
+					}
+				}
+			}
+			if res.space != nil {
+				cs := *res.space
+				if cs.Profile != "" {
+					cs.Profile = target.resourceLocation(l.docResPath, "Res", cs.Profile)
+				}
+				pendingSpaces = append(pendingSpaces, &cs)
+			}
+			if res.definition() != "" && clean != "" {
+				defPaths = append(defPaths, "/"+clean)
+			}
+		}
+	}
+	var pendingSourceFiles map[string][]byte
+	updateAnnotations := false
+	var pendingAnnotations string
+	updateAttachments := false
+	var pendingAttachments string
+	updateCustomTags := false
+	var pendingCustomTags string
+	updateActions := false
+	var pendingActions []Action
+	if needSource {
+		srcChanged := false
+		for name, data := range editor.source.reader.currentFiles() {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if l.pageLocs[name] || name == "OFD.xml" || name == "Doc_0/Document.xml" || name == target.documentRoot {
+				continue
+			}
+			if prev, ok := l.sourceFiles[name]; ok && (sameByteSlice(prev, data) || bytes.Equal(prev, data)) {
+				continue
+			}
+			if prev, exists := baseSnap.files[name]; exists && (sameByteSlice(prev, data) || bytes.Equal(prev, data)) {
+				if pendingSourceFiles == nil {
+					pendingSourceFiles = make(map[string][]byte)
+				}
+				pendingSourceFiles[name] = prev
+				continue
+			}
+			ensureMaps()
+			if _, exists := baseSnap.files[name]; exists {
+				overwrote = true
+			}
+			nextFiles[name] = data
+			delete(nextDeleted, name)
+			writtenFiles = append(writtenFiles, name)
+			if pendingSourceFiles == nil {
+				pendingSourceFiles = make(map[string][]byte)
+			}
+			pendingSourceFiles[name] = data
+			srcChanged = true
+		}
+		if srcDoc := editor.source.document; srcDoc != nil {
+			if len(srcDoc.CommonData.TemplatePage) != len(target.doc.CommonData.TemplatePage) {
+				pendingTemplates = append(pendingTemplates, srcDoc.CommonData.TemplatePage...)
+			}
+			if srcDoc.Annotations != "" && (target.doc.Annotations != srcDoc.Annotations || srcChanged) {
+				updateAnnotations = true
+				pendingAnnotations = srcDoc.Annotations
+			}
+			if srcDoc.Attachments.Path != "" && (target.doc.Attachments.Path != srcDoc.Attachments.Path || srcChanged) {
+				updateAttachments = true
+				pendingAttachments = srcDoc.Attachments.Path
+			}
+			if srcDoc.CustomTags.Path != "" && (target.doc.CustomTags.Path != srcDoc.CustomTags.Path || srcChanged) {
+				updateCustomTags = true
+				pendingCustomTags = srcDoc.CustomTags.Path
+			}
+			if len(srcDoc.Actions) != len(target.doc.Actions) {
+				updateActions = true
+				pendingActions = cloneEditorData(srcDoc.Actions)
+			}
+		}
+	}
+	type preparedLivePage struct {
+		index  int
+		path   string
+		page   *PageContent
+		header PageContent
+	}
+	var pendingMemPages []preparedLivePage
+	if len(needPages) > 0 {
+		pendingMemPages = make([]preparedLivePage, 0, len(needPages))
+		ensureMaps()
+		for _, idx := range needPages {
+			page := target.doc.Pages.Page[idx]
+			pagePath := cleanPackagePath(target.ResPath(page.BaseLoc))
+			memPage, err := cloneMemoryPageContent(ctx, editor.pages[idx])
+			if err != nil {
+				return err
+			}
+			if baseSnap.memPages[pagePath] != nil || baseSnap.pageReady[page.ID] {
+				overwrote = true
+			}
+			delete(nextFiles, pagePath)
+			delete(nextDeleted, pagePath)
+			nextReady[page.ID] = true
+			pendingMemPages = append(pendingMemPages, preparedLivePage{
+				index:  idx,
+				path:   pagePath,
+				page:   memPage,
+				header: PageContent{Area: memPage.Area, Template: slices.Clone(memPage.Template), PageRes: slices.Clone(memPage.PageRes)},
+			})
+		}
+	}
+	var pendingOutlines Outlines
+	if needOutlines {
+		if err := xml.Unmarshal(editor.outlines, &pendingOutlines); err != nil {
+			return err
+		}
+	}
+	var pendingDest *pdfDestinations
+	pendingDestLen := l.syncedDestLen
+	if needDest {
+		pendingDest = editor.pdfDestinations.clone()
+		pendingDestLen = len(editor.pdfDestinations.targets)
+	}
+	var pendingParsed []*parsedRes
+	if len(defPaths) > 0 {
+		parseView := Reader{
+			ofd:           target.ofd,
+			zip:           target.zip,
+			fastZip:       target.fastZip,
+			rootDir:       target.rootDir,
+			documentIndex: target.documentIndex,
+			documentRoot:  target.documentRoot,
+			files:         nextFiles,
+			fileIndex:     target.fileIndex,
+			encrypted:     target.encryptedSource(),
+			runtime:       target.runtime,
+			compatibility: target.compatibility,
+			archiveLower:  target.archiveLower,
+			resFileCache:  make(map[string]*parsedRes, len(defPaths)),
+		}
+		defer parseView.releaseZipScratch()
+		for _, defPath := range defPaths {
+			fullPath := target.ResPath(defPath)
+			if baseSnap.resourcesRead[fullPath] {
+				continue
+			}
+			parsed, err := parseView.parseResFileContext(ctx, fullPath)
+			if err != nil {
+				return err
+			}
+			if parsed != nil {
+				pendingParsed = append(pendingParsed, parsed)
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	nextSnap := baseSnap
+	snapChanged := false
+	if len(pendingFonts) != 0 || len(pendingMedias) != 0 || len(pendingSpaces) != 0 || len(pendingParsed) != 0 {
+		snapChanged = true
+		nextByKind := cloneResourceFilesByKind(baseSnap.resourceFilesByKind)
+		recordKind := func(kind, id string) {
+			bucket := nextByKind[kind]
+			if bucket == nil {
+				bucket = make(map[string]string)
+				nextByKind[kind] = bucket
+			}
+			bucket[id] = l.docResPath
+		}
+		if len(pendingFonts) != 0 || len(pendingParsed) != 0 {
+			nextDocFonts := baseSnap.docFonts.clone()
+			if nextDocFonts == nil {
+				nextDocFonts = &resourceIndex[*Font]{}
+			}
+			nextFontCache := maps.Clone(baseSnap.fontCache)
+			if nextFontCache == nil {
+				nextFontCache = make(map[string]*Font, len(pendingFonts))
+			}
+			for _, f := range pendingFonts {
+				nextDocFonts.put(f.ID, f)
+				nextFontCache[f.ID] = f
+				recordKind("Font", f.ID)
+			}
+			nextSnap.docFonts = nextDocFonts
+			nextSnap.fontCache = nextFontCache
+		}
+		if len(pendingMedias) != 0 || len(pendingParsed) != 0 {
+			nextDocMedias := baseSnap.docMedias.clone()
+			if nextDocMedias == nil {
+				nextDocMedias = &resourceIndex[MultiMedia]{}
+			}
+			nextMediaCache := maps.Clone(baseSnap.mediaCache)
+			if nextMediaCache == nil {
+				nextMediaCache = make(map[string]MultiMedia, len(pendingMedias))
+			}
+			nextDocResPaths := baseSnap.docResPaths.clone()
+			if nextDocResPaths == nil {
+				nextDocResPaths = &resourceIndex[string]{}
+			}
+			nextResMap := maps.Clone(baseSnap.resMap)
+			if nextResMap == nil {
+				nextResMap = make(map[string]string, len(pendingMedias))
+			}
+			for _, mm := range pendingMedias {
+				nextDocMedias.put(mm.ID, mm)
+				nextMediaCache[mm.ID] = mm
+				nextDocResPaths.put(mm.ID, mm.MediaFile)
+				nextResMap[mm.ID] = mm.MediaFile
+				recordKind("MultiMedia", mm.ID)
+			}
+			nextSnap.docMedias = nextDocMedias
+			nextSnap.mediaCache = nextMediaCache
+			nextSnap.docResPaths = nextDocResPaths
+			nextSnap.resMap = nextResMap
+		}
+		if len(pendingSpaces) != 0 || len(pendingParsed) != 0 {
+			nextDocSpaces := baseSnap.docColorSpaces.clone()
+			if nextDocSpaces == nil {
+				nextDocSpaces = &resourceIndex[*ColorSpace]{}
+			}
+			nextSpaceCache := maps.Clone(baseSnap.colorSpaceCache)
+			if nextSpaceCache == nil {
+				nextSpaceCache = make(map[string]*ColorSpace, len(pendingSpaces))
+			}
+			for _, cs := range pendingSpaces {
+				nextDocSpaces.put(cs.ID, cs)
+				nextSpaceCache[cs.ID] = cs
+				recordKind("ColorSpace", cs.ID)
+			}
+			nextSnap.docColorSpaces = nextDocSpaces
+			nextSnap.colorSpaceCache = nextSpaceCache
+		}
+		nextSnap.resourceFilesByKind = nextByKind
+		if len(pendingParsed) != 0 {
+			nextDocDrawParams := baseSnap.docDrawParams.clone()
+			if nextDocDrawParams == nil {
+				nextDocDrawParams = &resourceIndex[*DrawParam]{}
+			}
+			nextDrawParamCache := maps.Clone(baseSnap.drawParamCache)
+			nextDocComposites := baseSnap.docComposites.clone()
+			if nextDocComposites == nil {
+				nextDocComposites = &resourceIndex[*CompositeGraphicUnit]{}
+			}
+			nextCompositeCache := maps.Clone(baseSnap.compositeUnitCache)
+			nextResourcesRead := maps.Clone(baseSnap.resourcesRead)
+			nextResFileCache := maps.Clone(target.resFileCache)
+			resView := Reader{
+				resFileCache:              nextResFileCache,
+				resourcesRead:             nextResourcesRead,
+				resourceFilesByKind:       nextByKind,
+				docColorSpaces:            nextSnap.docColorSpaces,
+				colorSpaceCache:           nextSnap.colorSpaceCache,
+				docMedias:                 nextSnap.docMedias,
+				mediaCache:                nextSnap.mediaCache,
+				docResPaths:               nextSnap.docResPaths,
+				resMap:                    nextSnap.resMap,
+				docFonts:                  nextSnap.docFonts,
+				fontCache:                 nextSnap.fontCache,
+				docDrawParams:             nextDocDrawParams,
+				drawParamCache:            nextDrawParamCache,
+				docComposites:             nextDocComposites,
+				compositeGraphicUnitCache: nextCompositeCache,
+			}
+			loadState := &resLoadState{}
+			for _, parsed := range pendingParsed {
+				resView.applyParsedRes(parsed, loadState)
+			}
+			target.resFileCache = resView.resFileCache
+			nextSnap.resourcesRead = resView.resourcesRead
+			nextSnap.resourceFilesByKind = resView.resourceFilesByKind
+			nextSnap.docColorSpaces = resView.docColorSpaces
+			nextSnap.colorSpaceCache = resView.colorSpaceCache
+			nextSnap.docMedias = resView.docMedias
+			nextSnap.mediaCache = resView.mediaCache
+			nextSnap.docResPaths = resView.docResPaths
+			nextSnap.resMap = resView.resMap
+			nextSnap.docFonts = resView.docFonts
+			nextSnap.fontCache = resView.fontCache
+			nextSnap.docDrawParams = resView.docDrawParams
+			nextSnap.drawParamCache = resView.drawParamCache
+			nextSnap.docComposites = resView.docComposites
+			nextSnap.compositeUnitCache = resView.compositeGraphicUnitCache
+		}
+	}
+	if len(pendingSourceFiles) != 0 {
+		maps.Copy(l.sourceFiles, pendingSourceFiles)
+	}
+	if len(pendingTemplates) != 0 {
+		existingTpl := make(map[string]bool, len(baseSnap.templates))
+		for _, tpl := range baseSnap.templates {
+			existingTpl[tpl.ID] = true
+		}
+		var addedTpl []TemplatePage
+		for _, tpl := range pendingTemplates {
+			if !existingTpl[tpl.ID] {
+				addedTpl = append(addedTpl, tpl)
+				existingTpl[tpl.ID] = true
+			}
+		}
+		if len(addedTpl) != 0 {
+			nextTemplates := make([]TemplatePage, len(baseSnap.templates)+len(addedTpl))
+			copy(nextTemplates, baseSnap.templates)
+			copy(nextTemplates[len(baseSnap.templates):], addedTpl)
+			target.doc.CommonData.TemplatePage = nextTemplates
+			nextSnap.templates = nextTemplates
+			snapChanged = true
+		}
+	}
+	if updateAnnotations {
+		target.doc.Annotations = pendingAnnotations
+		target.relatedPending = true
+		target.annotIndexLoaded = false
+		target.annots = nil
+		target.pageAnnotsLoaded = nil
+		target.annotationFiles = nil
+		target.pageAnnotFiles = nil
+		target.pageAnnotCanon = nil
+		target.annotCanon = nil
+		target.annotCanonLen = 0
+	}
+	if updateAttachments {
+		target.doc.Attachments = Attachments{Path: pendingAttachments}
+	}
+	if updateCustomTags {
+		target.doc.CustomTags = CustomTags{Path: pendingCustomTags}
+	}
+	if updateActions {
+		target.doc.Actions = pendingActions
+	}
+	if needOutlines {
+		target.doc.Outlines = pendingOutlines
+		l.syncedOutlines = editor.outlines
+	}
+	if needDest {
+		nextSnap.pdfDestinations = pendingDest
+		l.syncedDestLen = pendingDestLen
+		snapChanged = true
+	}
+	target.encryption = editor.encryption
+	target.bindEncryptionHold()
+	if len(pendingMemPages) > 0 {
+		nextMemPages := maps.Clone(baseSnap.memPages)
+		if nextMemPages == nil {
+			nextMemPages = make(map[string]*PageContent, len(pendingMemPages))
+		}
+		for _, item := range pendingMemPages {
+			nextMemPages[item.path] = item.page
+			delete(target.pageHeaderCache, item.path)
+			if target.pageHeaders != nil {
+				target.pageHeaders.put(item.path, item.header, nil)
+			}
+		}
+		nextSnap.memPages = nextMemPages
+		snapChanged = true
+	}
+	if nextFiles != nil {
+		nextSnap.files = nextFiles
+		nextSnap.deleted = nextDeleted
+		nextSnap.fileNames = nil
+		nextSnap.pageReady = nextReady
+		snapChanged = true
+		target.imageCatalog = nil
+		target.resourceInfoCache = nil
+		target.sharedResourceList = nil
+		target.declaredFonts = nil
+		target.resFiles = nil
+		target.fontResourcesRead = false
+		parsedPaths := make(map[string]bool, len(pendingParsed))
+		for _, parsed := range pendingParsed {
+			if parsed != nil {
+				parsedPaths[cleanPackagePath(parsed.path)] = true
+			}
+		}
+		for _, name := range writtenFiles {
+			target.deleteCachedFontFaces(name)
+			if target.resFileCache != nil && !parsedPaths[name] {
+				delete(target.resFileCache, name)
+			}
+		}
+	} else if len(pendingFonts) != 0 || len(pendingParsed) != 0 {
+		target.declaredFonts = nil
+		target.resFiles = nil
+		target.fontResourcesRead = false
+	}
+	if snapChanged {
+		if overwrote {
+			target.publishLiveSnapshot(&nextSnap)
+		} else {
+			target.publishAppendOnlyLiveSnapshot(&nextSnap)
+		}
+	}
+	if len(pendingMemPages) > 0 || nextFiles != nil {
+		l.mu.Lock()
+		for _, item := range pendingMemPages {
+			l.syncedPages[item.index] = true
+		}
+		if nextFiles != nil {
+			l.readyPages = nextReady
+		}
+		l.mu.Unlock()
+	}
+	if needRes {
+		l.syncedResCount = nextResCount
+	}
+	return nil
+}
+
+// snapshot 从常驻阅读器派生单页就绪的独立只读视图
+// 入参: index 就绪页面索引，-1表示无就绪页面
+// 返回: *Reader 独立阅读快照
+func (l *pdfLiveReader) snapshot(index int) *Reader {
+	base := l.reader
+	next := *base
+	doc := *base.doc
+	next.doc = &doc
+	next.closer = nil
+	next.encHold = nil
+	next.liveState = nil
+	next.liveSelf = nil
+	base.cloneMutableState(&next)
+	next.files = maps.Clone(base.currentFiles())
+	next.deleted = maps.Clone(base.currentDeleted())
+	next.memPages = maps.Clone(base.currentMemPages())
+	next.fileNames = nil
+	next.pageReady = make(map[string]bool)
+	if index >= 0 {
+		next.pageReady[next.doc.Pages.Page[index].ID] = true
+	}
+	next.bindEncryptionHold()
+	return &next
+}
+
+// ReadAt 读取当前操作需要的数据，不取得输入所有权
+// 入参: data 目标缓冲, offset 文件偏移
+// 返回: int 读取字节数, error 读取或取消错误
+func (r *pdfImportInput) ReadAt(data []byte, offset int64) (int, error) {
+	if err := r.importer.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if r.cache != nil {
+		return r.cache.readAt(r.importer.ctx, data, offset)
+	}
+	return r.input.ReadAt(data, offset)
+}
+
+// reserve 预留初始连续对象存储容量，降低大页面分块扩容与整理拷贝
+// 入参: additional 预计新增对象数
+func (b *pdfObjectBuffer) reserve(additional int) {
+	if additional <= 0 || b.size != 0 || len(b.parts) != 0 {
+		return
+	}
+	b.parts = [][]GraphicObject{make([]GraphicObject, 0, min(additional, 65536))}
+}
+
 // appendOrigin 按来源连续存储对象，混合区域保留多个区段
 // 入参: object 独立对象, origin 来源区段
 func (b *pdfObjectBuffer) appendOrigin(object GraphicObject, origin pdfObjectOrigin) {
@@ -2571,14 +5268,14 @@ func (b *pdfObjectBuffer) appendOrigin(object GraphicObject, origin pdfObjectOri
 	index := len(b.parts) - 1
 	if index == 0 && len(b.parts[0]) == cap(b.parts[0]) && cap(b.parts[0]) < pdfObjectChunkLimit {
 		part := b.parts[0]
-		next := make([]GraphicObject, len(part), min(pdfObjectChunkLimit, max(1, cap(part)*2)))
+		next := make([]GraphicObject, len(part), min(pdfObjectChunkLimit, max(8, cap(part)*2)))
 		copy(next, part)
 		b.parts[0] = next
 	}
 	if index < 0 || len(b.parts[index]) == cap(b.parts[index]) {
 		capacity := pdfObjectChunkLimit
 		if index < 0 {
-			capacity = 1
+			capacity = 8
 		}
 		b.parts = append(b.parts, make([]GraphicObject, 0, capacity))
 		index++
@@ -2614,7 +5311,7 @@ func (b *pdfObjectBuffer) origin(index int) pdfObjectOrigin {
 }
 
 // combinedOrigin 收集局部合成的来源区段，按首次出现顺序去重
-// 入参: ctx 取消上下文
+// 入参: ctx 取消Context
 // 返回: pdfObjectOrigin 合并来源, error 取消错误
 func (b *pdfObjectBuffer) combinedOrigin(ctx context.Context) (pdfObjectOrigin, error) {
 	if err := ctx.Err(); err != nil {
@@ -2685,7 +5382,7 @@ func (b *pdfObjectBuffer) truncate(size int) {
 }
 
 // data 按绘制顺序整理独立对象数组，取消时保留原片段供重试
-// 入参: ctx 取消上下文
+// 入参: ctx 取消Context
 // 返回: []GraphicObject 暂存数据, error 取消错误
 func (b *pdfObjectBuffer) data(ctx context.Context) ([]GraphicObject, error) {
 	if err := ctx.Err(); err != nil {
@@ -2718,7 +5415,7 @@ func (b *pdfObjectBuffer) data(ctx context.Context) ([]GraphicObject, error) {
 // 入参: other 待比较来源
 // 返回: bool 是否相同
 func (o pdfObjectOrigin) equal(other pdfObjectOrigin) bool {
-	return o.sequence == other.sequence && slices.Equal(o.related, other.related)
+	return o.sequence == other.sequence && o.replacement == other.replacement && slices.Equal(o.related, other.related)
 }
 
 // merge 合并参与混色的来源，不修改已有区段切片
@@ -2729,6 +5426,7 @@ func (o pdfObjectOrigin) merge(other pdfObjectOrigin) pdfObjectOrigin {
 		return o
 	}
 	result := o
+	result.replacement = result.replacement || other.replacement
 	copied := false
 	appendSequence := func(sequence *pdfgo.ContentSequence) {
 		if sequence != result.sequence && !slices.Contains(result.related, sequence) {
@@ -2763,251 +5461,109 @@ func (s *pdfOriginSet) add(sequence *pdfgo.ContentSequence) {
 	s.origin.related = append(s.origin.related, sequence)
 }
 
-// ReadAt 并发安全地读取PDF原始字节，响应当前工作上下文取消
+// setContext 更新并发工作视图当前批次使用的取消Context
+// 入参: ctx 新取消Context
+func (w *pdfWorkerInput) setContext(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	w.mu.Lock()
+	w.ctx = ctx
+	w.mu.Unlock()
+}
+
+// ReadAt 并发安全地读取PDF原始字节，响应当前工作Context取消
 // 入参: data 目标缓冲, offset 文件偏移
 // 返回: int 读取字节数, error 读取或取消错误
 func (w *pdfWorkerInput) ReadAt(data []byte, offset int64) (int, error) {
-	if err := w.ctx.Err(); err != nil {
+	w.mu.RLock()
+	ctx := w.ctx
+	w.mu.RUnlock()
+	if err := ctx.Err(); err != nil {
 		return 0, err
+	}
+	if w.cache != nil {
+		return w.cache.readAt(ctx, data, offset)
 	}
 	return w.input.ReadAt(data, offset)
 }
 
-// finishPages 按页分组去重相同内容流并调度多核工作池并发转换，主Goroutine按页序确定性合并
-// 入参: ctx 取消Context
-// 返回: error 转换或取消错误
-func (p *pdfImport) finishPages(ctx context.Context) error {
-	var pending []int
-	for index := range p.ready {
-		if !p.ready[index] {
-			pending = append(pending, index)
-		}
+// close 释放单个工作槽持有的编辑器、阅读器与引用缓存资源
+func (w *pdfPageWorker) close() {
+	if w == nil {
+		return
 	}
-	if len(pending) == 0 {
-		return nil
+	if w.importer != nil {
+		if w.importer.references != nil {
+			w.importer.references.Close()
+			w.importer.references = nil
+		}
+		w.importer.compositePool = nil
+		w.importer.localBuf.release()
+		w.importer.localBuf = nil
+		releasePDFNodeArena(w.importer.nodeArena)
+		w.importer.nodeArena = nil
+		w.importer.inParallelTiles = nil
+		w.importer.activePageWorkers = nil
+		w.importer.textItemsScratch = nil
 	}
-	importer := p.importer
-	importer.ctx = importer.runtime.context(ctx)
-	ctx = importer.ctx
-	if len(pending) >= 2 && importer.formRefCounts == nil {
-		importer.formRefCounts = importer.scanFormRefCounts(ctx)
-		if err := ctx.Err(); err != nil {
-			return err
-		}
+	if w.reader != nil {
+		_ = w.reader.Close()
+		w.reader = nil
 	}
-	fingerprintLeaders := make(map[[32]byte]int)
-	duplicateOf := make(map[int]int)
-	duplicateGroups := make(map[int][]int)
-	var duplicateOrder []int
-	var leaders []int
-	for index, page := range importer.pageOrder {
-		if !p.ready[index] {
-			continue
-		}
-		if fp, ok := importer.pageContentFingerprint(ctx, page); ok {
-			if _, exists := fingerprintLeaders[fp]; !exists {
-				fingerprintLeaders[fp] = index
-			}
-		}
+	if w.editor != nil {
+		_ = w.editor.Close()
+		w.editor = nil
 	}
-	for _, index := range pending {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if fp, ok := importer.pageContentFingerprint(ctx, importer.pageOrder[index]); ok {
-			if leader, exists := fingerprintLeaders[fp]; exists {
-				duplicateOf[index] = leader
-				if len(duplicateGroups[leader]) == 0 {
-					duplicateOrder = append(duplicateOrder, leader)
-				}
-				duplicateGroups[leader] = append(duplicateGroups[leader], index)
-				continue
-			}
-			fingerprintLeaders[fp] = index
-		}
-		leaders = append(leaders, index)
-	}
-	workers := 1
-	if runtime.GOOS != "js" && runtime.GOARCH != "wasm" && pdfUsesDefaultBackends(importer.renderer.Backends()) && p.options.ResolveFile == nil && p.options.ResolveReference == nil && len(leaders) > 1 {
-		workers = min(len(leaders), conversionWorkers(ctx))
-	}
-	if workers <= 1 {
-		for _, index := range pending {
-			if leader, dup := duplicateOf[index]; dup {
-				if err := p.convertDuplicatePage(ctx, index, leader); err != nil {
-					return err
-				}
-				continue
-			}
-			if err := p.ConvertPage(ctx, index); err != nil {
-				return err
-			}
-		}
-	} else {
-		if err := p.finishPagesParallel(ctx, pending, leaders, duplicateOf, workers); err != nil {
-			return err
-		}
-	}
-	if len(duplicateOrder) != 0 {
-		if err := p.applyDuplicatePageTemplates(ctx, duplicateOrder, duplicateGroups); err != nil {
-			return err
-		}
-	}
-	return nil
+	w.renderer = nil
+	w.importer = nil
+	w.idMap = nil
 }
 
-// finishPagesParallel 启动有界工作Goroutine池并发执行代表页主体转换，主Goroutine按页序确定性归并资源与注释
-// 入参: ctx 取消Context, pending 待转换页序, leaders 唯一内容代表页, duplicateOf 重复页到代表页映射, workers 工作Goroutine数
-// 返回: error 转换或取消错误
-func (p *pdfImport) finishPagesParallel(ctx context.Context, pending, leaders []int, duplicateOf map[int]int, workers int) error {
-	importer := p.importer
-	workCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	sharedImages := newPDFSharedImageCache()
-	sharedFonts := newPDFSharedFontCache()
-	var pageMarked map[pdfgo.Reference][]pdfStructureContent
-	if importer.structureBindings != nil && len(importer.structureBindings.marked) != 0 {
-		pageMarked = make(map[pdfgo.Reference][]pdfStructureContent)
-		for key := range importer.structureBindings.marked {
-			if key.reader == importer.reader {
-				pageMarked[key.page] = append(pageMarked[key.page], key)
-			}
-		}
-	}
-	window := min(len(leaders), workers*2)
-	jobs := make(chan int, window)
-	results := make(chan pdfPageWorkResult, window)
-	var wg sync.WaitGroup
-	for slot := range workers {
-		wg.Add(1)
-		go func(workerSlot int) {
-			defer wg.Done()
-			p.runPageWorker(workCtx, workerSlot, jobs, results, sharedImages, sharedFonts, pageMarked)
-		}(slot)
-	}
-	workerIDMaps := make([]map[string]string, workers)
-	for i := range workerIDMaps {
-		workerIDMaps[i] = make(map[string]string)
-	}
-	readyResults := make(map[int]pdfPageWorkResult)
-	dispatched := 0
-	committedLeaders := 0
-	received := 0
-	nextPos := 0
-	jobsClosed := false
-	closeJobs := func() {
-		if !jobsClosed {
-			close(jobs)
-			jobsClosed = true
-		}
-	}
-	var firstErr error
-	var rootErr error
-	recordWorkerErr := func(err error) {
-		if err != nil && rootErr == nil && (!errors.Is(err, context.Canceled) || ctx.Err() != nil) {
-			rootErr = err
-		}
-	}
-	drainWorkers := func() {
-		cancel()
-		closeJobs()
-		for received < dispatched {
-			drained := <-results
-			received++
-			recordWorkerErr(drained.err)
-		}
-		wg.Wait()
-	}
-	for nextPos < len(pending) {
-		for !jobsClosed && rootErr == nil && dispatched < len(leaders) && dispatched-committedLeaders < window {
-			jobs <- leaders[dispatched]
-			dispatched++
-		}
-		if dispatched == len(leaders) {
-			closeJobs()
-		}
-		index := pending[nextPos]
-		if leader, dup := duplicateOf[index]; dup && p.ready[leader] {
-			if err := p.convertDuplicatePage(ctx, index, leader); err != nil {
-				firstErr = err
-				break
-			}
-			nextPos++
-			continue
-		}
-		if res, ok := readyResults[index]; ok {
-			delete(readyResults, index)
-			if res.err != nil {
-				firstErr = res.err
-				break
-			}
-			if res.needsSerial {
-				if err := p.ConvertPage(ctx, index); err != nil {
-					firstErr = err
-					break
-				}
-			} else if err := p.commitParallelPageResult(ctx, index, res, workerIDMaps[res.workerSlot]); err != nil {
-				firstErr = err
-				break
-			}
-			committedLeaders++
-			nextPos++
-			continue
-		}
-		res := <-results
-		received++
-		if res.err != nil {
-			recordWorkerErr(res.err)
-			cancel()
-			closeJobs()
-		}
-		readyResults[res.pageIndex] = res
-	}
-	if firstErr != nil {
-		drainWorkers()
-		if ctx.Err() == nil && errors.Is(firstErr, context.Canceled) && rootErr != nil {
-			return rootErr
-		}
-		return firstErr
-	}
-	closeJobs()
-	wg.Wait()
-	return ctx.Err()
-}
-
-// runPageWorker 在独立阅读器与编辑器上下文中并发执行单页PDF正文图元转换
-// 入参: ctx 工作上下文, slot 工作Goroutine编号, jobs 页码任务Channel, results 结果Channel, sharedImages 共享图像编码缓存, sharedFonts 共享字体解析缓存, pageMarked 结构树标记索引
-func (p *pdfImport) runPageWorker(ctx context.Context, slot int, jobs <-chan int, results chan<- pdfPageWorkResult, sharedImages *pdfSharedImageCache, sharedFonts *pdfSharedFontCache, pageMarked map[pdfgo.Reference][]pdfStructureContent) {
+// newWorker 初始化单个常驻可复用的PDF并行页面转换工作槽
+// 入参: p PDF导入会话, ctx 当前取消Context, slot 槽位编号, imgWorkers 单页图像编码并发度, sharedImages 共享图像缓存, sharedFonts 共享字体缓存, sharedThreeD 共享三维模型缓存
+// 返回: *pdfPageWorker 初始化完成的工作槽
+func (pool *pdfPageWorkerPool) newWorker(p *pdfImport, ctx context.Context, slot, imgWorkers int, sharedImages *pdfSharedImageCache, sharedFonts *pdfSharedFontCache, sharedThreeD *pdfSharedThreeDCache) *pdfPageWorker {
 	mainImporter := p.importer
 	workerRenderer := NewRenderer(&Reader{runtime: mainImporter.runtime}, p.options.RendererOptions...)
 	workerRenderer.dpi = mainImporter.renderer.dpi
 	workerRenderer.fontSourcesCache = mainImporter.renderer.fontSourcesCache.child()
 	workerEditor := NewEditor()
-	defer workerEditor.Close()
 	workerEditor.runtime = mainImporter.runtime
 	workerEditor.SetRenderBackends(workerRenderer.Backends())
 	workerEditor.fontDirs, workerEditor.fontFS = workerRenderer.FontSources()
 	workerEditor.fontSourcesCache = workerRenderer.fontSourcesCache
 	_, _ = workerEditor.AddPage(1, 1)
 	workerImporter := &pdfImporter{
-		runtime:       mainImporter.runtime,
-		ctx:           ctx,
-		editor:        workerEditor,
-		renderer:      workerRenderer,
-		rasterDPI:     mainImporter.rasterDPI,
-		page:          -1,
-		fontIDs:       map[*pdfgo.Font]string{},
-		fonts:         map[*pdfgo.Font]*pdfImportedFont{},
-		pages:         mainImporter.pages,
-		pageOrder:     mainImporter.pageOrder,
-		pageIDs:       mainImporter.pageIDs,
-		pageIndexes:   mainImporter.pageIndexes,
-		compression:   mainImporter.compression,
-		imageWorkers:  1,
-		sharedImages:  sharedImages,
-		sharedFonts:   sharedFonts,
-		formRefCounts: mainImporter.formRefCounts,
-		recordForms:   true,
+		runtime:              mainImporter.runtime,
+		ctx:                  ctx,
+		editor:               workerEditor,
+		renderer:             workerRenderer,
+		rasterDPI:            mainImporter.rasterDPI,
+		fastPreview:          mainImporter.fastPreview,
+		page:                 -1,
+		fontIDs:              map[*pdfgo.Font]string{},
+		fonts:                map[*pdfgo.Font]*pdfImportedFont{},
+		pages:                mainImporter.pages,
+		pageOrder:            mainImporter.pageOrder,
+		pageIDs:              mainImporter.pageIDs,
+		pageIndexes:          mainImporter.pageIndexes,
+		selectedOnly:         mainImporter.selectedOnly,
+		sourcePages:          mainImporter.sourcePages,
+		workerImageChecksums: make(map[string][32]byte),
+		workerFontChecksums:  make(map[string][32]byte),
+		compression:          mainImporter.compression,
+		imageWorkers:         max(1, imgWorkers),
+		sharedImages:         sharedImages,
+		sharedFonts:          sharedFonts,
+		sharedThreeD:         sharedThreeD,
+		compositePool:        mainImporter.ensureCompositePool(),
+		localBuf:             &pdfCompositeLocalBuf{},
+		nodeArena:            acquirePDFNodeArena(),
+		inParallelTiles:      &atomic.Int32{},
+		formRefCounts:        mainImporter.formRefCounts,
+		recordForms:          true,
+		formRecords:          make(map[string]pdfFormRecord),
 	}
 	var workerWarning func(pdfgo.Diagnostic)
 	if !p.options.Strict {
@@ -3017,555 +5573,58 @@ func (p *pdfImport) runPageWorker(ctx context.Context, slot int, jobs <-chan int
 		}
 		workerImporter.warning = workerWarning
 	}
-	workerReader := mainImporter.reader.Fork(pdfgo.ForkOptions{Source: &pdfWorkerInput{input: p.input, ctx: ctx}, Warning: workerWarning, ShapeText: workerImporter.shapePDFText})
+	workerInput := &pdfWorkerInput{input: p.input, cache: p.inputCache, ctx: ctx}
+	workerReader := mainImporter.reader.Fork(pdfgo.ForkOptions{Source: workerInput, Warning: workerWarning, ShapeText: workerImporter.shapePDFText})
 	workerImporter.reader = workerReader
-	defer func() {
-		if workerImporter.references != nil {
-			workerImporter.references.Close()
-		}
-		_ = workerReader.Close()
-	}()
-	serialOnly := false
-	for pageIndex := range jobs {
-		res := pdfPageWorkResult{pageIndex: pageIndex, workerSlot: slot}
-		if err := ctx.Err(); err != nil {
-			res.err = err
-			results <- res
-			continue
-		}
-		if workerEditor.source != nil || serialOnly {
-			res.needsSerial = true
-			results <- res
-			continue
-		}
-		mainPage := mainImporter.pageOrder[pageIndex]
-		page := workerReader.BindPage(mainPage)
-		workerImporter.beginPage(ctx, pageIndex, page)
-		workerImporter.report = ImportReport{}
-		workerImporter.resetWarnings()
-		workerImporter.halftoneWarnings = make(map[*pdfgo.Halftone]bool)
-		workerImporter.halftoneWarningMessages = make(map[string]bool)
-		if mainImporter.structureBindings != nil {
-			wb := &pdfStructureBindings{prepared: map[*pdfgo.Reader]bool{workerReader: true}}
-			if list := pageMarked[mainPage.Reference]; len(list) != 0 {
-				wb.marked = make(map[pdfStructureContent]bool, len(list))
-				for _, key := range list {
-					key.reader = workerReader
-					wb.marked[key] = true
-				}
-			}
-			workerImporter.structureBindings = wb
-		} else {
-			workerImporter.structureBindings = nil
-		}
-		resStart := len(workerEditor.resources)
-		if err := workerImporter.compositePage(nil, func(visitor pdfgo.Visitor) error {
-			return workerReader.WalkPage(ctx, page, visitor)
-		}); err != nil {
-			res.err = fmt.Errorf("import PDF page %d: %w", pageIndex+1, err)
-			results <- res
-			continue
-		}
-		if workerEditor.source != nil || workerImporter.references != nil || workerImporter.usedReferences {
-			if workerImporter.references != nil {
-				workerImporter.references.Close()
-				workerImporter.references = nil
-			}
-			workerImporter.usedReferences = false
-			if workerEditor.source != nil || len(workerEditor.resources) > resStart {
-				serialOnly = true
-			}
-			res.needsSerial = true
-			results <- res
-			continue
-		}
-		var objects []GraphicObject
-		var bindings []pdfStructureBinding
-		if workerImporter.objects.len() != 0 {
-			var err error
-			objects, err = workerImporter.objects.data(ctx)
-			if err != nil {
-				res.err = fmt.Errorf("import PDF page %d: %w", pageIndex+1, err)
-				results <- res
-				continue
-			}
-			objects, err = workerImporter.sharedClipObjects(objects)
-			if err != nil {
-				res.err = fmt.Errorf("import PDF page %d: %w", pageIndex+1, err)
-				results <- res
-				continue
-			}
-			if workerImporter.structureBindings != nil {
-				bindings, err = workerImporter.objects.structureBindings(ctx)
-				if err != nil {
-					res.err = fmt.Errorf("import PDF page %d: %w", pageIndex+1, err)
-					results <- res
-					continue
-				}
-			}
-		}
-		var observed []*pdfgo.ContentSequence
-		if workerImporter.structureBindings != nil {
-			observed = workerImporter.structureBindings.contents
-			rebindSequences(observed, workerReader, mainImporter.reader, page, mainPage)
-			for _, binding := range bindings {
-				rebindSequence(binding.sequence, workerReader, mainImporter.reader, page, mainPage)
-			}
-		}
-		if len(workerEditor.resources) > resStart {
-			added := slices.Clone(workerEditor.resources[resStart:])
-			res.addedResources = added
-			for _, item := range added {
-				if item.font != nil {
-					if parsed := workerEditor.fonts[item.font.ID]; parsed != nil {
-						if res.addedFonts == nil {
-							res.addedFonts = make(map[string]*FontResource)
-						}
-						res.addedFonts[item.font.ID] = parsed
-					}
-					if metrics, ok := workerEditor.fontMetrics[item.font.ID]; ok {
-						if res.addedMetrics == nil {
-							res.addedMetrics = make(map[string]FontMetrics)
-						}
-						res.addedMetrics[item.font.ID] = metrics
-					}
-				}
-				if item.composite != "" && workerImporter.formRecords != nil {
-					if rec, ok := workerImporter.formRecords[item.composite]; ok {
-						if res.addedForms == nil {
-							res.addedForms = make(map[string]pdfFormRecord)
-						}
-						res.addedForms[item.composite] = rec
-					}
-				}
-			}
-			if len(workerEditor.optimizedImages) != 0 {
-				res.optimizedImages = maps.Clone(workerEditor.optimizedImages)
-			}
-		}
-		res.objects = objects
-		res.bindings = bindings
-		res.observed = observed
-		res.compositeSpace = workerImporter.compositeSpace
-		res.transferModel = workerImporter.transferModel
-		res.transferBackdrop = workerImporter.transferBackdrop
-		res.report = workerImporter.report
-		res.warnings = workerImporter.warningEntries()
-		results <- res
+	return &pdfPageWorker{
+		slot:     slot,
+		input:    workerInput,
+		reader:   workerReader,
+		renderer: workerRenderer,
+		editor:   workerEditor,
+		importer: workerImporter,
+		idMap:    make(map[string]string),
 	}
 }
 
-// commitParallelPageResult 在主Goroutine按页序确定性注册增量资源、重映射对象标识并提交页面与注解
-// 入参: ctx 取消Context, index 页面索引, res 工作Goroutine产出, idMap 该工作Goroutine的资源标识映射表
-// 返回: error 合并或注解转换错误
-func (p *pdfImport) commitParallelPageResult(ctx context.Context, index int, res pdfPageWorkResult, idMap map[string]string) (err error) {
-	importer := p.importer
-	savedPage := cloneEditorData(importer.editor.pages[index])
-	savedSource := importer.editor.source
-	savedOwnedReader := importer.editor.ownedReader
-	savedOwnedOwner := importer.editor.ownedOwner
-	savedOwnedTx := importer.editor.ownedTx
-	if savedSource != nil {
-		importer.editor.ownedOwner = nil
+// acquire 获取或按需扩展可复用的并发转换工作槽切片，自动重建标脏槽位并刷新Context与资源引用频次
+// 入参: p PDF导入会话, ctx 当前取消Context, count 所需槽位数, imgWorkers 单页图像编码并发度, sharedImages 共享图像缓存, sharedFonts 共享字体缓存, sharedThreeD 共享三维模型缓存
+// 返回: []*pdfPageWorker 可用的工作槽切片
+func (pool *pdfPageWorkerPool) acquire(p *pdfImport, ctx context.Context, count, imgWorkers int, sharedImages *pdfSharedImageCache, sharedFonts *pdfSharedFontCache, sharedThreeD *pdfSharedThreeDCache) []*pdfPageWorker {
+	for len(pool.workers) < count {
+		slot := len(pool.workers)
+		pool.workers = append(pool.workers, pool.newWorker(p, ctx, slot, imgWorkers, sharedImages, sharedFonts, sharedThreeD))
 	}
-	savedOrigins := maps.Clone(importer.editor.origins)
-	savedDestinations := importer.editor.pdfDestinations.clone()
-	savedAttachmentIDs := maps.Clone(importer.attachmentIDs)
-	savedMediaResources := maps.Clone(importer.mediaResources)
-	savedMediaInstances := maps.Clone(importer.mediaInstances)
-	savedModelAttachments := maps.Clone(importer.modelAttachments)
-	savedFontWarnings := maps.Clone(importer.fontWarnings)
-	savedHalftoneWarnings := maps.Clone(importer.halftoneWarnings)
-	savedHalftoneMessages := maps.Clone(importer.halftoneWarningMessages)
-	savedIsolatedGroupImages := maps.Clone(importer.isolatedGroupImages)
-	savedUsedReferences := importer.usedReferences
-	savedRenditionsHad := importer.renditions != nil
-	var savedRenditionMedia map[pdfgo.Reference][]pdfRenditionResource
-	if savedRenditionsHad {
-		savedRenditionMedia = maps.Clone(importer.renditions.media)
-	}
-	savedReport := importer.report
-	savedWarnings := importer.saveWarningState()
-	_, hadBodyCounts := importer.pageBodyCounts[index]
-	savedStructure := importer.structureBindings.snapshot()
-	defer func() {
-		if err == nil {
-			if importer.editor.source == savedSource {
-				importer.editor.ownedOwner = savedOwnedOwner
+	for i := range count {
+		w := pool.workers[i]
+		if w == nil || w.dirty.Load() || w.serialOnly || w.editor == nil || w.editor.source != nil {
+			if w != nil {
+				w.close()
 			}
-			return
-		}
-		if isPDFImportCanceled(ctx, err) {
-			if importer.editor.ownedReader != nil && importer.editor.ownedReader != savedOwnedReader {
-				_ = importer.editor.ownedReader.Close()
-			}
-			importer.editor.pages[index] = savedPage
-			importer.editor.source = savedSource
-			importer.editor.origins = savedOrigins
-			importer.editor.ownedReader = savedOwnedReader
-			importer.editor.ownedOwner = savedOwnedOwner
-			importer.editor.ownedTx = savedOwnedTx
-			importer.editor.pdfDestinations = savedDestinations
-			importer.editor.previewPages = nil
-			importer.attachmentIDs = savedAttachmentIDs
-			importer.mediaResources = savedMediaResources
-			importer.mediaInstances = savedMediaInstances
-			importer.modelAttachments = savedModelAttachments
-			importer.fontWarnings = savedFontWarnings
-			importer.halftoneWarnings = savedHalftoneWarnings
-			importer.halftoneWarningMessages = savedHalftoneMessages
-			importer.isolatedGroupImages = savedIsolatedGroupImages
-			importer.usedReferences = savedUsedReferences
-			if !savedRenditionsHad {
-				importer.renditions = nil
-			} else if importer.renditions != nil {
-				importer.renditions.media = savedRenditionMedia
-			}
-			importer.clearPageState()
-			importer.report = savedReport
-			importer.restoreWarningState(savedWarnings)
-			if !hadBodyCounts {
-				delete(importer.pageBodyCounts, index)
-			}
-			if importer.structureBindings != nil {
-				importer.structureBindings.rollbackPage(savedPage.ID, importer.pageOrder[index].Reference, savedStructure)
-			}
-			p.ready[index] = false
-			return
-		}
-		if importer.editor.source == savedSource {
-			importer.editor.ownedOwner = savedOwnedOwner
-		}
-	}()
-	ctx = importer.runtime.context(ctx)
-	page := importer.pageOrder[index]
-	importer.beginPage(ctx, index, page)
-	importer.compositeSpace = res.compositeSpace
-	importer.transferModel = res.transferModel
-	importer.transferBackdrop = res.transferBackdrop
-	importer.compositeBackdropPage = page
-	for _, resource := range res.addedResources {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		switch {
-		case resource.font != nil:
-			var mainID string
-			var err error
-			if resource.font.FontFile != "" && len(resource.data) != 0 {
-				parsed := res.addedFonts[resource.font.ID]
-				if parsed == nil {
-					parsed, err = importer.editor.backends.FontResources.OpenFontResource(FontFile{Data: resource.data}, 0)
-					if err != nil {
-						return err
-					}
-				}
-				mainID, err = importer.editor.addFontResource(parsed, sha256.Sum256(resource.data))
-				if err == nil {
-					if metrics, ok := res.addedMetrics[resource.font.ID]; ok {
-						importer.editor.fontMetrics[mainID] = metrics
-					}
-				}
-			} else {
-				mainID, err = importer.editor.addExternalFont(resource.font.FontName, resource.font.FamilyName, resource.font.Charset, resource.font.Bold, resource.font.Italic)
-			}
-			if err != nil {
-				return err
-			}
-			idMap[resource.font.ID] = mainID
-		case resource.image != nil:
-			mainID, err := importer.editor.addDecodedImageContext(ctx, resource.data, nil)
-			if err != nil {
-				return err
-			}
-			if len(res.optimizedImages) != 0 {
-				if opt, ok := res.optimizedImages[sha256.Sum256(resource.data)]; ok {
-					importer.editor.markOptimizedImage(mainID, opt)
-				}
-			}
-			idMap[resource.image.ID] = mainID
-		case resource.space != nil:
-			mainID, err := importer.mergeColorSpaceResource(resource)
-			if err != nil {
-				return err
-			}
-			idMap[resource.space.ID] = mainID
-		case resource.composite != "":
-			rec, ok := res.addedForms[resource.composite]
-			if !ok {
-				return fmt.Errorf("missing parallel composite form %s", resource.composite)
-			}
-			remapped := cloneEditorData(rec.objects)
-			remapGraphicObjects(remapped, idMap)
-			mainID, err := importer.registerMergedForm(ctx, remapped, rec.width, rec.height)
-			if err != nil {
-				return err
-			}
-			idMap[resource.composite] = mainID
-		}
-	}
-	if err := importer.pageOpenActions(ctx, page); err != nil {
-		return fmt.Errorf("import PDF page %d actions: %w", index+1, err)
-	}
-	if len(res.objects) != 0 {
-		remapGraphicObjects(res.objects, idMap)
-		if err := importer.objectValidation().appendOwnedObjects(ctx, index, res.objects); err != nil {
-			return fmt.Errorf("import PDF page %d: %w", index+1, err)
-		}
-		if importer.structureBindings != nil {
-			for _, seq := range res.observed {
-				importer.structureBindings.observe(ctx, seq)
-			}
-			importer.structureBindings.append(importer.editor.pages[index].ID, res.objects, res.bindings)
-		}
-	} else if importer.structureBindings != nil {
-		for _, seq := range res.observed {
-			importer.structureBindings.observe(ctx, seq)
-		}
-	}
-	if err := importer.annotations(ctx, page, p.options.Strict); err != nil {
-		return fmt.Errorf("import PDF page %d: %w", index+1, err)
-	}
-	if err := importer.commitAnnotations(); err != nil {
-		return fmt.Errorf("import PDF page %d: %w", index+1, err)
-	}
-	if importer.pageBodyCounts == nil {
-		importer.pageBodyCounts = make(map[int][3]int)
-	}
-	importer.pageBodyCounts[index] = [3]int{res.report.TextObjects, res.report.PathObjects, res.report.ImageObjects}
-	importer.report.TextObjects += res.report.TextObjects
-	importer.report.PathObjects += res.report.PathObjects
-	importer.report.ImageObjects += res.report.ImageObjects
-	for _, entry := range res.warnings {
-		w := entry.diagnostic
-		if isPDFFontDedupWarning(w.Message) {
-			if importer.fontWarnings == nil {
-				importer.fontWarnings = make(map[string]bool)
-			}
-			if importer.fontWarnings[w.Message] {
-				continue
-			}
-			importer.fontWarnings[w.Message] = true
-		}
-		if isPDFHalftoneDedupWarning(w.Message) {
-			if importer.halftoneWarningMessages == nil {
-				importer.halftoneWarningMessages = make(map[string]bool)
-			}
-			if importer.halftoneWarningMessages[w.Message] {
-				continue
-			}
-			importer.halftoneWarningMessages[w.Message] = true
-		}
-		importer.addWarningCount(w, entry.count)
-	}
-	importer.report.Pages++
-	if err := editorProgress(p.options.OnProgress).withContext(ctx).report("convert", importer.report.Pages, len(p.ready)); err != nil {
-		return err
-	}
-	if p.pageCompositeMeta == nil {
-		p.pageCompositeMeta = make(map[int]pdfPageCompositeMeta)
-	}
-	p.pageCompositeMeta[index] = pdfPageCompositeMeta{space: res.compositeSpace, transferModel: res.transferModel, transferBackdrop: res.transferBackdrop}
-	p.ready[index] = true
-	return nil
-}
-
-// ensureDuplicatePageTemplate 确保代表页正文已抽离为共享OFD模板页并返回其标识
-// 入参: ctx 取消Context, leader 代表页索引
-// 返回: string 模板页标识，空表示无正文对象, error 创建或取消错误
-func (p *pdfImport) ensureDuplicatePageTemplate(ctx context.Context, leader int) (string, error) {
-	if p.dupTemplates != nil {
-		if tplID, ok := p.dupTemplates[leader]; ok {
-			return tplID, nil
-		}
-	}
-	importer := p.importer
-	page := &importer.editor.pages[leader]
-	if len(page.Content.Layer) == 0 || len(page.Content.Layer[0].Objects) == 0 {
-		if p.dupTemplates == nil {
-			p.dupTemplates = make(map[int]string)
-		}
-		p.dupTemplates[leader] = ""
-		return "", nil
-	}
-	objs := cloneEditorData(page.Content.Layer[0].Objects)
-	for i := range objs {
-		clearGraphicObjectID(&objs[i])
-	}
-	tplID, err := importer.editor.addOwnedTemplatePage(ctx, page.Area, objs, "Background", "")
-	if err != nil {
-		return "", err
-	}
-	page.Content.Layer[0].Objects = nil
-	page.Template = append(page.Template, Template{TemplateID: tplID, ZOrder: "Background"})
-	if p.dupTemplates == nil {
-		p.dupTemplates = make(map[int]string)
-	}
-	p.dupTemplates[leader] = tplID
-	p.invalidateLivePages(leader)
-	return tplID, nil
-}
-
-// convertDuplicatePage 跳过重复内容流页面的图元解释，复用代表页共享模板并独立导入动作与注解
-// 入参: ctx 取消Context, index 当前页面索引, leader 共享内容代表页索引
-// 返回: error 动作、注解或取消错误
-func (p *pdfImport) convertDuplicatePage(ctx context.Context, index, leader int) (err error) {
-	importer := p.importer
-	tplID, err := p.ensureDuplicatePageTemplate(ctx, leader)
-	if err != nil {
-		return err
-	}
-	savedPage := cloneEditorData(importer.editor.pages[index])
-	savedSource := importer.editor.source
-	savedOwnedReader := importer.editor.ownedReader
-	savedOwnedOwner := importer.editor.ownedOwner
-	savedOwnedTx := importer.editor.ownedTx
-	if savedSource != nil {
-		importer.editor.ownedOwner = nil
-	}
-	savedOrigins := maps.Clone(importer.editor.origins)
-	savedDestinations := importer.editor.pdfDestinations.clone()
-	savedAttachmentIDs := maps.Clone(importer.attachmentIDs)
-	savedMediaResources := maps.Clone(importer.mediaResources)
-	savedMediaInstances := maps.Clone(importer.mediaInstances)
-	savedModelAttachments := maps.Clone(importer.modelAttachments)
-	savedFontWarnings := maps.Clone(importer.fontWarnings)
-	savedHalftoneWarnings := maps.Clone(importer.halftoneWarnings)
-	savedHalftoneMessages := maps.Clone(importer.halftoneWarningMessages)
-	savedIsolatedGroupImages := maps.Clone(importer.isolatedGroupImages)
-	savedUsedReferences := importer.usedReferences
-	savedRenditionsHad := importer.renditions != nil
-	var savedRenditionMedia map[pdfgo.Reference][]pdfRenditionResource
-	if savedRenditionsHad {
-		savedRenditionMedia = maps.Clone(importer.renditions.media)
-	}
-	savedReport := importer.report
-	savedWarnings := importer.saveWarningState()
-	savedStructure := importer.structureBindings.snapshot()
-	defer func() {
-		if err == nil {
-			if importer.editor.source == savedSource {
-				importer.editor.ownedOwner = savedOwnedOwner
-			}
-			return
-		}
-		if isPDFImportCanceled(ctx, err) {
-			if importer.editor.ownedReader != nil && importer.editor.ownedReader != savedOwnedReader {
-				_ = importer.editor.ownedReader.Close()
-			}
-			importer.editor.pages[index] = savedPage
-			importer.editor.source = savedSource
-			importer.editor.origins = savedOrigins
-			importer.editor.ownedReader = savedOwnedReader
-			importer.editor.ownedOwner = savedOwnedOwner
-			importer.editor.ownedTx = savedOwnedTx
-			importer.editor.pdfDestinations = savedDestinations
-			importer.editor.previewPages = nil
-			importer.attachmentIDs = savedAttachmentIDs
-			importer.mediaResources = savedMediaResources
-			importer.mediaInstances = savedMediaInstances
-			importer.modelAttachments = savedModelAttachments
-			importer.fontWarnings = savedFontWarnings
-			importer.halftoneWarnings = savedHalftoneWarnings
-			importer.halftoneWarningMessages = savedHalftoneMessages
-			importer.isolatedGroupImages = savedIsolatedGroupImages
-			importer.usedReferences = savedUsedReferences
-			if !savedRenditionsHad {
-				importer.renditions = nil
-			} else if importer.renditions != nil {
-				importer.renditions.media = savedRenditionMedia
-			}
-			importer.clearPageState()
-			importer.report = savedReport
-			importer.restoreWarningState(savedWarnings)
-			if importer.structureBindings != nil {
-				importer.structureBindings.rollbackPage(savedPage.ID, importer.pageOrder[index].Reference, savedStructure)
-			}
-			p.ready[index] = false
-			return
-		}
-		if importer.editor.source == savedSource {
-			importer.editor.ownedOwner = savedOwnedOwner
-		}
-	}()
-	if tplID != "" {
-		target := &importer.editor.pages[index]
-		target.Template = append(target.Template, Template{TemplateID: tplID, ZOrder: "Background"})
-	}
-	ctx = importer.runtime.context(ctx)
-	page := importer.pageOrder[index]
-	importer.beginPage(ctx, index, page)
-	if meta, ok := p.pageCompositeMeta[leader]; ok {
-		importer.compositeSpace = meta.space
-		importer.transferModel = meta.transferModel
-		importer.transferBackdrop = meta.transferBackdrop
-	}
-	importer.compositeBackdropPage = page
-	if err := importer.pageOpenActions(ctx, page); err != nil {
-		return fmt.Errorf("import PDF page %d actions: %w", index+1, err)
-	}
-	if err := importer.annotations(ctx, page, p.options.Strict); err != nil {
-		return fmt.Errorf("import PDF page %d: %w", index+1, err)
-	}
-	if err := importer.commitAnnotations(); err != nil {
-		return fmt.Errorf("import PDF page %d: %w", index+1, err)
-	}
-	if counts, ok := importer.pageBodyCounts[leader]; ok {
-		importer.report.TextObjects += counts[0]
-		importer.report.PathObjects += counts[1]
-		importer.report.ImageObjects += counts[2]
-	}
-	importer.report.Pages++
-	if err := editorProgress(p.options.OnProgress).withContext(ctx).report("convert", importer.report.Pages, len(p.ready)); err != nil {
-		return err
-	}
-	p.ready[index] = true
-	p.invalidateLivePages(index)
-	return nil
-}
-
-// applyDuplicatePageTemplates 确保全部重复内容流分组均已绑定共享模板页并失效受影响的实时阅读页
-// 入参: ctx 取消Context, leaders 代表页顺序, groups 代表页到重复页切片映射
-// 返回: error 模板页创建错误
-func (p *pdfImport) applyDuplicatePageTemplates(ctx context.Context, leaders []int, groups map[int][]int) error {
-	for _, leader := range leaders {
-		followers := groups[leader]
-		if len(followers) == 0 {
+			w = pool.newWorker(p, ctx, i, imgWorkers, sharedImages, sharedFonts, sharedThreeD)
+			pool.workers[i] = w
 			continue
 		}
-		tplID, err := p.ensureDuplicatePageTemplate(ctx, leader)
-		if err != nil {
-			return err
-		}
-		if tplID == "" {
-			continue
-		}
-		for _, follower := range followers {
-			target := &p.importer.editor.pages[follower]
-			if !slices.ContainsFunc(target.Template, func(item Template) bool { return item.TemplateID == tplID }) {
-				target.Template = append(target.Template, Template{TemplateID: tplID, ZOrder: "Background"})
-				p.invalidateLivePages(follower)
-			}
-		}
+		w.input.setContext(ctx)
+		w.importer.ctx = ctx
+		w.importer.imageWorkers = max(1, imgWorkers)
+		w.importer.sharedImages = sharedImages
+		w.importer.sharedFonts = sharedFonts
+		w.importer.sharedThreeD = sharedThreeD
+		w.importer.formRefCounts = p.importer.formRefCounts
+		w.importer.fastPreview = p.importer.fastPreview
 	}
-	return nil
+	return pool.workers[:count]
 }
 
-// invalidateLivePages 使常驻增量阅读器中受模板抽离影响的页面重新同步
-// 入参: pages 受影响的页面索引列表
-func (p *pdfImport) invalidateLivePages(pages ...int) {
-	p.syncMu.RLock()
-	live, targetSync := p.live, p.targetSync
-	p.syncMu.RUnlock()
-	live.invalidatePages(pages...)
-	targetSync.invalidatePages(pages...)
-}
-
-// invalidateLiveAllPages 使常驻增量阅读器全部已同步页面重新同步以对齐模板提升变更
-func (p *pdfImport) invalidateLiveAllPages() {
-	p.syncMu.RLock()
-	live, targetSync := p.live, p.targetSync
-	p.syncMu.RUnlock()
-	live.invalidateAll()
-	targetSync.invalidateAll()
+// close 关闭并清理池内全部常驻工作槽持有的阅读器、编辑器与缓存资源
+func (pool *pdfPageWorkerPool) close() {
+	if pool == nil {
+		return
+	}
+	for i, w := range pool.workers {
+		w.close()
+		pool.workers[i] = nil
+	}
+	pool.workers = nil
 }

@@ -2,10 +2,51 @@
 	const root = document.documentElement;
 	const preference = matchMedia("(prefers-color-scheme: dark)");
 	const configStorageKey = "ofdgo.config";
+	function defaultIntelligence() {
+		return {
+			enabled: false,
+			current: "Google Gemini",
+			profiles: [{
+				name: "Google Gemini",
+				protocol: "gemini",
+				endpoint: "https://generativelanguage.googleapis.com/v1",
+				key: "",
+				model: "",
+			}],
+		};
+	}
+	function normalizeIntelligence(raw) {
+		const base = defaultIntelligence();
+		if (!raw || typeof raw !== "object") return base;
+		base.enabled = Boolean(raw.enabled);
+		if (!Array.isArray(raw.profiles)) return base;
+		const seen = new Set();
+		const out = [];
+		for (const src of raw.profiles) {
+			if (!src || typeof src !== "object") continue;
+			const name = String(src.name || "").trim();
+			if (!name || seen.has(name)) continue;
+			seen.add(name);
+			const protocol = ["gemini", "openai", "anthropic"].includes(src.protocol) ? src.protocol : "gemini";
+			const endpoint = String(src.endpoint || "").trim().replace(/\/+$/, "");
+			out.push({
+				name,
+				protocol,
+				endpoint,
+				key: String(src.key || "").trim(),
+				model: String(src.model || "").trim(),
+			});
+		}
+		base.profiles = out;
+		const current = String(raw.current || "").trim();
+		base.current = out.length ? (seen.has(current) ? current : out[0].name) : "";
+		return base;
+	}
 	function defaultConfig() {
 		return {
 			appearance: { theme: "system" },
 			compatibility: { pathCase: "strict", imageMask: "strict", stampBackground: "keep", stampOpacity: 100 },
+			intelligence: defaultIntelligence(),
 		};
 	}
 	function normalizeConfig(raw) {
@@ -24,6 +65,9 @@
 				stampOpacity,
 			};
 		}
+		if (raw.intelligence && typeof raw.intelligence === "object") {
+			base.intelligence = normalizeIntelligence(raw.intelligence);
+		}
 		return base;
 	}
 	function readConfig() {
@@ -38,19 +82,48 @@
 		const next = normalizeConfig({
 			appearance: patch?.appearance ? { ...current.appearance, ...patch.appearance } : current.appearance,
 			compatibility: patch?.compatibility ? { ...current.compatibility, ...patch.compatibility } : current.compatibility,
+			intelligence: patch?.intelligence !== undefined ? patch.intelligence : current.intelligence,
 		});
 		try { localStorage.setItem(configStorageKey, JSON.stringify(next, null, 2)); } catch {}
 		return next;
 	}
-	window.ofdgoConfig = { storageKey: configStorageKey, read: readConfig, write: writeConfig };
+	window.ofdgoConfig = { storageKey: configStorageKey, read: readConfig, write: writeConfig, defaultIntelligence, normalizeIntelligence };
 	let mode = root.dataset.themeMode || "";
 	let material = root.dataset.windowChoice || "solid";
-	let host = null, report = null, pending = Promise.resolve(), revision = 0, committed = null;
+	let hostDark = typeof window.__OFDGO_HOST_DARK__ === "boolean" ? window.__OFDGO_HOST_DARK__ : null;
+	let host = null, report = null, pending = Promise.resolve(), revision = 0, committed = null, unsubscribeTheme = null;
+	function setRootPropIfChanged(name, value) {
+		if (root.style.getPropertyValue(name).trim() !== value) root.style.setProperty(name, value);
+	}
+	function applyInitialTitleBarInfo(info) {
+		if (!info || typeof info !== "object" || !(info.height > 0)) return;
+		const h = `${info.height}px`;
+		const l = `${info.left || 0}px`;
+		const r = `${info.right || 0}px`;
+		setRootPropIfChanged("--titlebar-height", h);
+		setRootPropIfChanged("--titlebar-left", l);
+		setRootPropIfChanged("--titlebar-right", r);
+		setRootPropIfChanged("--ofdgo-titlebar-height", h);
+		setRootPropIfChanged("--ofdgo-titlebar-left-inset", l);
+		setRootPropIfChanged("--ofdgo-titlebar-right-inset", r);
+		const syncBar = () => {
+			const bar = document.getElementById("documentTitleBar");
+			if (!bar) return false;
+			if (typeof info.active === "boolean" && !bar.hasAttribute("data-active")) bar.dataset.active = String(info.active);
+			if (typeof info.maximized === "boolean" && !bar.hasAttribute("data-maximized")) bar.dataset.maximized = String(info.maximized);
+			return true;
+		};
+		if (!syncBar() && document.readyState === "loading") {
+			document.addEventListener("DOMContentLoaded", syncBar, { once: true });
+		}
+	}
+	if (window.__OFDGO_TITLEBAR_INFO__) applyInitialTitleBarInfo(window.__OFDGO_TITLEBAR_INFO__);
 	if (!mode) mode = readConfig().appearance.theme;
 	if (!["system", "light", "dark"].includes(mode)) mode = "system";
 	function apply() {
 		root.dataset.themeMode = mode;
-		root.dataset.theme = mode === "system" ? preference.matches ? "dark" : "light" : mode;
+		const dark = mode === "system" ? (hostDark !== null ? hostDark : preference.matches) : mode === "dark";
+		root.dataset.theme = dark ? "dark" : "light";
 		document.querySelector('meta[name="theme-color"]').content = root.dataset.theme === "dark" ? "#272e33" : "#fafbfc";
 		for (const button of document.querySelectorAll("[data-theme-choice]")) button.dataset.pressed = String(button.dataset.themeChoice === mode);
 		for (const button of document.querySelectorAll("[data-material-choice]")) button.dataset.pressed = String(button.dataset.materialChoice === material);
@@ -82,7 +155,7 @@
 		sync();
 	}
 	preference.addEventListener("change", () => {
-		if (mode !== "system") return;
+		if (mode !== "system" || host && hostDark !== null) return;
 		apply();
 		sync();
 	});
@@ -94,6 +167,14 @@
 	window.ofdgoTheme = { set, flush, connect(value, onError) {
 		host = value;
 		report = onError;
+		if (typeof window.__OFDGO_HOST_DARK__ === "boolean") hostDark = window.__OFDGO_HOST_DARK__;
+		unsubscribeTheme?.();
+		unsubscribeTheme = host?.bridge?.on?.("ofdgo.systemTheme", payload => {
+			const dark = typeof payload === "boolean" ? payload : typeof payload?.dark === "boolean" ? payload.dark : null;
+			if (dark === null) return;
+			hostDark = dark;
+			if (mode === "system") apply();
+		}) || null;
 		const materials = (root.dataset.windowMaterials || "").split(",");
 		if (host && materials.length > 1) {
 			document.querySelector(".appearance-material").hidden = false;
@@ -103,7 +184,7 @@
 			}
 		}
 		apply();
-		sync();
+		if (hostDark === null) sync();
 	}};
 	apply();
 	committed = { theme: mode, material };

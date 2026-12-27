@@ -479,6 +479,9 @@ func (e *Editor) SetEncryption(options *EncryptionOptions) error {
 	if options == nil {
 		e.encryption = nil
 		e.syncEncryptionHold()
+		if e.pendingImport != nil && e.pendingImport.session != nil && !e.materializingPending {
+			_ = e.pendingImport.session.SetEncryption(nil)
+		}
 		return nil
 	}
 	if err := validateEncryptionOptions(*options); err != nil {
@@ -498,6 +501,9 @@ func (e *Editor) SetEncryption(options *EncryptionOptions) error {
 	e.encryption = next
 	e.syncEncryptionHold()
 	next.lease.release()
+	if e.pendingImport != nil && e.pendingImport.session != nil && !e.materializingPending {
+		_ = e.pendingImport.session.SetEncryption(options)
+	}
 	return nil
 }
 
@@ -539,7 +545,23 @@ func (e *Editor) writeEncrypted(writer io.Writer) (int64, error) {
 	limit := runtime.snapshotSpillLimit()
 	plain := editorSnapshotBuffer{spillLimit: limit, encryptSpill: true}
 	defer func() { _ = plain.Close() }()
-	if _, err := e.writePlaintext(&plain); err != nil {
+	plainEditor := *e
+	var plainOut outputOptimization
+	if e.output != nil {
+		plainOut = *e.output
+		plainOut.deflater = nil
+		if plainOut.scan == nil {
+			plainOut.scan = &packageScanSnapshot{}
+		}
+	} else {
+		plainOut = outputOptimization{ctx: ctx, scan: &packageScanSnapshot{}}
+	}
+	plainOut.storeOnly = true
+	plainOut.noPlaintextSpill = true
+	plainEditor.output = &plainOut
+	defer plainOut.release()
+	defer plainOut.cleanupStaged()
+	if _, err := plainEditor.writePlaintext(&plain); err != nil {
 		return 0, err
 	}
 	if err := ctx.Err(); err != nil {
@@ -567,6 +589,12 @@ func (e *Editor) writeEncrypted(writer io.Writer) (int64, error) {
 	}
 	var count int64
 	output := convertWriter{ctx: ctx, writer: writer, count: &count}
-	_, err = io.Copy(output, io.NewSectionReader(&out, 0, out.size))
+	buffered, bw := wrapBufferedOutput(output)
+	copyBuf := acquireSM4Buf()
+	_, err = io.CopyBuffer(buffered, io.NewSectionReader(&out, 0, out.size), *copyBuf)
+	releaseSM4Buf(copyBuf)
+	if err == nil && bw != nil {
+		err = bw.Flush()
+	}
 	return count, err
 }

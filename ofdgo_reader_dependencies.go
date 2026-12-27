@@ -15,6 +15,7 @@
 package ofdgo
 
 import (
+	"bytes"
 	"context"
 	"encoding/xml"
 	"fmt"
@@ -28,6 +29,21 @@ const (
 	packageReferenceData
 	packageReferenceXML
 )
+
+// depFileRef 保存快速依赖扫描器收集的单条包内文件引用
+type depFileRef struct {
+	target string
+	kind   int
+}
+
+// depElemFrame 保存快速依赖扫描器的元素栈帧与命名空间作用域
+type depElemFrame struct {
+	fullName []byte
+	local    string
+	space    string
+	nsMark   int
+	capture  bool
+}
 
 // packageReference 根据节点位置识别文件引用，不将签名摘要引用或扩展数据解释为结构依赖
 // 入参: root 文件根节点, parent 父节点, name 当前节点, attribute 属性名称，空值表示节点文本
@@ -123,6 +139,484 @@ func packageReference(root, parent, name, attribute string) int {
 	return packageReferenceNone
 }
 
+// depKnownLocalName 将已知OFD依赖节点名映射为编译期常量字符串，避免热路径堆分配
+// 入参: b 本地标签名字节
+// 返回: string 本地标签名，无需关注时返回空串
+func depKnownLocalName(b []byte) string {
+	switch string(b) {
+	case "OFD":
+		return "OFD"
+	case "DocBody":
+		return "DocBody"
+	case "DocInfo":
+		return "DocInfo"
+	case "Versions":
+		return "Versions"
+	case "Version":
+		return "Version"
+	case "DocVersion":
+		return "DocVersion"
+	case "FileList":
+		return "FileList"
+	case "File":
+		return "File"
+	case "Document":
+		return "Document"
+	case "CommonData":
+		return "CommonData"
+	case "Pages":
+		return "Pages"
+	case "Page":
+		return "Page"
+	case "TemplatePage":
+		return "TemplatePage"
+	case "Res":
+		return "Res"
+	case "CompositeGraphicUnits":
+		return "CompositeGraphicUnits"
+	case "CompositeGraphicUnit":
+		return "CompositeGraphicUnit"
+	case "DrawParam":
+		return "DrawParam"
+	case "ColorSpace":
+		return "ColorSpace"
+	case "Font":
+		return "Font"
+	case "FontFile":
+		return "FontFile"
+	case "MultiMedia":
+		return "MultiMedia"
+	case "MediaFile":
+		return "MediaFile"
+	case "Profile":
+		return "Profile"
+	case "Signatures":
+		return "Signatures"
+	case "Signature":
+		return "Signature"
+	case "SignedValue":
+		return "SignedValue"
+	case "Seal":
+		return "Seal"
+	case "BaseLoc":
+		return "BaseLoc"
+	case "DocRoot":
+		return "DocRoot"
+	case "Cover":
+		return "Cover"
+	case "PublicRes":
+		return "PublicRes"
+	case "DocumentRes":
+		return "DocumentRes"
+	case "PageRes":
+		return "PageRes"
+	case "Annotations":
+		return "Annotations"
+	case "Attachments":
+		return "Attachments"
+	case "Attachment":
+		return "Attachment"
+	case "CustomTags":
+		return "CustomTags"
+	case "CustomTag":
+		return "CustomTag"
+	case "Extensions":
+		return "Extensions"
+	case "Extension":
+		return "Extension"
+	case "Data":
+		return "Data"
+	case "ExtendData":
+		return "ExtendData"
+	case "FileLoc":
+		return "FileLoc"
+	case "SchemaLoc":
+		return "SchemaLoc"
+	default:
+		return ""
+	}
+}
+
+// scanDocumentFileReferencesFast 使用单遍零回溯UTF-8字节扫描器提取包内结构依赖，遇未知编码或异常语法返回handled=false回退标准库
+// 入参: ctx 取消上下文, data 文件原始字节, name 文件包内路径, rejectUnknown 是否拒绝未知扩展命名空间
+// 返回: []depFileRef 发现的依赖列表, bool 是否完成快速扫描, error 取消错误
+func scanDocumentFileReferencesFast(ctx context.Context, data []byte, name string, rejectUnknown bool) ([]depFileRef, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	if len(data) < 3 {
+		return nil, false, nil
+	}
+	pos := 0
+	if data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+		pos = 3
+	} else if data[0] == 0xFE && data[1] == 0xFF || data[0] == 0xFF && data[1] == 0xFE || data[0] == 0 || data[1] == 0 {
+		return nil, false, nil
+	}
+	s := fastDocScanner{ctx: ctx, data: data, pos: pos, ns: make([]fastXMLNSBinding, 0, 8)}
+	var stack []depElemFrame
+	var refs []depFileRef
+	var text strings.Builder
+	root, base := "", ""
+	d := data
+	n := len(d)
+	for {
+		s.steps++
+		if s.steps&4095 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, false, err
+			}
+		}
+		if len(stack) == 0 {
+			s.skipWS()
+			if s.pos >= n {
+				if root == "" {
+					return nil, false, nil
+				}
+				return refs, true, nil
+			}
+			if d[s.pos] != '<' {
+				return nil, false, nil
+			}
+		} else {
+			lt := bytes.IndexByte(d[s.pos:], '<')
+			if lt < 0 {
+				return nil, false, nil
+			}
+			if lt > 0 {
+				chunk := d[s.pos : s.pos+lt]
+				if stack[len(stack)-1].capture {
+					decoded, ok := decodeXMLTextChunk(chunk)
+					if !ok {
+						return nil, false, nil
+					}
+					text.WriteString(decoded)
+				} else if !validFastXMLCharData(chunk) {
+					return nil, false, nil
+				}
+				s.pos += lt
+			}
+		}
+		if s.pos+1 >= n {
+			return nil, false, nil
+		}
+		next := d[s.pos+1]
+		if next == '!' {
+			if s.pos+4 <= n && d[s.pos+2] == '-' && d[s.pos+3] == '-' {
+				s.pos += 4
+				if !s.skipComment() {
+					return nil, false, nil
+				}
+				continue
+			}
+			if len(stack) > 0 && s.pos+9 <= n && bytes.Equal(d[s.pos:s.pos+9], []byte("<![CDATA[")) {
+				idx := bytes.Index(d[s.pos+9:], []byte("]]>"))
+				if idx < 0 {
+					return nil, false, nil
+				}
+				if stack[len(stack)-1].capture {
+					text.Write(d[s.pos+9 : s.pos+9+idx])
+				}
+				s.pos += 9 + idx + 3
+				continue
+			}
+			return nil, false, nil
+		}
+		if next == '?' {
+			s.pos += 2
+			if !s.skipPI() {
+				return nil, false, nil
+			}
+			continue
+		}
+		if next == '/' {
+			if len(stack) == 0 {
+				return nil, false, nil
+			}
+			endStart := s.pos + 2
+			gt := bytes.IndexByte(d[endStart:], '>')
+			if gt < 0 {
+				return nil, false, nil
+			}
+			endName := trimRightASCIIWhitespace(d[endStart : endStart+gt])
+			top := stack[len(stack)-1]
+			if !bytes.Equal(endName, top.fullName) {
+				return nil, false, nil
+			}
+			s.pos = endStart + gt + 1
+			if top.capture && len(stack) >= 2 {
+				kind := packageReference(root, stack[len(stack)-2].local, top.local, "")
+				if value := strings.TrimSpace(text.String()); kind != packageReferenceNone && value != "" {
+					refs = append(refs, depFileRef{target: resolveResourcePath(name, base, value), kind: kind})
+				}
+			}
+			s.popNS(top.nsMark)
+			stack = stack[:len(stack)-1]
+			text.Reset()
+			continue
+		}
+		p := s.pos + 1
+		if p >= n || !validFastXMLNameStart(d[p]) {
+			return nil, false, nil
+		}
+		nameStart := p
+		colon := -1
+		for p < n {
+			c := d[p]
+			if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '>' || c == '/' {
+				break
+			}
+			if c == ':' {
+				if colon >= 0 {
+					return nil, false, nil
+				}
+				colon = p
+			} else if c == '<' || c == '"' || c == '\'' || c == '=' || c < 0x20 {
+				return nil, false, nil
+			}
+			p++
+		}
+		if p == nameStart || p >= n {
+			return nil, false, nil
+		}
+		fullName := d[nameStart:p]
+		var prefix, localBytes []byte
+		if colon >= 0 {
+			prefix = d[nameStart:colon]
+			localBytes = d[colon+1 : p]
+			if len(prefix) == 0 || len(localBytes) == 0 || !validFastXMLNameStart(localBytes[0]) {
+				return nil, false, nil
+			}
+		} else {
+			localBytes = fullName
+		}
+		nsMark := len(s.ns)
+		var baseLocRaw, linkRaw, profileRaw []byte
+		var hasBaseLoc, hasLink, hasProfile, selfEnd bool
+		var seenAttrs [12][]byte
+		seenCount := 0
+		needSpace := false
+		for {
+			wsStart := p
+			for p < n && (d[p] == ' ' || d[p] == '\t' || d[p] == '\n' || d[p] == '\r') {
+				p++
+			}
+			if p >= n {
+				return nil, false, nil
+			}
+			if d[p] == '>' {
+				p++
+				break
+			}
+			if d[p] == '/' {
+				if p+1 >= n || d[p+1] != '>' {
+					return nil, false, nil
+				}
+				selfEnd = true
+				p += 2
+				break
+			}
+			if needSpace && p == wsStart {
+				return nil, false, nil
+			}
+			if !validFastXMLNameStart(d[p]) {
+				return nil, false, nil
+			}
+			aStart := p
+			aColon := -1
+			for p < n {
+				c := d[p]
+				if c == '=' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '>' || c == '/' {
+					break
+				}
+				if c == ':' {
+					if aColon >= 0 {
+						return nil, false, nil
+					}
+					aColon = p
+				} else if c == '<' || c == '"' || c == '\'' || c < 0x20 {
+					return nil, false, nil
+				}
+				p++
+			}
+			aEnd := p
+			for p < n && (d[p] == ' ' || d[p] == '\t' || d[p] == '\n' || d[p] == '\r') {
+				p++
+			}
+			if aEnd == aStart || p >= n || d[p] != '=' {
+				return nil, false, nil
+			}
+			p++
+			for p < n && (d[p] == ' ' || d[p] == '\t' || d[p] == '\n' || d[p] == '\r') {
+				p++
+			}
+			if p >= n || (d[p] != '"' && d[p] != '\'') {
+				return nil, false, nil
+			}
+			quote := d[p]
+			p++
+			vStart := p
+			hasAmp := false
+			for p < n && d[p] != quote {
+				b := d[p]
+				if b == '<' || b < 0x20 && b != '\t' && b != '\n' && b != '\r' {
+					return nil, false, nil
+				}
+				if b == '&' {
+					hasAmp = true
+				}
+				p++
+			}
+			if p >= n {
+				return nil, false, nil
+			}
+			val := d[vStart:p]
+			p++
+			needSpace = true
+			fullAttr := d[aStart:aEnd]
+			if seenCount >= len(seenAttrs) {
+				return nil, false, nil
+			}
+			for i := 0; i < seenCount; i++ {
+				if bytes.Equal(seenAttrs[i], fullAttr) {
+					return nil, false, nil
+				}
+			}
+			seenAttrs[seenCount] = fullAttr
+			seenCount++
+			if aColon >= 0 {
+				aPrefix := d[aStart:aColon]
+				aLocal := d[aColon+1 : aEnd]
+				if len(aPrefix) == 0 || len(aLocal) == 0 || !validFastXMLNameStart(aLocal[0]) {
+					return nil, false, nil
+				}
+				if len(aPrefix) == 5 && string(aPrefix) == "xmlns" {
+					uri, ok := decodeXMLAttrValue(val)
+					if !ok {
+						return nil, false, nil
+					}
+					s.ns = append(s.ns, fastXMLNSBinding{prefix: string(aLocal), uri: uri})
+					continue
+				}
+				if len(aPrefix) != 3 || aPrefix[0] != 'x' || aPrefix[1] != 'm' || aPrefix[2] != 'l' {
+					return nil, false, nil
+				}
+				if hasAmp {
+					if _, ok := decodeXMLAttrValue(val); !ok {
+						return nil, false, nil
+					}
+				}
+				continue
+			}
+			aLocal := d[aStart:aEnd]
+			if len(aLocal) == 5 && string(aLocal) == "xmlns" {
+				uri, ok := decodeXMLAttrValue(val)
+				if !ok {
+					return nil, false, nil
+				}
+				s.ns = append(s.ns, fastXMLNSBinding{prefix: "", uri: uri})
+				continue
+			}
+			switch string(aLocal) {
+			case "BaseLoc":
+				baseLocRaw = val
+				hasBaseLoc = true
+			case "Link":
+				linkRaw = val
+				hasLink = true
+			case "Profile":
+				profileRaw = val
+				hasProfile = true
+			default:
+				if hasAmp {
+					if _, ok := decodeXMLAttrValue(val); !ok {
+						return nil, false, nil
+					}
+				}
+			}
+		}
+		space, bound := s.lookupNS(prefix)
+		if !bound {
+			return nil, false, nil
+		}
+		s.pos = p
+		local := depKnownLocalName(localBytes)
+		parent := ""
+		if len(stack) == 0 {
+			if root != "" {
+				return nil, false, nil
+			}
+			root = local
+			if root == "" {
+				root = string(localBytes)
+			}
+		} else {
+			owner := stack[len(stack)-1]
+			parent = owner.local
+			if classifyOFDNamespace(space) == ofdXMLUnknown && space != owner.space {
+				if rejectUnknown {
+					return nil, false, nil
+				}
+				if !selfEnd && !s.skipElement(fullName) {
+					return nil, false, nil
+				}
+				s.popNS(nsMark)
+				continue
+			}
+		}
+		if parent == "Extension" && local == "Data" {
+			if !selfEnd && !s.skipElement(fullName) {
+				return nil, false, nil
+			}
+			s.popNS(nsMark)
+			continue
+		}
+		if hasBaseLoc {
+			v, ok := decodeXMLAttrValue(baseLocRaw)
+			if !ok {
+				return nil, false, nil
+			}
+			if strings.TrimSpace(v) != "" {
+				if len(stack) == 0 && root == "Res" {
+					base = v
+				} else if kind := packageReference(root, parent, local, "BaseLoc"); kind != packageReferenceNone {
+					refs = append(refs, depFileRef{target: resolveResourcePath(name, base, v), kind: kind})
+				}
+			}
+		}
+		if hasLink {
+			v, ok := decodeXMLAttrValue(linkRaw)
+			if !ok {
+				return nil, false, nil
+			}
+			if strings.TrimSpace(v) != "" {
+				if kind := packageReference(root, parent, local, "Link"); kind != packageReferenceNone {
+					refs = append(refs, depFileRef{target: resolveResourcePath(name, base, v), kind: kind})
+				}
+			}
+		}
+		if hasProfile {
+			v, ok := decodeXMLAttrValue(profileRaw)
+			if !ok {
+				return nil, false, nil
+			}
+			if strings.TrimSpace(v) != "" {
+				if kind := packageReference(root, parent, local, "Profile"); kind != packageReferenceNone {
+					refs = append(refs, depFileRef{target: resolveResourcePath(name, base, v), kind: kind})
+				}
+			}
+		}
+		if selfEnd {
+			s.popNS(nsMark)
+			text.Reset()
+			continue
+		}
+		capture := len(stack) >= 1 && packageReference(root, parent, local, "") != packageReferenceNone
+		stack = append(stack, depElemFrame{fullName: fullName, local: local, space: space, nsMark: nsMark, capture: capture})
+		text.Reset()
+	}
+}
+
 // documentFiles 汇总指定文档及版本依赖，共享结构只解析一次，不读取附件等原始数据
 // 入参: ctx 取消上下文, indexes 文档索引，为空时不扫描任何文档
 // 返回: map[string]bool 包内文件路径, error 读取或取消错误
@@ -176,12 +670,13 @@ func (r *Reader) documentDependenciesScoped(ctx context.Context, filterSharedSig
 			queue = append(queue, name)
 		}
 	}
-	data, err := r.readFileViewContext(ctx, "OFD.xml")
+	data, releaseOFD, err := r.readFileViewPooledContext(ctx, "OFD.xml")
 	if err != nil {
 		return nil, nil, err
 	}
 	root, err := parseEditorXMLContext(ctx, data)
 	if err != nil {
+		releaseOFD()
 		return nil, nil, err
 	}
 	sigListOwners := make(map[string][]int)
@@ -227,12 +722,14 @@ func (r *Reader) documentDependenciesScoped(ctx context.Context, filterSharedSig
 		}
 		if selected[index] {
 			if err := collect(body, index); err != nil {
+				releaseOFD()
 				return nil, nil, err
 			}
 			delete(selected, index)
 		}
 		index++
 	}
+	releaseOFD()
 	if len(selected) != 0 {
 		return nil, nil, fmt.Errorf("document body not found")
 	}
@@ -267,12 +764,14 @@ func (r *Reader) documentDependenciesScoped(ctx context.Context, filterSharedSig
 // 入参: ctx 取消上下文, listPath 规范化签名列表路径, owners 引用该列表的文档索引列表, add 接收引用路径及类别
 // 返回: bool 是否已完成作用域筛选, error 读取或取消错误
 func (r *Reader) addScopedSignatureListDependencies(ctx context.Context, listPath string, owners []int, add func(string, int)) (bool, error) {
-	data, err := r.readFileViewContext(ctx, listPath)
+	data, release, err := r.readFileViewPooledContext(ctx, listPath)
 	if err != nil {
 		return false, err
 	}
 	var list Signatures
-	if err := xml.Unmarshal(data, &list); err != nil {
+	unmarshalErr := xml.Unmarshal(data, &list)
+	release()
+	if unmarshalErr != nil {
 		return false, nil
 	}
 	if len(list.List) == 0 {
@@ -283,6 +782,7 @@ func (r *Reader) addScopedSignatureListDependencies(ctx context.Context, listPat
 		view := r.deriveView(nil, docIdx, nil)
 		view.fileIndex, view.fileNames, view.ofd = r.fileIndex, r.fileNames, r.ofd
 		keys, scoped, err := view.currentDocumentSignatureKeys(ctx, listPath, list)
+		view.releaseZipScratch()
 		if err != nil {
 			return false, err
 		}
@@ -313,6 +813,23 @@ func (r *Reader) documentFileReferences(ctx context.Context, name string, reject
 // 入参: ctx 取消上下文, name 文件路径, rejectUnknown 是否拒绝未知扩展, add 接收依赖, record 接收引用位置，可为nil, inspect 检查节点，可为nil
 // 返回: error 读取、结构或取消错误
 func (r *Reader) scanDocumentFileReferences(ctx context.Context, name string, rejectUnknown bool, add func(string, int), record func(*editorXML, string, string), inspect func(xml.StartElement) error) error {
+	if record == nil && inspect == nil {
+		data, release, err := r.readFileViewPooledContext(ctx, name)
+		if err != nil {
+			return err
+		}
+		refs, handled, fastErr := scanDocumentFileReferencesFast(ctx, data, name, rejectUnknown)
+		release()
+		if fastErr != nil {
+			return fastErr
+		}
+		if handled {
+			for _, ref := range refs {
+				add(ref.target, ref.kind)
+			}
+			return nil
+		}
+	}
 	input, err := r.openFile(name)
 	if err != nil {
 		return err

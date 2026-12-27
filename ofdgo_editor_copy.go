@@ -189,6 +189,22 @@ func cloneEditorData[T any](value T) T {
 		return any(copyEditorPageContent(source)).(T)
 	case Layer:
 		return any(copyEditorLayer(source)).(T)
+	case DrawParam:
+		return any(copyEditorDrawParam(source)).(T)
+	case *DrawParam:
+		return any(copyEditorDrawParamPtr(source)).(T)
+	case *FillColor:
+		return any(copyEditorFillColor(source)).(T)
+	case *StrokeColor:
+		return any(copyEditorStrokeColor(source)).(T)
+	case *Clips:
+		return any(copyEditorClips(source)).(T)
+	case []Action:
+		return any(copyEditorActions(source)).(T)
+	case *ImageBorder:
+		return any(copyEditorImageBorder(source)).(T)
+	case []Annotation:
+		return any(copyEditorAnnotations(source)).(T)
 	}
 	source := reflect.ValueOf(value)
 	if !source.IsValid() {
@@ -308,22 +324,126 @@ func editorCloneFields(kind reflect.Type) []int {
 // 返回: GraphicObject 独立副本
 func copyEditorGraphicObject(value GraphicObject) GraphicObject {
 	value.pageBlocks = slices.Clone(value.pageBlocks)
+	if value.state != nil {
+		copied := *value.state
+		value.state = &copied
+	}
 	switch value.Type {
 	case "TextObject", "Text":
-		value.TextObject = copyEditorTextObject(value.TextObject)
+		if value.TextObject != nil {
+			copied := copyEditorTextObject(*value.TextObject)
+			value.TextObject = &copied
+		}
 	case "PathObject", "Path":
-		value.PathObject = copyEditorPathObject(value.PathObject)
+		if value.PathObject != nil {
+			copied := copyEditorPathObject(*value.PathObject)
+			value.PathObject = &copied
+		}
 	case "ImageObject":
-		value.ImageObject = copyEditorImageObject(value.ImageObject)
+		if value.ImageObject != nil {
+			copied := copyEditorImageObject(*value.ImageObject)
+			value.ImageObject = &copied
+		}
 	case "CompositeObject":
-		value.CompositeObject = copyEditorCompositeObject(value.CompositeObject)
+		if value.CompositeObject != nil {
+			copied := copyEditorCompositeObject(*value.CompositeObject)
+			value.CompositeObject = &copied
+		}
 	default:
-		value.TextObject = copyEditorTextObject(value.TextObject)
-		value.PathObject = copyEditorPathObject(value.PathObject)
-		value.ImageObject = copyEditorImageObject(value.ImageObject)
-		value.CompositeObject = copyEditorCompositeObject(value.CompositeObject)
+		if value.TextObject != nil {
+			copied := copyEditorTextObject(*value.TextObject)
+			value.TextObject = &copied
+		}
+		if value.PathObject != nil {
+			copied := copyEditorPathObject(*value.PathObject)
+			value.PathObject = &copied
+		}
+		if value.ImageObject != nil {
+			copied := copyEditorImageObject(*value.ImageObject)
+			value.ImageObject = &copied
+		}
+		if value.CompositeObject != nil {
+			copied := copyEditorCompositeObject(*value.CompositeObject)
+			value.CompositeObject = &copied
+		}
 	}
 	return value
+}
+
+// copyEditorGraphicObjectsBatch 按对象种类一次性块分配克隆图形对象切片，消除逐对象小堆分配
+// 入参: ctx 可选取消Context, src 原图形对象切片
+// 返回: []GraphicObject 独立副本切片, error 取消错误
+func copyEditorGraphicObjectsBatch(ctx context.Context, src []GraphicObject) ([]GraphicObject, error) {
+	if len(src) == 0 {
+		return nil, nil
+	}
+	var nText, nPath, nImage, nComposite int
+	for i := range src {
+		if src[i].TextObject != nil {
+			nText++
+		}
+		if src[i].PathObject != nil {
+			nPath++
+		}
+		if src[i].ImageObject != nil {
+			nImage++
+		}
+		if src[i].CompositeObject != nil {
+			nComposite++
+		}
+	}
+	var texts []TextObject
+	var paths []PathObject
+	var images []ImageObject
+	var composites []CompositeObject
+	if nText != 0 {
+		texts = make([]TextObject, nText)
+	}
+	if nPath != 0 {
+		paths = make([]PathObject, nPath)
+	}
+	if nImage != 0 {
+		images = make([]ImageObject, nImage)
+	}
+	if nComposite != 0 {
+		composites = make([]CompositeObject, nComposite)
+	}
+	var ti, pi, ii, ci int
+	out := make([]GraphicObject, len(src))
+	for i, obj := range src {
+		if ctx != nil && i&255 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		obj.pageBlocks = slices.Clone(obj.pageBlocks)
+		if obj.state != nil {
+			copied := *obj.state
+			obj.state = &copied
+		}
+		if obj.TextObject != nil {
+			texts[ti] = copyEditorTextObject(*obj.TextObject)
+			obj.TextObject = &texts[ti]
+			ti++
+		}
+		if obj.PathObject != nil {
+			paths[pi] = copyEditorPathObject(*obj.PathObject)
+			obj.PathObject = &paths[pi]
+			pi++
+		}
+		if obj.ImageObject != nil {
+			images[ii] = copyEditorImageObject(*obj.ImageObject)
+			obj.ImageObject = &images[ii]
+			ii++
+		}
+		if obj.CompositeObject != nil {
+			composites[ci] = copyEditorCompositeObject(*obj.CompositeObject)
+			obj.CompositeObject = &composites[ci]
+			ci++
+		}
+		out[i] = obj
+	}
+	return out, nil
 }
 
 // copyEditorTextObject 复制TextObject的可变字段，保留内部只读状态
@@ -350,12 +470,12 @@ func copyEditorTextObject(value TextObject) TextObject {
 		copied := *value.Stroke
 		value.Stroke = &copied
 	}
-	value.StrokeColor = cloneEditorData(value.StrokeColor)
-	value.FillColor = cloneEditorData(value.FillColor)
+	value.StrokeColor = copyEditorStrokeColor(value.StrokeColor)
+	value.FillColor = copyEditorFillColor(value.FillColor)
 	value.CGTransform = slices.Clone(value.CGTransform)
 	value.TextCode = slices.Clone(value.TextCode)
-	value.Clips = cloneEditorData(value.Clips)
-	value.Actions = cloneEditorData(value.Actions)
+	value.Clips = copyEditorClips(value.Clips)
+	value.Actions = copyEditorActions(value.Actions)
 	return value
 }
 
@@ -383,10 +503,10 @@ func copyEditorPathObject(value PathObject) PathObject {
 		copied := *value.Fill
 		value.Fill = &copied
 	}
-	value.StrokeColor = cloneEditorData(value.StrokeColor)
-	value.FillColor = cloneEditorData(value.FillColor)
-	value.Clips = cloneEditorData(value.Clips)
-	value.Actions = cloneEditorData(value.Actions)
+	value.StrokeColor = copyEditorStrokeColor(value.StrokeColor)
+	value.FillColor = copyEditorFillColor(value.FillColor)
+	value.Clips = copyEditorClips(value.Clips)
+	value.Actions = copyEditorActions(value.Actions)
 	return value
 }
 
@@ -406,9 +526,9 @@ func copyEditorImageObject(value ImageObject) ImageObject {
 		copied := *value.Visible
 		value.Visible = &copied
 	}
-	value.Border = cloneEditorData(value.Border)
-	value.Clips = cloneEditorData(value.Clips)
-	value.Actions = cloneEditorData(value.Actions)
+	value.Border = copyEditorImageBorder(value.Border)
+	value.Clips = copyEditorClips(value.Clips)
+	value.Actions = copyEditorActions(value.Actions)
 	return value
 }
 
@@ -428,9 +548,349 @@ func copyEditorCompositeObject(value CompositeObject) CompositeObject {
 		copied := *value.Visible
 		value.Visible = &copied
 	}
-	value.Clips = cloneEditorData(value.Clips)
-	value.Actions = cloneEditorData(value.Actions)
+	value.Clips = copyEditorClips(value.Clips)
+	value.Actions = copyEditorActions(value.Actions)
 	return value
+}
+
+// copyEditorDrawParam 零反射深拷贝DrawParam及其嵌套颜色与虚线偏移指针
+// 入参: value 原绘制参数
+// 返回: DrawParam 独立副本
+func copyEditorDrawParam(value DrawParam) DrawParam {
+	if value.DashOffset != nil {
+		copied := *value.DashOffset
+		value.DashOffset = &copied
+	}
+	value.FillColor = copyEditorFillColor(value.FillColor)
+	value.StrokeColor = copyEditorStrokeColor(value.StrokeColor)
+	return value
+}
+
+// copyEditorDrawParamPtr 零反射深拷贝DrawParam指针
+// 入参: dp 原绘制参数指针
+// 返回: *DrawParam 独立副本，nil返回nil
+func copyEditorDrawParamPtr(dp *DrawParam) *DrawParam {
+	if dp == nil {
+		return nil
+	}
+	copied := copyEditorDrawParam(*dp)
+	return &copied
+}
+
+// copyEditorShdColor 零反射深拷贝ShdColor
+// 入参: c 原色标颜色
+// 返回: ShdColor 独立副本
+func copyEditorShdColor(c ShdColor) ShdColor {
+	if c.Index != nil {
+		v := *c.Index
+		c.Index = &v
+	}
+	if c.Alpha != nil {
+		v := *c.Alpha
+		c.Alpha = &v
+	}
+	return c
+}
+
+// copyEditorFillColor 零反射深拷贝FillColor，复杂网格按需回退
+// 入参: fc 原填充色指针
+// 返回: *FillColor 独立副本，nil返回nil
+func copyEditorFillColor(fc *FillColor) *FillColor {
+	if fc == nil {
+		return nil
+	}
+	copied := *fc
+	if copied.Index != nil {
+		v := *copied.Index
+		copied.Index = &v
+	}
+	if copied.Alpha != nil {
+		v := *copied.Alpha
+		copied.Alpha = &v
+	}
+	if copied.AxialShd != nil {
+		ax := *copied.AxialShd
+		if len(ax.Segment) > 0 {
+			ax.Segment = slices.Clone(ax.Segment)
+			for i := range ax.Segment {
+				ax.Segment[i].Color = copyEditorShdColor(ax.Segment[i].Color)
+			}
+		}
+		copied.AxialShd = &ax
+	}
+	if copied.RadialShd != nil {
+		rd := *copied.RadialShd
+		if len(rd.Segment) > 0 {
+			rd.Segment = slices.Clone(rd.Segment)
+			for i := range rd.Segment {
+				rd.Segment[i].Color = copyEditorShdColor(rd.Segment[i].Color)
+			}
+		}
+		copied.RadialShd = &rd
+	}
+	if copied.Pattern != nil {
+		pat := *copied.Pattern
+		pat.CellContent = copyEditorPatternContent(pat.CellContent)
+		copied.Pattern = &pat
+	}
+	if copied.GouraudShd != nil {
+		copied.GouraudShd = cloneEditorValue(reflect.ValueOf(copied.GouraudShd)).Interface().(*GouraudShd)
+	}
+	if copied.LaGouraudShd != nil {
+		copied.LaGouraudShd = cloneEditorValue(reflect.ValueOf(copied.LaGouraudShd)).Interface().(*LaGouraudShd)
+	}
+	return &copied
+}
+
+// copyEditorStrokeColor 零反射深拷贝StrokeColor指针
+// 入参: sc 原描边色指针
+// 返回: *StrokeColor 独立副本，nil返回nil
+func copyEditorStrokeColor(sc *StrokeColor) *StrokeColor {
+	if sc == nil {
+		return nil
+	}
+	return (*StrokeColor)(copyEditorFillColor((*FillColor)(sc)))
+}
+
+// copyEditorImageBorder 零反射深拷贝ImageBorder指针
+// 入参: b 原图像边框指针
+// 返回: *ImageBorder 独立副本，nil返回nil
+func copyEditorImageBorder(b *ImageBorder) *ImageBorder {
+	if b == nil {
+		return nil
+	}
+	copied := *b
+	if copied.LineWidth != nil {
+		v := *copied.LineWidth
+		copied.LineWidth = &v
+	}
+	copied.BorderColor = copyEditorStrokeColor(copied.BorderColor)
+	return &copied
+}
+
+// copyEditorClips 零反射深拷贝Clips指针
+// 入参: c 原裁剪集合指针
+// 返回: *Clips 独立副本，nil返回nil
+func copyEditorClips(c *Clips) *Clips {
+	if c == nil {
+		return nil
+	}
+	copied := *c
+	if copied.TransFlag != nil {
+		v := *copied.TransFlag
+		copied.TransFlag = &v
+	}
+	if copied.Clip != nil {
+		copied.Clip = make([]Clip, len(c.Clip))
+		for i, cl := range c.Clip {
+			if cl.Area != nil {
+				areas := make([]ClipArea, len(cl.Area))
+				for j, area := range cl.Area {
+					if area.Path != nil {
+						paths := make([]PathObject, len(area.Path))
+						for k, p := range area.Path {
+							paths[k] = copyEditorPathObject(p)
+						}
+						area.Path = paths
+					}
+					if area.Text != nil {
+						texts := make([]TextObject, len(area.Text))
+						for k, t := range area.Text {
+							texts[k] = copyEditorTextObject(t)
+						}
+						area.Text = texts
+					}
+					areas[j] = area
+				}
+				cl.Area = areas
+			}
+			copied.Clip[i] = cl
+		}
+	}
+	return &copied
+}
+
+// copyEditorActions 零反射深拷贝Action切片
+// 入参: actions 原动作切片
+// 返回: []Action 独立副本
+func copyEditorActions(actions []Action) []Action {
+	if actions == nil {
+		return nil
+	}
+	out := make([]Action, len(actions))
+	for i, a := range actions {
+		if a.Region != nil {
+			reg := Region{}
+			if a.Region.Area != nil {
+				reg.Area = make([]RegionArea, len(a.Region.Area))
+				for j, area := range a.Region.Area {
+					reg.Area[j] = RegionArea{Start: area.Start, Command: slices.Clone(area.Command)}
+				}
+			}
+			a.Region = &reg
+		}
+		if a.Goto != nil {
+			g := Goto{}
+			if a.Goto.Dest != nil {
+				d := *a.Goto.Dest
+				if d.Left != nil {
+					v := *d.Left
+					d.Left = &v
+				}
+				if d.Right != nil {
+					v := *d.Right
+					d.Right = &v
+				}
+				if d.Top != nil {
+					v := *d.Top
+					d.Top = &v
+				}
+				if d.Bottom != nil {
+					v := *d.Bottom
+					d.Bottom = &v
+				}
+				if d.Zoom != nil {
+					v := *d.Zoom
+					d.Zoom = &v
+				}
+				g.Dest = &d
+			}
+			if a.Goto.Bookmark != nil {
+				bm := *a.Goto.Bookmark
+				g.Bookmark = &bm
+			}
+			a.Goto = &g
+		}
+		if a.URI != nil {
+			u := *a.URI
+			a.URI = &u
+		}
+		if a.GotoA != nil {
+			ga := *a.GotoA
+			if ga.NewWindow != nil {
+				v := *ga.NewWindow
+				ga.NewWindow = &v
+			}
+			a.GotoA = &ga
+		}
+		if a.Sound != nil {
+			s := *a.Sound
+			if s.Volume != nil {
+				v := *s.Volume
+				s.Volume = &v
+			}
+			a.Sound = &s
+		}
+		if a.Movie != nil {
+			m := *a.Movie
+			a.Movie = &m
+		}
+		out[i] = a
+	}
+	return out
+}
+
+// copyEditorPatternContent 零反射深拷贝PatternContent
+// 入参: pc 原图案单元内容
+// 返回: PatternContent 独立副本
+func copyEditorPatternContent(pc PatternContent) PatternContent {
+	if len(pc.Objects) != 0 {
+		pc.Objects, _ = copyEditorGraphicObjectsBatch(nil, pc.Objects)
+	}
+	if pc.TextObject != nil {
+		out := make([]TextObject, len(pc.TextObject))
+		for i, v := range pc.TextObject {
+			out[i] = copyEditorTextObject(v)
+		}
+		pc.TextObject = out
+	}
+	if pc.PathObject != nil {
+		out := make([]PathObject, len(pc.PathObject))
+		for i, v := range pc.PathObject {
+			out[i] = copyEditorPathObject(v)
+		}
+		pc.PathObject = out
+	}
+	if pc.ImageObject != nil {
+		out := make([]ImageObject, len(pc.ImageObject))
+		for i, v := range pc.ImageObject {
+			out[i] = copyEditorImageObject(v)
+		}
+		pc.ImageObject = out
+	}
+	if pc.CompositeObject != nil {
+		out := make([]CompositeObject, len(pc.CompositeObject))
+		for i, v := range pc.CompositeObject {
+			out[i] = copyEditorCompositeObject(v)
+		}
+		pc.CompositeObject = out
+	}
+	if pc.PageBlock != nil {
+		pc.PageBlock = copyEditorPageBlocks(pc.PageBlock)
+	}
+	return pc
+}
+
+// copyEditorAnnotations 零反射深拷贝页面批注切片
+// 入参: items 原批注切片
+// 返回: []Annotation 独立副本
+func copyEditorAnnotations(items []Annotation) []Annotation {
+	if items == nil {
+		return nil
+	}
+	out := make([]Annotation, len(items))
+	for i, a := range items {
+		if a.Visible != nil {
+			v := *a.Visible
+			a.Visible = &v
+		}
+		if a.Print != nil {
+			v := *a.Print
+			a.Print = &v
+		}
+		if a.ReadOnly != nil {
+			v := *a.ReadOnly
+			a.ReadOnly = &v
+		}
+		if a.Parameters != nil {
+			p := &AnnotationParameters{Parameter: slices.Clone(a.Parameters.Parameter)}
+			a.Parameters = p
+		}
+		if a.Appearance != nil {
+			ap := *a.Appearance
+			pc := copyEditorPatternContent(PatternContent{
+				Objects:         ap.Objects,
+				TextObject:      ap.TextObject,
+				PathObject:      ap.PathObject,
+				ImageObject:     ap.ImageObject,
+				CompositeObject: ap.CompositeObject,
+				PageBlock:       ap.PageBlock,
+			})
+			ap.Objects = pc.Objects
+			ap.TextObject = pc.TextObject
+			ap.PathObject = pc.PathObject
+			ap.ImageObject = pc.ImageObject
+			ap.CompositeObject = pc.CompositeObject
+			ap.PageBlock = pc.PageBlock
+			a.Appearance = &ap
+		}
+		out[i] = a
+	}
+	return out
+}
+
+// cloneStringSliceMap 零反射深拷贝map[string][]string
+// 入参: values 原映射
+// 返回: map[string][]string 独立副本
+func cloneStringSliceMap(values map[string][]string) map[string][]string {
+	if values == nil {
+		return nil
+	}
+	out := make(map[string][]string, len(values))
+	for k, v := range values {
+		out[k] = slices.Clone(v)
+	}
+	return out
 }
 
 // copyEditorCompositeGraphicUnit 复制CompositeGraphicUnit的可变字段，保留内部只读状态
@@ -439,10 +899,7 @@ func copyEditorCompositeObject(value CompositeObject) CompositeObject {
 func copyEditorCompositeGraphicUnit(value CompositeGraphicUnit) CompositeGraphicUnit {
 	hasTyped := len(value.TextObject)+len(value.PathObject)+len(value.ImageObject)+len(value.CompositeObject) != 0
 	if len(value.Objects) != 0 {
-		value.Objects = slices.Clone(value.Objects)
-		for i := range value.Objects {
-			value.Objects[i] = copyEditorGraphicObject(value.Objects[i])
-		}
+		value.Objects, _ = copyEditorGraphicObjectsBatch(nil, value.Objects)
 		if hasTyped {
 			fillTypedObjects(value.Objects, &value.TextObject, &value.PathObject, &value.ImageObject, &value.CompositeObject)
 		} else {
@@ -495,10 +952,7 @@ func copyEditorPageBlocks(blocks []PageBlock) []PageBlock {
 	out := slices.Clone(blocks)
 	for i := range out {
 		if len(out[i].Objects) != 0 {
-			out[i].Objects = slices.Clone(out[i].Objects)
-			for j := range out[i].Objects {
-				out[i].Objects[j] = copyEditorGraphicObject(out[i].Objects[j])
-			}
+			out[i].Objects, _ = copyEditorGraphicObjectsBatch(nil, out[i].Objects)
 		}
 		if len(out[i].TextObject) != 0 {
 			out[i].TextObject = slices.Clone(out[i].TextObject)
@@ -536,10 +990,7 @@ func copyEditorLayer(value Layer) Layer {
 	value.PageBlock = copyEditorPageBlocks(value.PageBlock)
 	hasTyped := len(value.TextObject)+len(value.PathObject)+len(value.ImageObject)+len(value.CompositeObject) != 0
 	if len(value.Objects) != 0 {
-		value.Objects = slices.Clone(value.Objects)
-		for i := range value.Objects {
-			value.Objects[i] = copyEditorGraphicObject(value.Objects[i])
-		}
+		value.Objects, _ = copyEditorGraphicObjectsBatch(nil, value.Objects)
 		if hasTyped {
 			fillTypedObjects(value.Objects, &value.TextObject, &value.PathObject, &value.ImageObject, &value.CompositeObject)
 		} else {
@@ -602,13 +1053,21 @@ func fillTypedObjects(objects []GraphicObject, texts *[]TextObject, paths *[]Pat
 	for i := range objects {
 		switch objects[i].Type {
 		case "TextObject", "Text":
-			textSlice = append(textSlice, objects[i].TextObject)
+			if objects[i].TextObject != nil {
+				textSlice = append(textSlice, *objects[i].TextObject)
+			}
 		case "PathObject", "Path":
-			pathSlice = append(pathSlice, objects[i].PathObject)
+			if objects[i].PathObject != nil {
+				pathSlice = append(pathSlice, *objects[i].PathObject)
+			}
 		case "ImageObject":
-			imageSlice = append(imageSlice, objects[i].ImageObject)
+			if objects[i].ImageObject != nil {
+				imageSlice = append(imageSlice, *objects[i].ImageObject)
+			}
 		case "CompositeObject":
-			compositeSlice = append(compositeSlice, objects[i].CompositeObject)
+			if objects[i].CompositeObject != nil {
+				compositeSlice = append(compositeSlice, *objects[i].CompositeObject)
+			}
 		}
 	}
 	*texts, *paths, *images, *composites = textSlice, pathSlice, imageSlice, compositeSlice
@@ -631,16 +1090,11 @@ func clonePageContentWithTyped(ctx context.Context, value PageContent) (PageCont
 			if err := ctx.Err(); err != nil {
 				return PageContent{}, err
 			}
-			layer := Layer{ID: srcLayer.ID, Type: srcLayer.Type, DrawParam: srcLayer.DrawParam}
+			layer := Layer{ID: srcLayer.ID, Type: srcLayer.Type, DrawParam: srcLayer.DrawParam, PageBlock: copyEditorPageBlocks(srcLayer.PageBlock)}
 			if len(srcLayer.Objects) != 0 {
-				objects := make([]GraphicObject, len(srcLayer.Objects))
-				for j, object := range srcLayer.Objects {
-					if j&255 == 0 {
-						if err := ctx.Err(); err != nil {
-							return PageContent{}, err
-						}
-					}
-					objects[j] = copyEditorGraphicObject(object)
+				objects, err := copyEditorGraphicObjectsBatch(ctx, srcLayer.Objects)
+				if err != nil {
+					return PageContent{}, err
 				}
 				layer.Objects = objects
 				fillTypedObjects(layer.Objects, &layer.TextObject, &layer.PathObject, &layer.ImageObject, &layer.CompositeObject)
@@ -659,25 +1113,34 @@ func clonePageContentWithTyped(ctx context.Context, value PageContent) (PageCont
 // copyStrokeFlags 在XML反序列化后保留图元显式零值描边与字形属性标志
 // 入参: dst 目标图元指针, src 来源图元
 func copyStrokeFlags(dst *GraphicObject, src GraphicObject) {
-	dst.TextObject.LineWidthSet = src.TextObject.LineWidthSet
-	dst.TextObject.MiterLimitSet = src.TextObject.MiterLimitSet
-	dst.TextObject.WeightSet = src.TextObject.WeightSet
-	dst.TextObject.ItalicSet = src.TextObject.ItalicSet
-	dst.TextObject.DashPatternSet = src.TextObject.DashPatternSet
-	dst.PathObject.LineWidthSet = src.PathObject.LineWidthSet
-	dst.PathObject.MiterLimitSet = src.PathObject.MiterLimitSet
-	dst.PathObject.DashPatternSet = src.PathObject.DashPatternSet
-	dst.ImageObject.LineWidthSet = src.ImageObject.LineWidthSet
-	dst.ImageObject.MiterLimitSet = src.ImageObject.MiterLimitSet
-	dst.ImageObject.DashPatternSet = src.ImageObject.DashPatternSet
+	if dst.TextObject != nil && src.TextObject != nil {
+		dst.TextObject.LineWidthSet = src.TextObject.LineWidthSet
+		dst.TextObject.MiterLimitSet = src.TextObject.MiterLimitSet
+		dst.TextObject.WeightSet = src.TextObject.WeightSet
+		dst.TextObject.ItalicSet = src.TextObject.ItalicSet
+		dst.TextObject.DashPatternSet = src.TextObject.DashPatternSet
+	}
+	if dst.PathObject != nil && src.PathObject != nil {
+		dst.PathObject.LineWidthSet = src.PathObject.LineWidthSet
+		dst.PathObject.MiterLimitSet = src.PathObject.MiterLimitSet
+		dst.PathObject.DashPatternSet = src.PathObject.DashPatternSet
+	}
+	if dst.ImageObject != nil && src.ImageObject != nil {
+		dst.ImageObject.LineWidthSet = src.ImageObject.LineWidthSet
+		dst.ImageObject.MiterLimitSet = src.ImageObject.MiterLimitSet
+		dst.ImageObject.DashPatternSet = src.ImageObject.DashPatternSet
+	}
 }
 
-// copiedObjectStyle 保留复杂路径的原始颜色引用，普通对象沿用有效样式快照
+// copiedObjectStyle 保留复杂路径与文字的原始颜色引用，普通对象沿用有效样式快照
 // 入参: object 原对象, layer 图层绘制参数
 // 返回: GraphicObject 复制快照, error 错误信息
 func (e *Editor) copiedObjectStyle(object GraphicObject, layer string) (GraphicObject, error) {
 	result, err := e.resolveEditorStyle(object, layer)
-	if err != nil && object.Type == "PathObject" && editReason(err) == EditUnsupportedColor {
+	if err != nil && editReason(err) == EditUnsupportedColor {
+		if result.Type != "" {
+			return result, nil
+		}
 		return cloneEditorData(object), nil
 	}
 	return result, err
@@ -723,7 +1186,7 @@ func (e *Editor) copyObjectOrigin(before, after GraphicObject, maximum *uint64) 
 					return fmt.Errorf("duplicate object ID %q", id)
 				}
 				if *maximum >= maxUnitID {
-					return fmt.Errorf("ofdgo: MaxUnitID exceeds uint32 range")
+					return fmt.Errorf("MaxUnitID exceeds uint32 range")
 				}
 				*maximum += 1
 				ids[id] = formatUnitID(*maximum)
@@ -764,21 +1227,29 @@ func (e *Editor) copyObjectOrigin(before, after GraphicObject, maximum *uint64) 
 	var target any
 	switch result.Type {
 	case "TextObject":
-		target = &result.TextObject
+		result.TextObject = new(TextObject)
+		target = result.TextObject
 	case "PathObject":
-		target = &result.PathObject
+		result.PathObject = new(PathObject)
+		target = result.PathObject
 	case "ImageObject":
-		target = &result.ImageObject
+		result.ImageObject = new(ImageObject)
+		target = result.ImageObject
 	case "CompositeObject":
-		target = &result.CompositeObject
+		result.CompositeObject = new(CompositeObject)
+		target = result.CompositeObject
 	}
 	if err := xml.Unmarshal(data, target); err != nil {
 		return GraphicObject{}, nil, err
 	}
-	result.TextObject.layout = after.TextObject.layout
+	if result.Type == "TextObject" && after.Type == "TextObject" {
+		result.TextObject.layout = after.TextObject.layout
+	}
 	copyStrokeFlags(&result, after)
-	result.state = after.state
-	result.CompositeObject.states = remapCompositeStates(after.CompositeObject.states, ids)
+	result.setCompositeState(after.compositeState())
+	if result.Type == "CompositeObject" && after.Type == "CompositeObject" {
+		result.CompositeObject.states = remapCompositeStates(after.CompositeObject.states, ids)
+	}
 	root.parent = origin.node.parent
 	return result, &editorObjectOrigin{page: origin.page, data: data, node: root, object: result}, nil
 }
@@ -967,6 +1438,7 @@ func (e *Editor) promoteScopedResource(id, kind string, srcScope, dstScope []*pa
 			res = editorResource{font: &f}
 		}
 		e.resources = append(e.resources, res)
+		e.markFontChange(newID, false)
 	case "MultiMedias":
 		mmRoot, parseErr := parseEditorXML(standalone)
 		if parseErr != nil {
@@ -1300,21 +1772,29 @@ func (e *Editor) remapCopiedObject(object GraphicObject, origin *editorObjectOri
 	var target any
 	switch result.Type {
 	case "TextObject":
-		target = &result.TextObject
+		result.TextObject = new(TextObject)
+		target = result.TextObject
 	case "PathObject":
-		target = &result.PathObject
+		result.PathObject = new(PathObject)
+		target = result.PathObject
 	case "ImageObject":
-		target = &result.ImageObject
+		result.ImageObject = new(ImageObject)
+		target = result.ImageObject
 	case "CompositeObject":
-		target = &result.CompositeObject
+		result.CompositeObject = new(CompositeObject)
+		target = result.CompositeObject
 	}
 	if err := xml.Unmarshal(remapped, target); err != nil {
 		return GraphicObject{}, nil, err
 	}
-	result.TextObject.layout = object.TextObject.layout
+	if result.Type == "TextObject" && object.Type == "TextObject" {
+		result.TextObject.layout = object.TextObject.layout
+	}
 	copyStrokeFlags(&result, object)
-	result.state = object.state
-	result.CompositeObject.states = object.CompositeObject.states
+	result.setCompositeState(object.compositeState())
+	if result.Type == "CompositeObject" && object.Type == "CompositeObject" {
+		result.CompositeObject.states = object.CompositeObject.states
+	}
 	if origin == nil {
 		return result, nil, nil
 	}

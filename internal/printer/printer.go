@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !js || !wasm
+//go:build !wasm
 
 package printer
 
@@ -24,6 +24,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -35,28 +36,35 @@ import (
 
 // 虚拟打印服务默认监听地址、名称、端点路径、运行模式与协议头上限
 const (
-	DefaultListenAddr = "127.0.0.1:8631"
-	DefaultName       = "OFDGo Virtual Printer"
-	IPPPath           = "/ipp/print"
-	ModeStandalone    = "standalone"
-	ModeDesktop       = "desktop"
-	headerPrinterMode = "X-OFDGo-Printer"
-	maxRetainedJobs   = 64
-	maxIPPHeaderBytes = 1 << 20
+	DefaultListenAddr      = "127.0.0.1:8631"
+	DefaultName            = "OFDGo Virtual Printer"
+	IPPPath                = "/ipp/print"
+	ModeStandalone         = "standalone"
+	ModeDesktop            = "desktop"
+	headerPrinterMode      = "X-OFDGo-Printer"
+	maxRetainedJobs        = 64
+	maxPendingJobs         = 16
+	defaultConvertQueueCap = maxPendingJobs * 2
+	staleJobAgeSec         = 600
+	maxIPPHeaderBytes      = 1 << 20
+	spoolCopyBufSize       = 32 << 10
+	maxSaveNameAttempts    = 10000
 )
 
 // Options 配置纯Go无依赖IPP 2.0虚拟打印服务参数
 type Options struct {
-	ListenAddr string
-	Name       string
-	Mode       string
-	Runtime    *ofdgo.Runtime
-	OnPrepare  func(context.Context, Job) (func(context.Context, Output) error, error)
-	OnOutput   func(context.Context, Output) error
-	OnError    func(error)
+	ListenAddr     string
+	Name           string
+	Mode           string
+	Runtime        *ofdgo.Runtime
+	ConvertWorkers int
+	MaxSpoolBytes  int64
+	OnPrepare      func(context.Context, Job) (func(context.Context, Output) error, error)
+	OnOutput       func(context.Context, Output) error
+	OnError        func(error)
 }
 
-// Job 保存已开始接收的虚拟打印作业基本信息
+// Job 保存已通过格式校验待处理的虚拟打印作业基本信息
 type Job struct {
 	ID     int32
 	Name   string
@@ -72,10 +80,8 @@ type Output struct {
 	Pages   int
 }
 
-// jobPrepare 管理单个打印作业并行目标准备与转换取消的同步状态
+// jobPrepare 管理单个打印作业目标准备完成的同步状态
 type jobPrepare struct {
-	ctx     context.Context
-	cancel  context.CancelFunc
 	done    chan struct{}
 	deliver func(context.Context, Output) error
 	err     error
@@ -83,24 +89,30 @@ type jobPrepare struct {
 
 // jobState 保存单个IPP作业的生命周期状态与临时文件信息
 type jobState struct {
-	id         int32
-	name       string
-	user       string
-	format     string
-	state      int32
-	createdAt  int32
-	completed  int32
-	sourcePath string
-	bytesCount int64
-	prepare    *jobPrepare
+	id           int32
+	name         string
+	user         string
+	format       string
+	state        int32
+	createdAt    int32
+	processingAt int32
+	completed    int32
+	pages        int
+	sourcePath   string
+	bytesCount   int64
+	receiving    bool
+	ctx          context.Context
+	cancel       context.CancelCauseFunc
+	prepare      *jobPrepare
 }
 
-// queuedJob 表示等待后台转换并交付的已完成接收作业
+// queuedJob 表示等待后台转换池转换并异步交付的打印作业
 type queuedJob struct {
 	id         int32
 	name       string
 	format     string
 	sourcePath string
+	ctx        context.Context
 	prepare    *jobPrepare
 }
 
@@ -116,6 +128,7 @@ type Server struct {
 	cancel    context.CancelFunc
 	queue     chan queuedJob
 	wg        sync.WaitGroup
+	reqWG     sync.WaitGroup
 	mu        sync.Mutex
 	nextJobID int32
 	jobs      map[int32]*jobState
@@ -335,6 +348,13 @@ func Start(parent context.Context, options Options) (*Server, error) {
 		_ = listener.Close()
 		return nil, err
 	}
+	workers := options.ConvertWorkers
+	if workers <= 0 {
+		workers = min(max(runtime.GOMAXPROCS(0), 2), 4)
+	}
+	if workers > maxPendingJobs {
+		workers = maxPendingJobs
+	}
 	ctx, cancel := context.WithCancel(parent)
 	s := &Server{
 		options:   options,
@@ -344,26 +364,41 @@ func Start(parent context.Context, options Options) (*Server, error) {
 		listener:  listener,
 		ctx:       ctx,
 		cancel:    cancel,
-		queue:     make(chan queuedJob, 32),
+		queue:     make(chan queuedJob, defaultConvertQueueCap),
 		nextJobID: 1,
 		jobs:      make(map[int32]*jobState),
 	}
 	s.httpSrv = &http.Server{
 		Handler:           http.HandlerFunc(s.serveHTTP),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       5 * time.Minute,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
-	s.wg.Add(2)
+	s.wg.Add(1 + workers)
 	go func() {
 		defer s.wg.Done()
 		if serveErr := s.httpSrv.Serve(listener); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			s.reportError(serveErr)
 		}
 	}()
-	go func() {
-		defer s.wg.Done()
-		s.runWorker()
-	}()
+	for range workers {
+		go func() {
+			defer s.wg.Done()
+			s.runConvertWorker()
+		}()
+	}
 	return s, nil
+}
+
+// stableUUID 基于打印机名称生成符合RFC 4122格式的稳定URN UUID
+// 入参: name 打印机名称
+// 返回: string urn:uuid字符串
+func stableUUID(name string) string {
+	sum := sha256.Sum256([]byte("ofdgo-ipp-printer:" + name))
+	sum[6] = (sum[6] & 0x0f) | 0x50
+	sum[8] = (sum[8] & 0x3f) | 0x80
+	return fmt.Sprintf("urn:uuid:%x-%x-%x-%x-%x", sum[0:4], sum[4:6], sum[6:8], sum[8:10], sum[10:16])
 }
 
 // Addr 返回服务实际监听的TCP网络地址
@@ -402,6 +437,7 @@ func (s *Server) Close() error {
 	s.mu.Unlock()
 	s.cancel()
 	err := s.httpSrv.Close()
+	s.reqWG.Wait()
 	s.wg.Wait()
 	_ = os.RemoveAll(s.tempDir)
 	return err
@@ -415,6 +451,20 @@ func (s *Server) reportError(err error) {
 	}
 }
 
+// queuedJobCount 返回当前尚未到达终态的活跃作业数量
+// 返回: int32 活跃作业数
+func (s *Server) queuedJobCount() int32 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var count int32
+	for _, job := range s.jobs {
+		if !isTerminalJobState(job.state) {
+			count++
+		}
+	}
+	return count
+}
+
 // uptimeSeconds 返回服务已运行时长秒数，最小为1
 // 返回: int32 运行秒数
 func (s *Server) uptimeSeconds() int32 {
@@ -423,14 +473,4 @@ func (s *Server) uptimeSeconds() int32 {
 		return 1
 	}
 	return sec
-}
-
-// stableUUID 基于打印机名称生成符合RFC 4122格式的稳定URN UUID
-// 入参: name 打印机名称
-// 返回: string urn:uuid字符串
-func stableUUID(name string) string {
-	sum := sha256.Sum256([]byte("ofdgo-ipp-printer:" + name))
-	sum[6] = (sum[6] & 0x0f) | 0x50
-	sum[8] = (sum[8] & 0x3f) | 0x80
-	return fmt.Sprintf("urn:uuid:%x-%x-%x-%x-%x", sum[0:4], sum[4:6], sum[6:8], sum[8:10], sum[10:16])
 }

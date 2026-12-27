@@ -47,10 +47,17 @@ type TextFontChange struct {
 	To   TextFontStyle `json:"to"`
 }
 
-// editorSelectionPart 保存按绘制顺序排列的顶层或内部对象快照
+// editorSelectionPart 保存按绘制顺序排列的顶层、内部对象或签章外观快照
 type editorSelectionPart struct {
 	objects   []GraphicObject
 	composite *CompositeSelection
+	stamp     *editorStampImage
+}
+
+// editorStampImage 保存签章渲染后的高清透明PNG及页面显示范围，供粘贴与独立导出使用
+type editorStampImage struct {
+	data []byte
+	box  Box
 }
 
 // editorTargetGroup 保存同一父路径的直接成员，结构操作按逆序处理父路径
@@ -66,12 +73,22 @@ func editorTargetGroups(paths []ObjectPath) ([]string, []string, []editorTargetG
 	var objects, annotations []string
 	var groups []editorTargetGroup
 	for i, path := range paths {
-		if path.Signature != "" || (path.ID == "") == (path.Annotation == "") || slices.ContainsFunc(path.Children, func(index int) bool { return index < 0 }) {
+		kinds := 0
+		if path.ID != "" {
+			kinds++
+		}
+		if path.Template != "" {
+			kinds++
+		}
+		if path.Annotation != "" {
+			kinds++
+		}
+		if path.Signature != "" || kinds != 1 || path.Template != "" && len(path.Children) == 0 || slices.ContainsFunc(path.Children, func(index int) bool { return index < 0 }) {
 			return nil, nil, nil, fmt.Errorf("invalid object path")
 		}
 		for _, other := range paths[:i] {
 			length := min(len(path.Children), len(other.Children))
-			if path.ID == other.ID && path.Annotation == other.Annotation && slices.Equal(path.Children[:length], other.Children[:length]) {
+			if path.ID == other.ID && path.Template == other.Template && path.Annotation == other.Annotation && slices.Equal(path.Children[:length], other.Children[:length]) {
 				return nil, nil, nil, fmt.Errorf("selection paths overlap")
 			}
 		}
@@ -86,7 +103,7 @@ func editorTargetGroups(paths []ObjectPath) ([]string, []string, []editorTargetG
 		index := path.Children[len(path.Children)-1]
 		path.Children = slices.Clone(path.Children[:len(path.Children)-1])
 		group := slices.IndexFunc(groups, func(group editorTargetGroup) bool {
-			return path.ID == group.path.ID && path.Annotation == group.path.Annotation && slices.Equal(path.Children, group.path.Children)
+			return path.ID == group.path.ID && path.Template == group.path.Template && path.Annotation == group.path.Annotation && slices.Equal(path.Children, group.path.Children)
 		})
 		if group < 0 {
 			groups = append(groups, editorTargetGroup{path: path, indexes: []int{index}})
@@ -96,6 +113,9 @@ func editorTargetGroups(paths []ObjectPath) ([]string, []string, []editorTargetG
 	}
 	slices.SortFunc(groups, func(a, b editorTargetGroup) int {
 		if order := cmp.Compare(a.path.ID, b.path.ID); order != 0 {
+			return order
+		}
+		if order := cmp.Compare(a.path.Template, b.path.Template); order != 0 {
 			return order
 		}
 		if order := cmp.Compare(a.path.Annotation, b.path.Annotation); order != 0 {
@@ -119,7 +139,7 @@ func splitSignatureTargets(paths []ObjectPath) ([]ObjectPath, []ObjectPath, erro
 			regular = append(regular, path)
 			continue
 		}
-		if path.ID == "" || path.Annotation != "" || len(path.Children) != 0 || slices.ContainsFunc(signatures, func(other ObjectPath) bool { return other.Signature == path.Signature && other.ID == path.ID }) {
+		if path.ID == "" || path.Template != "" || path.Annotation != "" || len(path.Children) != 0 || slices.ContainsFunc(signatures, func(other ObjectPath) bool { return other.Signature == path.Signature && other.ID == path.ID }) {
 			return nil, nil, fmt.Errorf("invalid or duplicate signature appearance path")
 		}
 		signatures = append(signatures, path)
@@ -178,10 +198,17 @@ func (e *Editor) TransformSelection(page int, objects, annotations []string, mat
 }
 
 // RotateSelection 绕正文与注解的共同可见范围中心旋转，保留相对位置及资源
-// 入参: page 页面索引, objects 正文标识, annotations 注解标识, degrees 顺时针角度，仅支持90度的整数倍
+// 入参: page 页面索引, objects 正文标识, annotations 注解标识, degrees 顺时针角度
 // 返回: error 标识、度量或编辑错误
 func (e *Editor) RotateSelection(page int, objects, annotations []string, degrees int) error {
-	matrix, err := editorRotation(degrees)
+	return e.RotateSelectionAngle(page, objects, annotations, float64(degrees))
+}
+
+// RotateSelectionAngle 绕正文与注解的共同可见范围中心按任意角度旋转，保留相对位置及资源
+// 入参: page 页面索引, objects 正文标识, annotations 注解标识, degrees 顺时针角度，单位为度
+// 返回: error 标识、度量或编辑错误
+func (e *Editor) RotateSelectionAngle(page int, objects, annotations []string, degrees float64) error {
+	matrix, err := editorRotationAngle(degrees)
 	if err != nil {
 		return err
 	}
@@ -363,7 +390,13 @@ func (e *Editor) PasteSelection(page int, selection *ObjectSelection, dx, dy flo
 				return err
 			}
 			var ids []string
-			if part.composite != nil {
+			if part.stamp != nil {
+				var id string
+				id, err = edit.pasteStampImage(page, part.stamp, dx, dy)
+				if err == nil {
+					ids = []string{id}
+				}
+			} else if part.composite != nil {
 				ids, err = edit.PasteCompositeSelection(page, part.composite, dx, dy)
 			} else {
 				ids, err = edit.CopyObjects(page, part.objects, dx, dy)
@@ -397,7 +430,9 @@ func (e *Editor) PasteSelectionToComposite(page int, path ObjectPath, selection 
 				return err
 			}
 			var next []int
-			if part.composite != nil {
+			if part.stamp != nil {
+				next, err = edit.pasteStampImageToComposite(page, path, part.stamp, dx, dy)
+			} else if part.composite != nil {
 				next, err = edit.PasteCompositeObjects(page, path, part.composite, dx, dy)
 			} else {
 				next, err = edit.CopyObjectsToComposite(page, path, part.objects, dx, dy)
@@ -409,63 +444,61 @@ func (e *Editor) PasteSelectionToComposite(page int, path ObjectPath, selection 
 	return indexes, err
 }
 
-// CaptureTargets 捕获跨容器选区，内部快照保留源变换与裁剪，源删除不影响粘贴
+// CaptureTargets 捕获跨容器选区，内部快照保留源变换与裁剪，签章渲染为高清透明PNG，源删除不影响粘贴
 // 入参: page 页面索引, paths 完整对象路径
 // 返回: *ObjectSelection 独立快照, error 路径或资源错误
 func (e *Editor) CaptureTargets(page int, paths []ObjectPath) (*ObjectSelection, error) {
-	objects, annotations, groups, err := editorTargetGroups(paths)
+	return e.captureTargetsContext(context.Background(), page, paths)
+}
+
+// CopyTargets 原子复制跨容器选区并平移，支持正文、注解、组合或模板成员与签章混选，一次撤销恢复全部
+// 入参: page 页面索引, paths 完整对象路径, dx 横向位移，单位为毫米, dy 纵向位移，单位为毫米
+// 返回: []string 新选中画布标识, error 路径、偏移或编辑错误
+func (e *Editor) CopyTargets(page int, paths []ObjectPath, dx, dy float64) ([]string, error) {
+	if !finite(dx) || !finite(dy) {
+		return nil, fmt.Errorf("invalid copy offset")
+	}
+	if page < 0 || page >= len(e.pages) {
+		return nil, fmt.Errorf("page index %d out of range", page)
+	}
+	regular, signatures, err := splitSignatureTargets(paths)
 	if err != nil {
 		return nil, err
 	}
-	if len(groups) == 0 {
-		return e.CaptureSelection(page, objects, annotations)
+	if len(paths) == 0 {
+		return []string{}, nil
 	}
-	selection, err := e.CaptureSelection(page, nil, annotations)
-	if err != nil {
-		return nil, err
-	}
-	content, err := e.page(page)
-	if err != nil {
-		return nil, err
-	}
-	positions := e.objectPositions(content)
-	paths = slices.Clone(paths)
-	slices.SortStableFunc(paths, func(a, b ObjectPath) int {
-		if a.ID != b.ID {
-			if a.ID == "" {
-				return 1
+	var selected []string
+	err = e.Transaction(func(edit *Editor) error {
+		if len(regular) != 0 {
+			selection, err := edit.CaptureTargets(page, regular)
+			if err != nil {
+				return err
 			}
-			if b.ID == "" {
-				return -1
+			objects, annotations, err := edit.PasteSelection(page, selection, dx, dy)
+			if err != nil {
+				return err
 			}
-			return compareEditorPosition(positions[a.ID], positions[b.ID])
+			selected = append(selected, objects...)
+			for _, id := range annotations {
+				selected = append(selected, "annotation:"+id)
+			}
 		}
-		if a.Annotation != b.Annotation {
-			return cmp.Compare(a.Annotation, b.Annotation)
+		if len(signatures) != 0 {
+			copied, err := edit.copySignatureStampPaths(context.Background(), page, signatures, page, dx, dy)
+			if err != nil {
+				return err
+			}
+			for _, path := range copied {
+				selected = append(selected, Stamp{SignatureID: path.Signature, ID: path.ID}.ObjectID())
+			}
 		}
-		return slices.Compare(a.Children, b.Children)
+		return nil
 	})
-	for _, path := range paths {
-		if len(path.Children) == 0 {
-			if path.Annotation != "" {
-				continue
-			}
-			items, err := e.Objects(page, []string{path.ID})
-			if err != nil {
-				return nil, err
-			}
-			selection.parts = append(selection.parts, editorSelectionPart{objects: items})
-		} else {
-			index := path.Children[len(path.Children)-1]
-			path.Children = path.Children[:len(path.Children)-1]
-			composite, err := e.CaptureCompositeObjects(page, path, []int{index})
-			if err != nil {
-				return nil, err
-			}
-			selection.parts = append(selection.parts, editorSelectionPart{composite: composite})
-		}
+	if err != nil {
+		return nil, err
 	}
-	return selection, nil
+	return selected, nil
 }
 
 // TransformTargets 按页面坐标原子变换跨容器选区，保留组合结构
@@ -598,10 +631,17 @@ func (e *Editor) TargetsBounds(page int, paths []ObjectPath) (Box, error) {
 }
 
 // RotateTargets 绕共同中心旋转跨容器选区
-// 入参: page 页面索引, paths 完整对象路径, degrees 顺时针直角角度
+// 入参: page 页面索引, paths 完整对象路径, degrees 顺时针角度
 // 返回: error 路径或变换错误
 func (e *Editor) RotateTargets(page int, paths []ObjectPath, degrees int) error {
-	matrix, err := editorRotation(degrees)
+	return e.RotateTargetsAngle(page, paths, float64(degrees))
+}
+
+// RotateTargetsAngle 绕共同中心按任意角度旋转跨容器选区
+// 入参: page 页面索引, paths 完整对象路径, degrees 顺时针角度，单位为度
+// 返回: error 路径或变换错误
+func (e *Editor) RotateTargetsAngle(page int, paths []ObjectPath, degrees float64) error {
+	matrix, err := editorRotationAngle(degrees)
 	if err != nil {
 		return err
 	}
@@ -659,17 +699,21 @@ func (e *Editor) ResizeTargets(page int, paths []ObjectPath, box Box) error {
 	return e.TransformTargets(page, paths, Matrix{a: sx, d: sy, e: box.X - bounds.X*sx, f: box.Y - bounds.Y*sy})
 }
 
-// DistributionAxes 获取选区可保持位置顺序的等间距分布方向，不修改文档或历史
+// DistributionAxes 获取选区可保持位置顺序的等间距分布方向，支持签章混选，不修改文档或历史
 // 入参: page 页面索引, paths 按绘制顺序排列的完整路径
 // 返回: []string 可用的horizontal和vertical方向, error 路径或度量错误
 func (e *Editor) DistributionAxes(page int, paths []ObjectPath) ([]string, error) {
-	objects, annotations, groups, err := editorTargetGroups(paths)
+	regular, signatures, err := splitSignatureTargets(paths)
+	if err != nil {
+		return nil, err
+	}
+	objects, annotations, groups, err := editorTargetGroups(regular)
 	if err != nil {
 		return nil, err
 	}
 	var boxes []Box
 	var positions []editorObjectPosition
-	if len(groups) == 0 {
+	if len(groups) == 0 && len(signatures) == 0 {
 		boxes, positions, _, err = e.selectionGeometry(page, objects, annotations)
 	} else {
 		boxes, _, _, err = e.targetGeometry(page, paths)
@@ -693,15 +737,19 @@ func (e *Editor) DistributionAxes(page int, paths []ObjectPath) ([]string, error
 	return axes, nil
 }
 
-// ArrangeTargets 对齐或等距分布跨容器选区，单选对齐页面
+// ArrangeTargets 对齐或等距分布跨容器选区，支持签章参与计算与平移，单选对齐页面
 // 入参: page 页面索引, paths 按绘制顺序排列的完整路径, distribute 是否分布, direction 对齐方向或分布轴
 // 返回: error 路径、方向或编辑错误
 func (e *Editor) ArrangeTargets(page int, paths []ObjectPath, distribute bool, direction string) error {
-	objects, annotations, groups, err := editorTargetGroups(paths)
+	regular, signatures, err := splitSignatureTargets(paths)
 	if err != nil {
 		return err
 	}
-	if len(groups) == 0 {
+	objects, annotations, groups, err := editorTargetGroups(regular)
+	if err != nil {
+		return err
+	}
+	if len(groups) == 0 && len(signatures) == 0 {
 		if distribute {
 			return e.DistributeSelection(page, objects, annotations, direction)
 		}
@@ -711,7 +759,7 @@ func (e *Editor) ArrangeTargets(page int, paths []ObjectPath, distribute bool, d
 		return fmt.Errorf("invalid arrangement direction %q", direction)
 	}
 	boxes, _, target, err := e.targetGeometry(page, paths)
-	if err != nil {
+	if err != nil || len(boxes) == 0 {
 		return err
 	}
 	matrices := make([]Matrix, len(paths))
@@ -736,12 +784,68 @@ func (e *Editor) ArrangeTargets(page int, paths []ObjectPath, distribute bool, d
 		}
 	}
 	return e.Transaction(func(edit *Editor) error {
+		var topObjects []string
+		var topAnnotations []string
+		var topObjectMatrices []Matrix
+		var topAnnotMatrices []Matrix
+		var sigPaths []ObjectPath
+		var sigMatrices []Matrix
+		type memberBatch struct {
+			parent   ObjectPath
+			indexes  []int
+			matrices []Matrix
+		}
+		var batches []memberBatch
 		for i, matrix := range matrices {
-			if matrix != IdentityMatrix() {
-				if err := edit.TransformTargets(page, paths[i:i+1], matrix); err != nil {
-					return err
+			if matrix == IdentityMatrix() {
+				continue
+			}
+			p := paths[i]
+			if p.Signature != "" {
+				sigPaths = append(sigPaths, p)
+				sigMatrices = append(sigMatrices, matrix)
+				continue
+			}
+			if len(p.Children) == 0 {
+				if p.Annotation != "" {
+					topAnnotations = append(topAnnotations, p.Annotation)
+					topAnnotMatrices = append(topAnnotMatrices, matrix)
+				} else {
+					topObjects = append(topObjects, p.ID)
+					topObjectMatrices = append(topObjectMatrices, matrix)
+				}
+				continue
+			}
+			parent := ObjectPath{ID: p.ID, Template: p.Template, Annotation: p.Annotation, Children: p.Children[:len(p.Children)-1]}
+			idx := -1
+			for bi, existing := range batches {
+				if existing.parent.ID == parent.ID && existing.parent.Template == parent.Template && existing.parent.Annotation == parent.Annotation && slices.Equal(existing.parent.Children, parent.Children) {
+					idx = bi
+					break
 				}
 			}
+			if idx < 0 {
+				idx = len(batches)
+				batches = append(batches, memberBatch{parent: parent})
+			}
+			batches[idx].indexes = append(batches[idx].indexes, p.Children[len(p.Children)-1])
+			batches[idx].matrices = append(batches[idx].matrices, matrix)
+		}
+		for _, batch := range batches {
+			if err := edit.transformCompositeMemberMatrices(page, batch.parent, batch.indexes, batch.matrices); err != nil {
+				return err
+			}
+		}
+		if len(topObjects)+len(topAnnotations) != 0 {
+			topMatrices := make([]Matrix, 0, len(topObjectMatrices)+len(topAnnotMatrices))
+			topMatrices = append(topMatrices, topObjectMatrices...)
+			topMatrices = append(topMatrices, topAnnotMatrices...)
+			if err := edit.transformSelection(page, topObjects, topAnnotations, topMatrices); err != nil {
+				return err
+			}
+		}
+		if len(sigPaths) != 0 {
+			return edit.transformSignatureStamps(context.Background(), page, sigPaths, sigMatrices)
 		}
 		return nil
 	})
@@ -785,7 +889,7 @@ func (e *Editor) StyleTargetsFonts(page int, paths []ObjectPath, changes []TextF
 	}
 	return e.Transaction(func(e *Editor) error {
 		for _, path := range paths {
-			if path.Annotation != "" {
+			if path.Annotation != "" || path.Template != "" && len(path.Children) == 0 {
 				return ErrNotRichText
 			}
 			var object GraphicObject
@@ -869,13 +973,16 @@ func (e *Editor) LayoutTargetsText(page int, paths []ObjectPath, patch RichTextP
 		}
 		if wrap != nil {
 			value.Layout.Wrap = *wrap
+			value.AutoWidth = !*wrap
 		}
-		if err := value.FormatParagraphs(0, value.Len(), patch); err != nil {
-			return err
-		}
-		if strings.HasSuffix(value.Text(), "\n") {
-			if err := value.FormatParagraphs(value.Len(), value.Len(), patch); err != nil {
+		if patch != (RichTextParagraph{}) {
+			if err := value.FormatParagraphs(0, value.Len(), patch); err != nil {
 				return err
+			}
+			if strings.HasSuffix(value.Text(), "\n") {
+				if err := value.FormatParagraphs(value.Len(), value.Len(), patch); err != nil {
+					return err
+				}
 			}
 		}
 		return e.ReflowRichText(page, path, value)
@@ -904,7 +1011,7 @@ func (e *Editor) LayoutTargetsText(page int, paths []ObjectPath, patch RichTextP
 
 // PrepareTargets 将选区及其关联资源复制为独立单页编辑器，来源关闭后仍可使用
 // 不修改来源、历史或组合结构，加密来源须显式允许明文导出
-// 不包含页面模板和签名，指向其他页面的跳转随单页导出移除
+// 不包含页面模板，签章外观以高清透明图片纳入选区，指向其他页面的跳转随单页导出移除
 // 入参: ctx 取消上下文, page 来源页, paths 完整对象路径, allowDecrypted 允许明文导出
 // 返回: *Editor 独立选区，可直接导出或继续编辑, error 路径或资源错误
 func (e *Editor) PrepareTargets(ctx context.Context, page int, paths []ObjectPath, allowDecrypted bool) (*Editor, error) {
@@ -927,7 +1034,7 @@ func (e *Editor) PrepareTargets(ctx context.Context, page int, paths []ObjectPat
 			snapshot.origins[id] = &copy
 		}
 	}
-	selection, err := snapshot.CaptureTargets(page, paths)
+	selection, err := snapshot.captureTargetsContext(ctx, page, paths)
 	if err != nil {
 		return nil, err
 	}
@@ -995,10 +1102,11 @@ func (e *Editor) orientSelection(page int, objects, annotations []string, matrix
 func (e *Editor) editSelectionAnnotations(page int, ids []string, apply func(ObjectPath, []int) error) error {
 	seen := make(map[string]bool, len(ids))
 	for _, id := range ids {
-		if seen[id] {
+		key := editorResourceID(id)
+		if seen[key] {
 			return fmt.Errorf("duplicate annotation ID %q", id)
 		}
-		seen[id] = true
+		seen[key] = true
 		path := ObjectPath{Annotation: id}
 		reader, _, _, members, err := e.compositeScope(page, path)
 		if err != nil {
@@ -1056,15 +1164,16 @@ func (e *Editor) selectionGeometry(page int, objects, annotations []string) ([]B
 	}
 	lookup := make(map[string]int, len(list))
 	for i, annotation := range list {
-		lookup[annotation.ID] = i
+		lookup[editorResourceID(annotation.ID)] = i
 	}
 	seen := make(map[string]bool, len(annotations))
 	for _, id := range annotations {
-		index, found := lookup[id]
-		if seen[id] || !found {
+		key := editorResourceID(id)
+		index, found := lookup[key]
+		if seen[key] || !found {
 			return nil, nil, Box{}, fmt.Errorf("duplicate or missing annotation %q", id)
 		}
-		seen[id] = true
+		seen[key] = true
 		box, _, err := renderer.AnnotationGeometry(list[index])
 		if err != nil {
 			return nil, nil, Box{}, err
@@ -1102,13 +1211,13 @@ func (e *Editor) transformSelection(page int, objects, annotations []string, mat
 		var updates []GraphicObject
 		for i, id := range objects {
 			if matrices[i] != IdentityMatrix() {
-				changes[id] = matrices[i]
+				changes[editorResourceID(id)] = matrices[i]
 				updates = append(updates, items[i])
 			}
 		}
 		if len(updates) != 0 {
 			if err := edit.transformObjects(page, updates, func(object GraphicObject) (GraphicObject, error) {
-				return edit.transformMatrix(object, changes[editorObjectID(object)])
+				return edit.transformMatrix(object, changes[editorResourceID(editorObjectID(object))])
 			}); err != nil {
 				return err
 			}
@@ -1204,6 +1313,9 @@ func (e *Editor) targetGeometry(page int, paths []ObjectPath) ([]Box, bool, Box,
 // 入参: page 页面索引, paths 完整对象路径, matrix 方向变换
 // 返回: error 路径或变换错误
 func (e *Editor) orientTargets(page int, paths []ObjectPath, matrix Matrix) error {
+	if matrix == IdentityMatrix() {
+		return e.TransformTargets(page, paths, matrix)
+	}
 	bounds, err := e.TargetsBounds(page, paths)
 	if err != nil {
 		return err
@@ -1258,7 +1370,7 @@ func (e *Editor) formatTargetsText(page int, paths []ObjectPath, patch TextForma
 			if err := value.ApplyFormat(0, value.Len(), patch); err != nil {
 				return err
 			}
-			if err := e.updateRichTextFrame(page, id, value, 0, 0, reflow); err != nil {
+			if err := e.updateRichTextFrame(page, id, value, 0, 0, reflow, false); err != nil {
 				return err
 			}
 		}
@@ -1286,4 +1398,125 @@ func (e *Editor) formatTargetsText(page int, paths []ObjectPath, patch TextForma
 		}
 		return nil
 	})
+}
+
+// captureTargetsContext 按取消Context捕获跨容器选区，签章以高清透明PNG形式纳入快照
+// 入参: ctx 取消Context, page 页面索引, paths 完整对象路径
+// 返回: *ObjectSelection 独立快照, error 路径、资源或取消错误
+func (e *Editor) captureTargetsContext(ctx context.Context, page int, paths []ObjectPath) (*ObjectSelection, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	regular, signatures, err := splitSignatureTargets(paths)
+	if err != nil {
+		return nil, err
+	}
+	objects, annotations, groups, err := editorTargetGroups(regular)
+	if err != nil {
+		return nil, err
+	}
+	var selection *ObjectSelection
+	if len(groups) == 0 {
+		selection, err = e.CaptureSelection(page, objects, annotations)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		selection, err = e.CaptureSelection(page, nil, annotations)
+		if err != nil {
+			return nil, err
+		}
+		content, err := e.page(page)
+		if err != nil {
+			return nil, err
+		}
+		positions := e.objectPositions(content)
+		ordered := slices.Clone(regular)
+		slices.SortStableFunc(ordered, func(a, b ObjectPath) int {
+			if a.ID != b.ID {
+				if a.ID == "" {
+					return 1
+				}
+				if b.ID == "" {
+					return -1
+				}
+				return compareEditorPosition(positions[a.ID], positions[b.ID])
+			}
+			if a.Template != b.Template {
+				return cmp.Compare(a.Template, b.Template)
+			}
+			if a.Annotation != b.Annotation {
+				return cmp.Compare(a.Annotation, b.Annotation)
+			}
+			return slices.Compare(a.Children, b.Children)
+		})
+		for _, path := range ordered {
+			if len(path.Children) == 0 {
+				if path.Annotation != "" {
+					continue
+				}
+				items, err := e.Objects(page, []string{path.ID})
+				if err != nil {
+					return nil, err
+				}
+				selection.parts = append(selection.parts, editorSelectionPart{objects: items})
+			} else {
+				index := path.Children[len(path.Children)-1]
+				path.Children = path.Children[:len(path.Children)-1]
+				composite, err := e.CaptureCompositeObjects(page, path, []int{index})
+				if err != nil {
+					return nil, err
+				}
+				selection.parts = append(selection.parts, editorSelectionPart{composite: composite})
+			}
+		}
+	}
+	for _, sigPath := range signatures {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		stamp, err := e.signatureStampContext(ctx, page, sigPath)
+		if err != nil {
+			return nil, err
+		}
+		visible := stamp.Bounds()
+		if !signatureWriteBoxValid(visible) {
+			return nil, fmt.Errorf("signature appearance has no visible bounds")
+		}
+		pngData, err := e.renderStampPNG(ctx, stamp, 300)
+		if err != nil {
+			return nil, err
+		}
+		selection.parts = append(selection.parts, editorSelectionPart{stamp: &editorStampImage{data: pngData, box: visible}})
+	}
+	return selection, nil
+}
+
+// pasteStampImage 将已捕获的签章透明PNG作为普通ImageObject按偏移量粘贴至页面
+// 入参: page 目标页面索引, stamp 签章图像快照, dx 横向位移, dy 纵向位移
+// 返回: string 新ImageObject标识, error 参数或编辑错误
+func (e *Editor) pasteStampImage(page int, stamp *editorStampImage, dx, dy float64) (string, error) {
+	box := Box{X: stamp.box.X + dx, Y: stamp.box.Y + dy, W: stamp.box.W, H: stamp.box.H}
+	if err := validateCreationBox(box); err != nil {
+		return "", err
+	}
+	resID, err := e.AddImage(stamp.data)
+	if err != nil {
+		return "", err
+	}
+	return e.AddObject(page, GraphicObject{Type: "ImageObject", ImageObject: &ImageObject{Boundary: editorBoxString(box), ResourceID: resID}})
+}
+
+// pasteStampImageToComposite 将已捕获的签章透明PNG作为普通ImageObject粘贴至复合容器内
+// 入参: page 目标页面索引, path 父复合路径, stamp 签章图像快照, dx 横向位移, dy 纵向位移
+// 返回: []int 新成员序号, error 参数或编辑错误
+func (e *Editor) pasteStampImageToComposite(page int, path ObjectPath, stamp *editorStampImage, dx, dy float64) ([]int, error) {
+	resID, err := e.AddImage(stamp.data)
+	if err != nil {
+		return nil, err
+	}
+	return e.CopyObjectsToComposite(page, path, []GraphicObject{{Type: "ImageObject", ImageObject: &ImageObject{Boundary: editorBoxString(stamp.box), ResourceID: resID}}}, dx, dy)
 }
