@@ -167,9 +167,12 @@ export class PrintDialog {
 		};
 		const names = new Intl.Collator(undefined, { numeric: true });
 		const papers = [...profile.papers].sort((a, b) => order(a.name) - order(b.name) || names.compare(a.name, b.name));
+		const regular = new Set(papers.filter(paper => !paper.id?.endsWith("_borderless")).map(paper => paper.name));
 		const options = papers.map(paper => {
 			const size = `${paper.width} × ${paper.height} mm`;
-			const option = new Option(paper.name || size, paper.id ? `id:${paper.id}` : `${paper.width},${paper.height}`);
+			const borderless = paper.id?.endsWith("_borderless") && regular.has(paper.name);
+			const label = borderless ? `${paper.name}（无边距）` : paper.name || size;
+			const option = new Option(label, paper.id ? `id:${paper.id}` : `${paper.width},${paper.height}`);
 			option.title = size;
 			option.dataset.paperId = paper.id || "";
 			option.dataset.width = String(paper.width);
