@@ -25,9 +25,7 @@
 	--text-muted: #757e85;
 	--accent: #0b7c6b;
 	--accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
-	--selected: #e3f1ee;
 	--accent-strong: #085c50;
-	--accent-hover: #085c50;
 	--focus: #0b7c6b;
 	--sidebar-width: clamp(220px, 20vw, 292px);
 	--bar-bg: #fbfcfd;
@@ -51,7 +49,6 @@
 	--base: #eeeff1;
 	--text: #1f262a;
 	--input: #ffffff;
-	--hover: #eaecef;
 	--canvas: #eceef0;
 	--canvas-grid: rgba(31, 38, 42, 0.038);
 	--popup: #ffffff;
@@ -60,19 +57,23 @@
 	--danger-soft: #faeae8;
 	--danger-line: #e6c6c3;
 	--warning: #7a5814;
-	--warning-soft: #faf0d7;
 	--warning-line: #e2d3ab;
 	--success-line: #b9dad0;
 	--backdrop: rgb(0 0 0 / 18%);
-	--control-fill: var(--input);
+	--control-fill: color-mix(in srgb, var(--input) 86%, var(--panel));
+	--list-fill: color-mix(in srgb, var(--input) 86%, var(--panel));
 	--panel-fill: var(--panel);
 	--well-fill: var(--base);
 	--canvas-fill: var(--canvas);
+	--dialog-fill: var(--popup);
 	--popup-fill: var(--popup);
-	--hover-fill: var(--hover);
-	--selected-fill: var(--selected);
+	--hover-fill: #eaecef;
+	--selected-fill: #e3f1ee;
 	--danger-fill: var(--danger-soft);
-	--warning-fill: var(--warning-soft);
+	--warning-fill: #faf0d7;
+	--mixed-fill: color-mix(in srgb, var(--accent) 9%, transparent);
+	--range-track: color-mix(in srgb, var(--text) 14%, transparent);
+	--range-track-hover: color-mix(in srgb, var(--text) 20%, transparent);
 	--btn-bg: color-mix(in srgb, var(--text) 5.5%, transparent);
 	--btn-bg-hover: color-mix(in srgb, var(--text) 10%, transparent);
 	--btn-bg-active: color-mix(in srgb, var(--text) 14%, transparent);
@@ -82,26 +83,28 @@
 	--btn-selected-hover: color-mix(in srgb, var(--accent) 14%, var(--selected-fill));
 	--btn-selected-active: color-mix(in srgb, var(--accent) 22%, var(--selected-fill));
 	--btn-primary-bg: var(--accent);
-	--btn-primary-hover: var(--accent-hover);
+	--btn-primary-hover: var(--accent-strong);
 	--btn-primary-fg: var(--on-accent);
 	--btn-primary-active: color-mix(in srgb, var(--btn-primary-hover) 88%, black);
 	--btn-subtle-active: color-mix(in srgb, var(--text) 11%, transparent);
 	--btn-danger-active: color-mix(in srgb, var(--danger) 18%, var(--danger-fill));
 	--seg-track: color-mix(in srgb, var(--text) 5%, transparent);
-	--choice-active-bg: var(--control-fill);
+	--choice-active-bg: var(--input);
 	--check-bg: color-mix(in srgb, var(--text) 8%, transparent);
 	--check-bg-hover: color-mix(in srgb, var(--text) 14%, transparent);
 	--check-bg-active: color-mix(in srgb, var(--text) 19%, transparent);
 	--check-disabled-bg: color-mix(in srgb, var(--text) 4%, transparent);
 	--check-checked-disabled-bg: color-mix(in srgb, var(--selected-fill) 52%, transparent);
 	--check-checked-disabled-fg: color-mix(in srgb, var(--accent-strong) 45%, transparent);
-	--field-bg-hover: color-mix(in srgb, var(--text) 1.5%, var(--control-fill));
-	--field-border: color-mix(in srgb, var(--text) 12%, transparent);
-	--field-border-hover: color-mix(in srgb, var(--text) 24%, transparent);
+	--field-bg: color-mix(in srgb, var(--input) 82%, var(--panel));
+	--field-bg-hover: color-mix(in srgb, var(--input) 92%, var(--panel));
+	--field-bg-focus: var(--input);
+	--field-border: color-mix(in srgb, var(--text) 10.5%, transparent);
+	--field-border-hover: color-mix(in srgb, var(--text) 21%, transparent);
 	--field-focus-ring: 0 0 0 2px color-mix(in srgb, var(--accent) 14%, transparent);
 	--field-danger-ring: 0 0 0 2px color-mix(in srgb, var(--danger) 15%, transparent);
-	--field-disabled-bg: color-mix(in srgb, var(--input) 36%, transparent);
-	--field-disabled-border: color-mix(in srgb, var(--text) 6.5%, transparent);
+	--field-disabled-bg: color-mix(in srgb, var(--text) 3%, transparent);
+	--field-disabled-border: color-mix(in srgb, var(--text) 6%, transparent);
 	--field-placeholder: color-mix(in srgb, var(--text) 40%, transparent);
 	--field-selection: color-mix(in srgb, var(--accent) 24%, transparent);
 	--dropdown-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23525b61' stroke-width='1.65' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4.2 6.2 8 10l3.8-3.8'/%3E%3C/svg%3E");
@@ -125,11 +128,8 @@
 	--text-muted: #8e969e;
 	--accent: #3ab8a0;
 	--accent-soft: color-mix(in srgb, var(--accent) 16%, transparent);
-	--selected: #1e3b35;
 	--accent-strong: #5cd0ba;
-	--accent-hover: #4fc7b0;
 	--focus: #3ab8a0;
-	--hover: #2f343a;
 	--canvas: #16181a;
 	--canvas-grid: rgba(230, 233, 236, 0.032);
 	--popup: #282b2f;
@@ -144,10 +144,17 @@
 	--danger-soft: #402727;
 	--danger-line: #6b4140;
 	--warning: #e2c275;
-	--warning-soft: #3d3523;
 	--warning-line: #6b5d3b;
 	--success-line: #325c50;
 	--backdrop: rgb(0 0 0 / 35%);
+	--control-fill: color-mix(in srgb, var(--text) 5.5%, var(--panel));
+	--list-fill: color-mix(in srgb, var(--text) 3.5%, var(--panel));
+	--hover-fill: #2f343a;
+	--selected-fill: #1e3b35;
+	--warning-fill: #3d3523;
+	--mixed-fill: color-mix(in srgb, var(--accent) 13%, transparent);
+	--range-track: color-mix(in srgb, var(--text) 18%, transparent);
+	--range-track-hover: color-mix(in srgb, var(--text) 26%, transparent);
 	--popup-line: color-mix(in srgb, var(--text) 10%, transparent);
 	--shadow-flyout: 0 4px 12px #0005;
 	--shadow-soft: 0 12px 36px #0006, 0 2px 6px #0003;
@@ -173,13 +180,15 @@
 	--check-disabled-bg: color-mix(in srgb, var(--text) 5%, transparent);
 	--check-checked-disabled-bg: color-mix(in srgb, var(--selected-fill) 52%, transparent);
 	--check-checked-disabled-fg: color-mix(in srgb, var(--accent-strong) 42%, transparent);
-	--field-bg-hover: color-mix(in srgb, var(--text) 4%, var(--control-fill));
-	--field-border: color-mix(in srgb, var(--text) 14%, transparent);
-	--field-border-hover: color-mix(in srgb, var(--text) 27%, transparent);
+	--field-bg: color-mix(in srgb, var(--text) 5.5%, var(--panel));
+	--field-bg-hover: color-mix(in srgb, var(--text) 9%, var(--panel));
+	--field-bg-focus: color-mix(in srgb, var(--base) 80%, var(--panel));
+	--field-border: color-mix(in srgb, var(--text) 12%, transparent);
+	--field-border-hover: color-mix(in srgb, var(--text) 24%, transparent);
 	--field-focus-ring: 0 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent);
 	--field-danger-ring: 0 0 0 2px color-mix(in srgb, var(--danger) 18%, transparent);
-	--field-disabled-bg: color-mix(in srgb, var(--text) 2%, transparent);
-	--field-disabled-border: color-mix(in srgb, var(--text) 6.5%, transparent);
+	--field-disabled-bg: color-mix(in srgb, var(--text) 2.5%, transparent);
+	--field-disabled-border: color-mix(in srgb, var(--text) 6%, transparent);
 	--field-placeholder: color-mix(in srgb, var(--text) 38%, transparent);
 	--field-selection: color-mix(in srgb, var(--accent) 28%, transparent);
 	--dropdown-arrow: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none' stroke='%23b5bcc2' stroke-width='1.65' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4.2 6.2 8 10l3.8-3.8'/%3E%3C/svg%3E");
@@ -218,7 +227,6 @@
 	margin-bottom: 8px;
 }
 
-.print-settings [hidden] { display: none !important; }
 .print-dialog :is(input, select, button):focus-visible { outline-offset: -2px; }
 .print-field { display: flex; min-width: 0; align-items: center; gap: 6px; }
 .print-dialog .print-field > :is(input, select) { flex: 1 1 0; min-width: 0; width: 0; }
@@ -283,6 +291,10 @@
 	box-sizing: border-box;
 }
 
+[hidden] {
+	display: none !important;
+}
+
 .document-titlebar {
 	--tab-action-size: min(28px, calc(var(--titlebar-height, 36px) - 6px));
 	--tab-action-gap: calc((var(--titlebar-height, 36px) - var(--tab-action-size)) / 2);
@@ -304,75 +316,135 @@
 	--line: color-mix(in srgb, var(--text) 9%, transparent);
 	--bar-line: var(--line);
 	--line-strong: color-mix(in srgb, var(--text) 18%, transparent);
-	--backdrop: rgb(0 0 0 / 14%);
-	--control-fill: color-mix(in srgb, var(--input) 75%, transparent);
-	--control-fill-focus: color-mix(in srgb, var(--input) 95%, transparent);
-	--field-bg-hover: color-mix(in srgb, var(--input) 85%, transparent);
+	--backdrop: rgb(0 0 0 / 8%);
+	--control-fill: color-mix(in srgb, var(--input) 44%, transparent);
+	--dialog-control-fill: color-mix(in srgb, var(--input) 36%, transparent);
+	--choice-active-bg: color-mix(in srgb, var(--input) 64%, transparent);
+	--field-bg: color-mix(in srgb, var(--input) 42%, transparent);
+	--field-bg-hover: color-mix(in srgb, var(--input) 58%, transparent);
+	--field-bg-focus: color-mix(in srgb, var(--input) 78%, transparent);
+	--dialog-field-bg: color-mix(in srgb, var(--input) 34%, transparent);
+	--dialog-field-bg-hover: color-mix(in srgb, var(--input) 50%, transparent);
+	--dialog-field-bg-focus: color-mix(in srgb, var(--input) 72%, transparent);
+	--list-fill: transparent;
+	--dialog-well-fill: color-mix(in srgb, var(--text) 3%, transparent);
 	--panel-fill: color-mix(in srgb, var(--panel) 45%, transparent);
-	--well-fill: color-mix(in srgb, var(--base) 45%, transparent);
+	--well-fill: color-mix(in srgb, var(--text) 3.5%, transparent);
 	--canvas-fill: color-mix(in srgb, var(--canvas) 45%, transparent);
-	--popup-fill: color-mix(in srgb, var(--popup) 85%, transparent);
-	--bar-fill: color-mix(in srgb, var(--bar-bg) 65%, transparent);
-	--sticky-fill: color-mix(in srgb, var(--base) 85%, transparent);
-	--hover-fill: color-mix(in srgb, var(--hover) 78%, transparent);
-	--selected-fill: color-mix(in srgb, var(--selected) 88%, transparent);
-	--danger-fill: color-mix(in srgb, var(--danger-soft) 88%, transparent);
-	--warning-fill: color-mix(in srgb, var(--warning-soft) 88%, transparent);
+	--dialog-fill: color-mix(in srgb, var(--popup) 58%, transparent);
+	--popup-fill: color-mix(in srgb, var(--popup) 72%, transparent);
+	--bar-fill: color-mix(in srgb, var(--bar-bg) 54%, transparent);
+	--popup-backdrop: blur(14px) saturate(170%);
+	--popup-highlight: inset 0 1px 0 rgb(255 255 255 / 60%);
+	--hover-fill: color-mix(in srgb, var(--text) 6%, transparent);
+	--btn-subtle-active: color-mix(in srgb, var(--text) 10%, transparent);
+	--selected-fill: color-mix(in srgb, var(--accent) 13%, transparent);
+	--danger-fill: color-mix(in srgb, var(--danger) 11%, transparent);
+	--warning-fill: color-mix(in srgb, var(--warning) 11%, transparent);
 }
 
 :root[data-theme="dark"][data-window-material] {
 	--line: color-mix(in srgb, var(--text) 11%, transparent);
-	--bar-line: var(--line);
 	--line-strong: color-mix(in srgb, var(--text) 20%, transparent);
-	--backdrop: rgb(0 0 0 / 30%);
-	--control-fill: color-mix(in srgb, var(--input) 65%, transparent);
-	--control-fill-focus: color-mix(in srgb, var(--input) 85%, transparent);
-	--field-bg-hover: color-mix(in srgb, var(--input) 75%, transparent);
-	--panel-fill: color-mix(in srgb, var(--panel) 50%, transparent);
-	--well-fill: color-mix(in srgb, var(--base) 50%, transparent);
-	--canvas-fill: color-mix(in srgb, var(--canvas) 50%, transparent);
-	--popup-fill: color-mix(in srgb, var(--popup) 85%, transparent);
-	--bar-fill: color-mix(in srgb, var(--bar-bg) 60%, transparent);
-	--sticky-fill: color-mix(in srgb, var(--base) 85%, transparent);
+	--backdrop: rgb(0 0 0 / 18%);
+	--control-fill: color-mix(in srgb, var(--text) 6.5%, transparent);
+	--dialog-control-fill: color-mix(in srgb, var(--text) 5.5%, transparent);
+	--choice-active-bg: color-mix(in srgb, var(--text) 11%, transparent);
+	--field-bg: color-mix(in srgb, var(--text) 6%, transparent);
+	--field-bg-hover: color-mix(in srgb, var(--text) 9.5%, transparent);
+	--field-bg-focus: color-mix(in srgb, var(--base) 56%, transparent);
+	--dialog-field-bg: color-mix(in srgb, var(--text) 5%, transparent);
+	--dialog-field-bg-hover: color-mix(in srgb, var(--text) 8.5%, transparent);
+	--dialog-field-bg-focus: color-mix(in srgb, var(--base) 50%, transparent);
+	--dialog-well-fill: color-mix(in srgb, var(--text) 4%, transparent);
+	--panel-fill: color-mix(in srgb, var(--panel) 45%, transparent);
+	--well-fill: color-mix(in srgb, var(--text) 4.5%, transparent);
+	--canvas-fill: color-mix(in srgb, var(--canvas) 45%, transparent);
+	--dialog-fill: color-mix(in srgb, var(--popup) 56%, transparent);
+	--popup-fill: color-mix(in srgb, var(--popup) 70%, transparent);
+	--bar-fill: color-mix(in srgb, var(--bar-bg) 54%, transparent);
+	--popup-highlight: inset 0 1px 0 rgb(255 255 255 / 12%), 0 0 0 1px rgb(0 0 0 / 28%);
+	--hover-fill: color-mix(in srgb, var(--text) 8%, transparent);
+	--btn-subtle-active: color-mix(in srgb, var(--text) 12%, transparent);
+	--selected-fill: color-mix(in srgb, var(--accent) 20%, transparent);
+	--danger-fill: color-mix(in srgb, var(--danger) 18%, transparent);
+	--warning-fill: color-mix(in srgb, var(--warning) 18%, transparent);
 }
 
 :root[data-window-material="acrylic"] {
-	--control-fill: color-mix(in srgb, var(--input) 78%, transparent);
-	--field-bg-hover: color-mix(in srgb, var(--input) 88%, transparent);
+	--control-fill: color-mix(in srgb, var(--input) 48%, transparent);
+	--dialog-control-fill: color-mix(in srgb, var(--input) 40%, transparent);
+	--choice-active-bg: color-mix(in srgb, var(--input) 68%, transparent);
+	--field-bg: color-mix(in srgb, var(--input) 46%, transparent);
+	--field-bg-hover: color-mix(in srgb, var(--input) 62%, transparent);
+	--field-bg-focus: color-mix(in srgb, var(--input) 82%, transparent);
+	--dialog-field-bg: color-mix(in srgb, var(--input) 38%, transparent);
+	--dialog-field-bg-hover: color-mix(in srgb, var(--input) 54%, transparent);
+	--dialog-field-bg-focus: color-mix(in srgb, var(--input) 76%, transparent);
+	--dialog-well-fill: color-mix(in srgb, var(--text) 3.5%, transparent);
 	--panel-fill: color-mix(in srgb, var(--panel) 55%, transparent);
-	--well-fill: color-mix(in srgb, var(--base) 55%, transparent);
+	--well-fill: color-mix(in srgb, var(--text) 4%, transparent);
 	--canvas-fill: color-mix(in srgb, var(--canvas) 55%, transparent);
-	--popup-fill: color-mix(in srgb, var(--popup) 88%, transparent);
-	--bar-fill: color-mix(in srgb, var(--bar-bg) 72%, transparent);
-	--sticky-fill: color-mix(in srgb, var(--base) 88%, transparent);
+	--dialog-fill: color-mix(in srgb, var(--popup) 62%, transparent);
+	--popup-fill: color-mix(in srgb, var(--popup) 76%, transparent);
+	--bar-fill: color-mix(in srgb, var(--bar-bg) 62%, transparent);
+	--hover-fill: color-mix(in srgb, var(--text) 6.5%, transparent);
+	--selected-fill: color-mix(in srgb, var(--accent) 14%, transparent);
+	--danger-fill: color-mix(in srgb, var(--danger) 12%, transparent);
+	--warning-fill: color-mix(in srgb, var(--warning) 12%, transparent);
 }
 
 :root[data-theme="dark"][data-window-material="acrylic"] {
-	--control-fill: color-mix(in srgb, var(--input) 68%, transparent);
-	--field-bg-hover: color-mix(in srgb, var(--input) 78%, transparent);
-	--panel-fill: color-mix(in srgb, var(--panel) 58%, transparent);
-	--well-fill: color-mix(in srgb, var(--base) 58%, transparent);
-	--canvas-fill: color-mix(in srgb, var(--canvas) 58%, transparent);
-	--popup-fill: color-mix(in srgb, var(--popup) 88%, transparent);
-	--bar-fill: color-mix(in srgb, var(--bar-bg) 66%, transparent);
-	--sticky-fill: color-mix(in srgb, var(--base) 88%, transparent);
-}
-
-:root[data-window-material] :is(input:focus, textarea:focus, select:focus, .font-picker:focus-within, .size-picker:focus-within, .assistant-model-combo:focus-within, .editor-number:focus-within, .page-control:focus-within, .compatibility-unit:focus-within, .assistant-box:focus-within, .form-unit:focus-within) {
-	--control-fill: var(--control-fill-focus);
+	--control-fill: color-mix(in srgb, var(--text) 7.5%, transparent);
+	--dialog-control-fill: color-mix(in srgb, var(--text) 6.5%, transparent);
+	--choice-active-bg: color-mix(in srgb, var(--text) 12%, transparent);
+	--field-bg: color-mix(in srgb, var(--text) 7%, transparent);
+	--field-bg-hover: color-mix(in srgb, var(--text) 10.5%, transparent);
+	--field-bg-focus: color-mix(in srgb, var(--base) 62%, transparent);
+	--dialog-field-bg: color-mix(in srgb, var(--text) 6%, transparent);
+	--dialog-field-bg-hover: color-mix(in srgb, var(--text) 9.5%, transparent);
+	--dialog-field-bg-focus: color-mix(in srgb, var(--base) 56%, transparent);
+	--dialog-well-fill: color-mix(in srgb, var(--text) 4.5%, transparent);
+	--panel-fill: color-mix(in srgb, var(--panel) 54%, transparent);
+	--well-fill: color-mix(in srgb, var(--text) 5%, transparent);
+	--canvas-fill: color-mix(in srgb, var(--canvas) 54%, transparent);
+	--dialog-fill: color-mix(in srgb, var(--popup) 60%, transparent);
+	--popup-fill: color-mix(in srgb, var(--popup) 74%, transparent);
+	--bar-fill: color-mix(in srgb, var(--bar-bg) 60%, transparent);
+	--hover-fill: color-mix(in srgb, var(--text) 9%, transparent);
+	--selected-fill: color-mix(in srgb, var(--accent) 22%, transparent);
+	--danger-fill: color-mix(in srgb, var(--danger) 19%, transparent);
+	--warning-fill: color-mix(in srgb, var(--warning) 19%, transparent);
 }
 
 :root[data-window-material] :is(.form-dialog, .font-listbox, .size-listbox, .dropdown-list, .table-grid-popover, .assistant-preset-menu, .progress-panel, .assistant-metrics-tip) {
-	backdrop-filter: blur(32px) saturate(140%);
+	backdrop-filter: var(--popup-backdrop);
+}
+
+:root[data-window-material] .form-dialog {
+	--control-fill: var(--dialog-control-fill);
+	--well-fill: var(--dialog-well-fill);
+	--canvas-fill: var(--dialog-well-fill);
+	--field-bg: var(--dialog-field-bg);
+	--field-bg-hover: var(--dialog-field-bg-hover);
+	--field-bg-focus: var(--dialog-field-bg-focus);
+	box-shadow: var(--shadow-soft), var(--popup-highlight);
+}
+
+:root[data-window-material] :is(.font-listbox, .size-listbox, .dropdown-list, .table-grid-popover, .assistant-preset-menu, .progress-panel, .assistant-metrics-tip) {
+	box-shadow: var(--shadow-flyout), var(--popup-highlight);
 }
 
 :root[data-window-material] :is(.form-dialog:not([open]), .progress-panel[hidden], .assistant-metrics-tip[hidden]) {
 	backdrop-filter: none;
 }
 
-:root[data-window-material] :is(.convert-table th, .resource-heading) {
-	background: var(--sticky-fill);
-	backdrop-filter: blur(18px);
+:root[data-window-material] .appearance-navigation {
+	background: var(--dialog-well-fill);
+}
+
+:root[data-window-material] .assistant-composer {
+	background: transparent;
 }
 
 :root[data-window-material],
@@ -854,7 +926,7 @@ select:focus {
 .assistant-box:focus-within,
 .printer-input:not(.assistant-model-input):focus {
 	border-color: var(--accent);
-	background-color: var(--control-fill);
+	background-color: var(--field-bg-focus);
 	box-shadow: var(--field-focus-ring);
 	outline: none;
 }
@@ -917,10 +989,6 @@ select:focus {
 	font-size: 13px;
 }
 
-.editor-toolbar[hidden] {
-	display: none;
-}
-
 .editor-group {
 	display: grid;
 	flex: 1 0 auto;
@@ -937,12 +1005,6 @@ select:focus {
 .editor-table,
 .editor-hf {
 	grid-template-columns: repeat(2, var(--editor-control-width));
-}
-
-.editor-image[hidden],
-.editor-table[hidden],
-.editor-hf[hidden] {
-	display: none;
 }
 
 .editor-actions {
@@ -1025,7 +1087,7 @@ select:focus {
 	height: var(--control-height);
 	border: 1px solid var(--field-border);
 	border-radius: var(--radius-control);
-	background-color: var(--control-fill);
+	background-color: var(--field-bg);
 	color: var(--text);
 }
 
@@ -1111,7 +1173,7 @@ select:focus {
 	min-width: 0;
 	height: var(--control-height);
 	border: 1px solid var(--field-border);
-	background: var(--control-fill);
+	background: var(--field-bg);
 	transition: border-color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
 }
 
@@ -1184,7 +1246,7 @@ select:focus {
 .editor-group:has(#textFont) [data-pressed="mixed"]:not(:disabled),
 #textWrap[data-pressed="mixed"]:not(:disabled) {
 	border: 1px dashed color-mix(in srgb, var(--accent) 55%, transparent);
-	background: color-mix(in srgb, var(--accent-soft) 55%, transparent);
+	background: var(--mixed-fill);
 	color: var(--accent-strong);
 }
 
@@ -1223,7 +1285,7 @@ select:focus {
 
 .text-highlight:has([data-pressed="mixed"]:not(:disabled)),
 .shape-paint:has(.button[data-pressed="mixed"]:not(:disabled)) {
-	background: color-mix(in srgb, var(--accent-soft) 55%, transparent);
+	background: var(--mixed-fill);
 	outline: 1px dashed color-mix(in srgb, var(--accent) 55%, transparent);
 	outline-offset: -1px;
 }
@@ -1454,7 +1516,7 @@ select:focus {
 	min-width: 0;
 	height: var(--control-height);
 	border: 1px solid var(--field-border);
-	background: var(--control-fill);
+	background: var(--field-bg);
 	overflow: hidden;
 	transition: border-color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
 }
@@ -1706,10 +1768,6 @@ select:focus {
 	box-shadow: none;
 }
 
-.app-update[hidden] {
-	display: none;
-}
-
 .toolbar {
 	--tool-gap: 8px;
 	position: relative;
@@ -1934,7 +1992,7 @@ button:not(:disabled):active {
 	padding: 0 7px;
 	border: 1px solid var(--field-border);
 	border-radius: var(--radius-control);
-	background: var(--control-fill);
+	background: var(--field-bg);
 	color: var(--text-muted);
 	text-align: center;
 	font-variant-numeric: tabular-nums;
@@ -1974,7 +2032,7 @@ button:not(:disabled):active {
 	padding: 0 8px;
 	border: 1px solid var(--field-border);
 	border-radius: var(--radius-control);
-	background-color: var(--control-fill);
+	background-color: var(--field-bg);
 	color: var(--text);
 	transition: border-color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
 }
@@ -2074,7 +2132,7 @@ button:not(:disabled):active {
 	padding: 0;
 	border: 1px solid var(--popup-line);
 	border-radius: var(--radius-dialog);
-	background: var(--popup-fill);
+	background: var(--dialog-fill);
 	color: var(--text);
 	box-shadow: var(--shadow-soft);
 	font-size: 13px;
@@ -2163,10 +2221,6 @@ button:not(:disabled):active {
 	grid-template-columns: repeat(2, max-content);
 }
 
-.confirm-dialog .form-actions button[hidden] {
-	display: none;
-}
-
 .convert-dialog {
 	--convert-control-width: 64px;
 	width: 720px;
@@ -2220,11 +2274,30 @@ button:not(:disabled):active {
 }
 
 .convert-table {
+	display: flex;
+	flex-direction: column;
 	max-height: 40dvh;
 	min-height: 0;
-	overflow: auto;
+	overflow: hidden;
 	border: 1px solid var(--line);
-	background: var(--control-fill);
+	border-radius: var(--radius-control);
+	background: var(--list-fill);
+}
+
+.convert-head {
+	flex: none;
+	overflow-x: hidden;
+	overflow-y: auto;
+	scrollbar-gutter: stable;
+	border-bottom: 1px solid var(--line);
+}
+
+.convert-body {
+	flex: 1 1 auto;
+	min-height: 0;
+	overflow-x: hidden;
+	overflow-y: auto;
+	scrollbar-gutter: stable;
 }
 
 .convert-table table {
@@ -2242,10 +2315,9 @@ button:not(:disabled):active {
 }
 
 .convert-table th {
-	position: sticky;
-	top: 0;
-	z-index: 1;
-	background: var(--well-fill);
+	border-bottom: 0;
+	background: transparent;
+	color: var(--text-secondary);
 	font-weight: 500;
 }
 
@@ -2261,11 +2333,15 @@ button:not(:disabled):active {
 
 .convert-table th:nth-child(2),
 .convert-table th:nth-child(3),
-.convert-table th:nth-child(4) {
+.convert-table th:nth-child(4),
+.convert-table col:nth-child(2),
+.convert-table col:nth-child(3),
+.convert-table col:nth-child(4) {
 	width: calc(var(--convert-control-width) + 16px);
 }
 
-.convert-table th:last-child {
+.convert-table th:last-child,
+.convert-table col:last-child {
 	width: 48px;
 }
 
@@ -2279,7 +2355,7 @@ button:not(:disabled):active {
 	font: inherit;
 	border: 1px solid var(--field-border);
 	border-radius: var(--radius-control);
-	background-color: var(--control-fill);
+	background-color: var(--field-bg);
 	color: inherit;
 	transition: border-color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
 }
@@ -2291,6 +2367,14 @@ button:not(:disabled):active {
 .convert-table input {
 	text-align: center;
 	font-variant-numeric: tabular-nums;
+}
+
+.convert-table select:not([multiple]):not([size]) {
+	padding: 0 18px 0 6px;
+	text-align: center;
+	text-align-last: center;
+	background-position: right 5px center;
+	background-size: 10px 10px;
 }
 
 .convert-format {
@@ -2467,9 +2551,11 @@ button:not(:disabled):active {
 }
 
 @media (max-width: 620px) {
+	.convert-head,
+	.convert-table colgroup { display: none; }
+	.convert-body { scrollbar-gutter: auto; }
 	.convert-table table,
 	.convert-table tbody { display: block; }
-	.convert-table thead { display: none; }
 	.convert-table tr {
 		display: grid;
 		grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -2621,6 +2707,7 @@ button:not(:disabled):active {
 	overscroll-behavior: contain;
 	border: 1px solid var(--line);
 	border-radius: var(--radius-control);
+	background: var(--list-fill);
 	margin-bottom: 8px;
 }
 
@@ -2715,10 +2802,6 @@ button:not(:disabled):active {
 	display: block;
 	width: 100%;
 	height: 100%;
-}
-
-.create-image-paper[hidden] {
-	display: none;
 }
 
 .create-image-details {
@@ -2887,7 +2970,7 @@ button:not(:disabled):active {
 	padding: 0 8px;
 	border: 1px solid var(--field-border);
 	border-radius: var(--radius-control);
-	background-color: var(--control-fill);
+	background-color: var(--field-bg);
 	color: var(--text);
 	transition: border-color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
 }
@@ -3111,7 +3194,7 @@ button:not(:disabled):active {
 	padding: 3px;
 	border: 1px solid var(--field-border);
 	border-radius: var(--radius-control);
-	background: var(--control-fill);
+	background: var(--field-bg);
 	cursor: pointer;
 	transition: border-color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
 }
@@ -3123,6 +3206,7 @@ button:not(:disabled):active {
 
 .form-dialog .color-input:not(:disabled):focus {
 	border-color: var(--accent);
+	background: var(--field-bg-focus);
 	box-shadow: var(--field-focus-ring);
 	outline: none;
 }
@@ -3176,12 +3260,12 @@ button:not(:disabled):active {
 .form-row input[type="range"]::-webkit-slider-runnable-track {
 	height: 4px;
 	border-radius: 999px;
-	background: color-mix(in srgb, var(--text) 14%, transparent);
+	background: var(--range-track);
 	transition: background-color 0.12s ease;
 }
 
 .form-row input[type="range"]:not(:disabled):hover::-webkit-slider-runnable-track {
-	background: color-mix(in srgb, var(--text) 20%, transparent);
+	background: var(--range-track-hover);
 }
 
 .form-row input[type="range"]::-webkit-slider-thumb {
@@ -3210,7 +3294,12 @@ button:not(:disabled):active {
 .form-row input[type="range"]::-moz-range-track {
 	height: 4px;
 	border-radius: 999px;
-	background: color-mix(in srgb, var(--text) 14%, transparent);
+	background: var(--range-track);
+	transition: background-color 0.12s ease;
+}
+
+.form-row input[type="range"]:not(:disabled):hover::-moz-range-track {
+	background: var(--range-track-hover);
 }
 
 .form-row input[type="range"]::-moz-range-thumb {
@@ -3269,10 +3358,6 @@ button:not(:disabled):active {
 	gap: 8px;
 }
 
-.form-unit > [hidden] {
-	display: none;
-}
-
 .form-unit > span:not(.settings-readonly) {
 	color: var(--text-muted);
 	white-space: nowrap;
@@ -3286,7 +3371,7 @@ button:not(:disabled):active {
 	height: var(--control-height);
 	border: 1px solid var(--field-border);
 	border-radius: var(--radius-control);
-	background: var(--control-fill);
+	background: var(--field-bg);
 	overflow: hidden;
 	transition: border-color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
 }
@@ -3298,7 +3383,7 @@ button:not(:disabled):active {
 
 .form-unit:has(> input:not([type="checkbox"], [type="radio"], [type="file"], [type="color"]) + span:last-child:not(.settings-readonly)):not(:has(> input[data-invalid="true"])):focus-within {
 	border-color: var(--accent);
-	background-color: var(--control-fill);
+	background-color: var(--field-bg-focus);
 	box-shadow: var(--field-focus-ring);
 }
 
@@ -3472,6 +3557,15 @@ body[data-hide-meta] .meta-panel {
 .assistant-messages {
 	display: flex;
 	flex-direction: column;
+	flex: 1 1 auto;
+	min-height: 0;
+	overflow: hidden;
+	user-select: text;
+}
+
+.ai-session-pane {
+	display: flex;
+	flex-direction: column;
 	gap: 10px;
 	padding: 10px 12px;
 	flex: 1 1 auto;
@@ -3484,6 +3578,11 @@ body[data-hide-meta] .meta-panel {
 	font-size: 12px;
 	line-height: 1.55;
 	word-break: break-word;
+}
+
+.ai-msg:not(:last-child) {
+	content-visibility: auto;
+	contain-intrinsic-size: auto 88px;
 }
 
 .ai-msg-user {
@@ -3731,13 +3830,13 @@ body[data-hide-meta] .meta-panel {
 	flex-direction: column;
 	border: 1px solid var(--field-border);
 	border-radius: var(--radius-control);
-	background: var(--control-fill);
+	background: var(--field-bg);
 	transition: border-color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
 }
 
 .assistant-box.drag-over {
 	border-color: var(--accent);
-	background: color-mix(in srgb, var(--accent-soft) 45%, var(--control-fill));
+	background: color-mix(in srgb, var(--accent-soft) 45%, var(--field-bg));
 }
 
 .assistant-attachments:not([hidden]) {
@@ -3898,10 +3997,6 @@ body[data-hide-meta] .meta-panel {
 	transition: background-color 0.14s ease, color 0.14s ease;
 }
 
-.assistant-metrics[hidden] {
-	display: none;
-}
-
 .assistant-metrics:hover {
 	background: var(--hover-fill);
 	color: var(--text);
@@ -3925,10 +4020,6 @@ body[data-hide-meta] .meta-panel {
 	white-space: nowrap;
 	pointer-events: none;
 	user-select: none;
-}
-
-.assistant-metrics-tip[hidden] {
-	display: none;
 }
 
 .assistant-send {
@@ -4003,7 +4094,7 @@ body[data-hide-meta] .meta-panel {
 	height: var(--control-height);
 	border: 1px solid var(--field-border);
 	border-radius: var(--radius-control);
-	background: var(--control-fill);
+	background: var(--field-bg);
 	overflow: hidden;
 	transition: border-color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
 }
@@ -4141,43 +4232,43 @@ body[data-hide-meta] .meta-panel {
 }
 
 @supports selector(::-webkit-scrollbar) {
-	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .size-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-content, .assistant-messages, .ai-think-body, .assistant-model-menu)::-webkit-scrollbar {
+	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .size-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-content, .assistant-messages, .ai-session-pane, .ai-think-body, .assistant-model-menu)::-webkit-scrollbar {
 		width: 6px;
 		height: 6px;
 	}
 
-	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .size-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-content, .assistant-messages, .ai-think-body, .assistant-model-menu)::-webkit-scrollbar-button {
+	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .size-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-content, .assistant-messages, .ai-session-pane, .ai-think-body, .assistant-model-menu)::-webkit-scrollbar-button {
 		display: none;
 		width: 0;
 		height: 0;
 	}
 
-	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .size-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-content, .assistant-messages, .ai-think-body, .assistant-model-menu)::-webkit-scrollbar-track,
-	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .size-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-content, .assistant-messages, .ai-think-body, .assistant-model-menu)::-webkit-scrollbar-corner {
+	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .size-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-content, .assistant-messages, .ai-session-pane, .ai-think-body, .assistant-model-menu)::-webkit-scrollbar-track,
+	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .size-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-content, .assistant-messages, .ai-session-pane, .ai-think-body, .assistant-model-menu)::-webkit-scrollbar-corner {
 		background: transparent;
 	}
 
-	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .size-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-content, .assistant-messages, .ai-think-body, .assistant-model-menu)::-webkit-scrollbar-thumb {
+	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .size-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-content, .assistant-messages, .ai-session-pane, .ai-think-body, .assistant-model-menu)::-webkit-scrollbar-thumb {
 		background: color-mix(in srgb, var(--text) 16%, transparent);
 		border-radius: 999px;
 	}
 
-	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .size-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-content, .assistant-messages, .ai-think-body, .assistant-model-menu):hover::-webkit-scrollbar-thumb {
+	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .size-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-content, .assistant-messages, .ai-session-pane, .ai-think-body, .assistant-model-menu):hover::-webkit-scrollbar-thumb {
 		background: color-mix(in srgb, var(--text) 30%, transparent);
 	}
 
-	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .size-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-content, .assistant-messages, .ai-think-body, .assistant-model-menu)::-webkit-scrollbar-thumb:active {
+	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .size-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-content, .assistant-messages, .ai-session-pane, .ai-think-body, .assistant-model-menu)::-webkit-scrollbar-thumb:active {
 		background: color-mix(in srgb, var(--text) 42%, transparent);
 	}
 }
 
 @supports not selector(::-webkit-scrollbar) {
-	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .size-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-content, .assistant-messages, .ai-think-body, .assistant-model-menu) {
+	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .size-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-content, .assistant-messages, .ai-session-pane, .ai-think-body, .assistant-model-menu) {
 		scrollbar-width: thin;
 		scrollbar-color: color-mix(in srgb, var(--text) 16%, transparent) transparent;
 	}
 
-	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .size-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-content, .assistant-messages, .ai-think-body, .assistant-model-menu):hover {
+	:is(.scrollbar-probe, .form-dialog, .form-dialog *, .font-listbox, .size-listbox, .dropdown-list, .navigation-content, .viewer-panel, .annotation-summary-list, .search-results, .editor-toolbar, .document-list, .meta-content, .assistant-messages, .ai-session-pane, .ai-think-body, .assistant-model-menu):hover {
 		scrollbar-color: color-mix(in srgb, var(--text) 30%, transparent) transparent;
 	}
 }
@@ -4310,7 +4401,7 @@ body[data-hide-meta] .meta-panel {
 	height: 28px;
 	padding-left: 8px;
 	border: 1px solid var(--field-border);
-	background-color: var(--control-fill);
+	background-color: var(--field-bg);
 	color: var(--text);
 	font-size: 12px;
 	transition: border-color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
@@ -4335,24 +4426,34 @@ body[data-hide-meta] .meta-panel {
 }
 
 .resource-heading {
-	position: sticky;
-	top: 0;
-	z-index: 1;
-	background: var(--well-fill);
+	flex: none;
+	overflow-x: hidden;
+	overflow-y: auto;
+	scrollbar-gutter: stable;
+	background: transparent;
+	color: var(--text-secondary);
+	font-weight: 500;
 	border-bottom: 1px solid var(--line);
 }
 
 .resource-list-container {
+	display: flex;
+	flex-direction: column;
 	max-height: 260px;
-	overflow: auto;
-	scroll-padding-top: 40px;
+	overflow: hidden;
 	border: 1px solid var(--line);
 	border-radius: var(--radius-control);
+	background: var(--list-fill);
 	margin-bottom: 12px;
 }
 
 .resource-list-body {
 	position: relative;
+	flex: 1 1 auto;
+	min-height: 0;
+	overflow-x: hidden;
+	overflow-y: auto;
+	scrollbar-gutter: stable;
 }
 
 .resource-empty {
@@ -4362,10 +4463,6 @@ body[data-hide-meta] .meta-panel {
 	place-items: center;
 	color: var(--text-muted);
 	pointer-events: none;
-}
-
-.resource-empty[hidden] {
-	display: none;
 }
 
 .resource-list {
@@ -4386,10 +4483,18 @@ body[data-hide-meta] .meta-panel {
 	width: 100%;
 	border: 0;
 	border-bottom: 1px solid var(--line);
-	background: var(--control-fill);
+	background: transparent;
 	color: inherit;
 	font: inherit;
 	cursor: pointer;
+}
+
+.resource-option:not(:disabled):hover {
+	background: var(--hover-fill);
+}
+
+.resource-option:not([data-selected="true"]):not(:disabled):active {
+	background: var(--btn-subtle-active);
 }
 
 .resource-option span {
@@ -4424,10 +4529,6 @@ body[data-hide-meta] .meta-panel {
 
 .resource-actions > #resourceClose {
 	margin-left: auto;
-}
-
-.resource-actions > [hidden] {
-	display: none;
 }
 
 .resource-target {
@@ -4475,10 +4576,6 @@ body[data-hide-meta] .meta-panel {
 	overflow: auto;
 	border-radius: var(--radius-control);
 	background: var(--well-fill);
-}
-
-.resource-viewer[hidden] {
-	display: none;
 }
 
 .resource-viewer img,
@@ -4546,10 +4643,6 @@ body[data-hide-meta] .meta-panel {
 	overflow-x: auto;
 	overscroll-behavior-x: contain;
 	scrollbar-width: thin;
-}
-
-.panel-tabs[hidden] {
-	display: none;
 }
 
 .panel-tabs > .button {
@@ -4635,7 +4728,11 @@ body[data-hide-meta] .meta-panel {
 	padding: 4px;
 	border-bottom: 1px solid var(--line);
 	text-align: left;
-	font-weight: normal;
+}
+
+.invoice-table th {
+	color: var(--text-secondary);
+	font-weight: 500;
 }
 
 .invoice-table th:first-child {
@@ -4731,8 +4828,7 @@ body[data-hide-meta] .meta-panel {
 	overflow-wrap: anywhere;
 }
 
-.settings-location:empty,
-.settings-location[hidden] {
+.settings-location:empty {
 	display: none;
 }
 
@@ -4804,10 +4900,7 @@ body[data-hide-meta] .meta-panel {
 	padding-inline: 10px;
 }
 
-.settings-dialog .settings-section[hidden],
-.settings-dialog .settings-section-actions[hidden],
-.settings-dialog .settings-section-actions:empty,
-.settings-dialog .settings-section-actions > [hidden] {
+.settings-dialog .settings-section-actions:empty {
 	display: none;
 }
 
@@ -4981,6 +5074,7 @@ body[data-hide-meta] .meta-panel {
 	margin-bottom: 12px;
 	border: 1px solid var(--line);
 	border-radius: var(--radius-control);
+	background: var(--list-fill);
 	overflow: auto;
 }
 
@@ -4994,7 +5088,7 @@ body[data-hide-meta] .meta-panel {
 	padding: 8px 10px;
 	border: 0;
 	border-bottom: 1px solid var(--line);
-	background: var(--control-fill);
+	background: transparent;
 	text-align: left;
 }
 
@@ -5011,7 +5105,11 @@ body[data-hide-meta] .meta-panel {
 }
 
 #importDocuments label:hover {
-	background: var(--selected-fill);
+	background: var(--hover-fill);
+}
+
+#importDocuments label:active {
+	background: var(--btn-subtle-active);
 }
 
 #importDocuments input {
@@ -5027,12 +5125,17 @@ body[data-hide-meta] .meta-panel {
 	border-bottom: 0;
 }
 
-.document-entry:not(:disabled):hover,
-.document-entry[data-selected="true"] {
-	background: var(--selected-fill);
+.document-entry:not(:disabled):hover {
+	background: var(--hover-fill);
 }
 
-.document-entry[data-selected="true"] {
+.document-entry:not([data-selected="true"]):not(:disabled):active {
+	background: var(--btn-subtle-active);
+}
+
+.document-entry[data-selected="true"],
+.document-entry[data-selected="true"]:not(:disabled):hover {
+	background: var(--selected-fill);
 	color: var(--accent-strong);
 }
 
@@ -5081,7 +5184,7 @@ body[data-hide-meta] .meta-panel {
 }
 
 .annotation-summary:hover {
-	background: color-mix(in srgb, var(--hover-fill) 78%, transparent);
+	background: var(--hover-fill);
 }
 
 .annotation-summary-head {
@@ -5342,7 +5445,7 @@ body[data-hide-meta] .meta-panel {
 }
 
 button.outline-toggle:not(:disabled):hover {
-	background: color-mix(in srgb, var(--text) 7%, transparent);
+	background: var(--hover-fill);
 	color: var(--accent-strong);
 }
 
@@ -5391,7 +5494,7 @@ button.outline-toggle:not(:disabled):hover {
 }
 
 .outline-row:has(> button.outline-link):hover {
-	background: color-mix(in srgb, var(--hover-fill) 78%, transparent);
+	background: var(--hover-fill);
 }
 
 .outline-row:has(> button.outline-link:not(:disabled):active) {
@@ -5472,10 +5575,6 @@ button.outline-toggle:not(:disabled):hover {
 	font-size: 12px;
 }
 
-.search-pager[hidden] {
-	display: none;
-}
-
 .search-form {
 	display: flex;
 	gap: 6px;
@@ -5490,7 +5589,7 @@ button.outline-toggle:not(:disabled):hover {
 	padding: 0 8px;
 	border: 1px solid var(--field-border);
 	border-radius: var(--radius-control);
-	background: var(--control-fill);
+	background: var(--field-bg);
 	color: var(--text);
 	font-size: 13px;
 	appearance: none;
@@ -5521,10 +5620,6 @@ button.outline-toggle:not(:disabled):hover {
 
 .search-replace {
 	flex-shrink: 0;
-}
-
-.search-replace[hidden] {
-	display: none;
 }
 
 .search-replace-actions {
@@ -5609,7 +5704,7 @@ button.outline-toggle:not(:disabled):hover {
 }
 
 .search-result:not(:disabled):hover {
-	background: color-mix(in srgb, var(--hover-fill) 78%, transparent);
+	background: var(--hover-fill);
 }
 
 .search-result:not(:disabled):active {
@@ -5774,11 +5869,6 @@ button.outline-toggle:not(:disabled):hover {
 	transition: none;
 }
 
-.page-list-item:not(:disabled):active {
-	background: var(--hover-fill);
-	color: var(--text);
-}
-
 .page-list-placeholder {
 	padding: 20px 12px;
 	color: var(--text-muted);
@@ -5791,10 +5881,15 @@ button.outline-toggle:not(:disabled):hover {
 	background: var(--hover-fill);
 }
 
+.page-list-item:not([data-pressed="true"]):not(:disabled):active {
+	background: var(--btn-subtle-active);
+	color: var(--text);
+}
+
 .page-list-item.pair-active,
 .page-list-item[data-pair-current] {
 	border-color: var(--line);
-	background: color-mix(in srgb, var(--accent-soft) 45%, transparent);
+	background: var(--mixed-fill);
 }
 
 .page-list-item.pair-active:not(:disabled):hover,
@@ -5940,10 +6035,6 @@ button.outline-toggle:not(:disabled):hover {
 	display: none;
 }
 
-.xlsx-sheet-bar[hidden] {
-	display: none;
-}
-
 .xlsx-sheet-tab {
 	position: relative;
 	display: inline-flex;
@@ -6036,29 +6127,6 @@ button.outline-toggle:not(:disabled):hover {
 	text-align: center;
 }
 
-.appearance-choices > [hidden],
-.empty-state[hidden],
-.editor-group > [hidden],
-.panel-row > [hidden],
-.panel-actions > [hidden],
-.document-row[hidden],
-.document-row > [hidden],
-.meta-list > [hidden],
-.navigation-tabs[hidden],
-.page-selection-tools[hidden],
-.form-row[hidden],
-.form-pair[hidden],
-.form-actions > [hidden],
-.document-actions > [hidden],
-.annotation-detail[hidden],
-.tool-group[hidden],
-.page-list[hidden],
-.page-frame[hidden],
-.progress-panel > [hidden],
-.progress-panel[hidden] {
-	display: none;
-}
-
 .progress-panel {
 	position: fixed;
 	left: 50%;
@@ -6108,7 +6176,7 @@ button.outline-toggle:not(:disabled):hover {
 	height: 4px;
 	border-radius: 999px;
 	overflow: hidden;
-	background: color-mix(in srgb, var(--text) 10%, transparent);
+	background: var(--range-track);
 }
 
 .progress-bar {
@@ -7050,7 +7118,6 @@ audio.page-media {
 .signature-row:hover,
 .font-row:hover {
 	border-color: var(--line-strong);
-	background: var(--control-fill);
 }
 
 .doc-font-row.missing {
@@ -7460,7 +7527,7 @@ audio.page-media {
 	padding: 0 8px;
 	border: 1px solid var(--field-border);
 	border-radius: var(--radius-control);
-	background: var(--control-fill);
+	background: var(--field-bg);
 	color: var(--text);
 	font-size: 12px;
 	transition: border-color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
@@ -7502,7 +7569,7 @@ audio.page-media {
 	padding: 10px;
 	border: 1px dashed var(--field-border);
 	border-radius: var(--radius-control);
-	background: color-mix(in srgb, var(--text) 1.5%, transparent);
+	background: var(--well-fill);
 	color: var(--text-muted);
 	font-size: 13px;
 	text-align: center;
@@ -7752,7 +7819,8 @@ audio.page-media {
 
 	:root[data-window-material] :is(.page-list-panel, .meta-panel) {
 		background: var(--popup-fill);
-		backdrop-filter: blur(32px) saturate(140%);
+		backdrop-filter: var(--popup-backdrop);
+		box-shadow: var(--shadow-soft), var(--popup-highlight);
 	}
 
 	.page-list-panel {
@@ -8123,6 +8191,11 @@ audio.page-media {
 	color: var(--accent-strong);
 }
 
+.appearance-navigation button[data-selected="true"]:not(:disabled):active {
+	background: var(--btn-selected-active);
+	color: var(--accent-strong);
+}
+
 .appearance-stage {
 	position: relative;
 	display: flex;
@@ -8161,10 +8234,16 @@ audio.page-media {
 		grid-template-rows: auto minmax(0, 1fr);
 	}
 	.appearance-navigation {
-		flex-direction: row;
-		flex-wrap: wrap;
+		display: grid;
+		grid-template-columns: repeat(3, minmax(0, 1fr));
+		gap: 4px;
 		border-right: 0;
 		border-bottom: 1px solid var(--line);
+	}
+	.appearance-navigation button {
+		justify-content: center;
+		text-align: center;
+		padding: 0 8px;
 	}
 	.appearance-dialog .association-row,
 	.appearance-dialog .compatibility-row,
@@ -8267,7 +8346,7 @@ audio.page-media {
 	padding: 0 8px;
 	border: 1px solid var(--field-border);
 	border-radius: var(--radius-control);
-	background: var(--control-fill);
+	background: var(--field-bg);
 	font-variant-numeric: tabular-nums;
 	flex: none;
 	transition: border-color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
@@ -8398,7 +8477,7 @@ audio.page-media {
 	padding: 0 8px;
 	border: 1px solid var(--field-border);
 	border-radius: var(--radius-control);
-	background: var(--control-fill);
+	background: var(--field-bg);
 	color: var(--text);
 	font-variant-numeric: tabular-nums;
 	text-overflow: ellipsis;
@@ -8558,11 +8637,6 @@ select:not([multiple]):not([size])::picker-icon {
 
 .stamp-action-group {
 	display: contents;
-}
-
-.stamp-pane[hidden],
-.stamp-action-group[hidden] {
-	display: none;
 }
 
 @media (max-width: 560px) {
@@ -8756,7 +8830,7 @@ select:not([multiple]):not([size])::picker-icon {
 
 .table-border-sides .button[data-pressed="mixed"]:not(:disabled) {
 	border: 1px dashed color-mix(in srgb, var(--accent) 55%, transparent);
-	background: color-mix(in srgb, var(--accent-soft) 55%, transparent);
+	background: var(--mixed-fill);
 	color: var(--accent-strong);
 }
 
@@ -8842,7 +8916,7 @@ select:not([multiple]):not([size])::picker-icon {
 	height: 18px;
 	border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
 	border-radius: var(--radius-control);
-	background: var(--popup-fill);
+	background: var(--popup);
 	color: var(--accent-strong);
 	display: grid;
 	place-items: center;
@@ -8896,7 +8970,7 @@ select:not([multiple]):not([size])::picker-icon {
 
 :root[data-theme="dark"] .edit-table-col-sel:hover,
 :root[data-theme="dark"] .edit-table-row-sel:hover {
-	background: color-mix(in srgb, var(--popup-fill) 92%, var(--accent));
+	background: color-mix(in srgb, var(--popup) 92%, var(--accent));
 	box-shadow: 0 0 0 calc(1px / var(--table-ui-scale)) color-mix(in srgb, var(--accent) 45%, var(--line));
 }
 
@@ -8913,7 +8987,7 @@ select:not([multiple]):not([size])::picker-icon {
 	height: 15px;
 	border-radius: 50%;
 	border: 1px solid var(--accent);
-	background: var(--popup-fill);
+	background: var(--popup);
 	color: var(--accent-strong);
 	font-size: 11px;
 	line-height: 1;
@@ -9062,11 +9136,6 @@ select:not([multiple]):not([size])::picker-icon {
 	margin: 0;
 }
 
-.hf-opt-rule-row[hidden],
-.hf-rule-bar [hidden] {
-	display: none;
-}
-
 .hf-rule-bar {
 	display: grid;
 	grid-template-columns: minmax(0, 1fr) auto auto;
@@ -9082,10 +9151,6 @@ select:not([multiple]):not([size])::picker-icon {
 	display: flex;
 	flex-direction: column;
 	gap: 10px;
-}
-
-.hf-opt-pane[hidden] {
-	display: none;
 }
 
 .hf-opt-pane .form-row {
@@ -9314,20 +9379,12 @@ select:not([multiple]):not([size])::picker-icon {
 	box-shadow: var(--shadow-flyout);
 }
 
-.edit-hf-tip[hidden] {
-	display: none;
-}
-
 .ofd-svg .hf-editing-hidden {
 	visibility: hidden !important;
 }
 
 .barcode-dialog {
 	width: 380px;
-}
-
-.barcode-dialog .form-row[hidden] {
-	display: none;
 }
 
 .barcode-dialog textarea {
@@ -9441,10 +9498,6 @@ select:not([multiple]):not([size])::picker-icon {
 	color: var(--text-muted);
 	font-size: 12px;
 	pointer-events: none;
-}
-
-.barcode-preview-hint[hidden] {
-	display: none;
 }
 
 #barcodeStatus {

@@ -8,6 +8,6 @@ import (
 	"github.com/xiaoqidun/guigo"
 )
 
-func setGTK3Headers(http.Header, bool) {}
+func setGTK3Headers(http.Header, bool, []byte) {}
 
 func configureGTK3Resources(*guigo.WindowOptions) {}
