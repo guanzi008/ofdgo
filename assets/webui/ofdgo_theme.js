@@ -92,6 +92,30 @@
 	let material = root.dataset.windowChoice || "solid";
 	let hostDark = typeof window.__OFDGO_HOST_DARK__ === "boolean" ? window.__OFDGO_HOST_DARK__ : null;
 	let host = null, report = null, pending = Promise.resolve(), revision = 0, committed = null, unsubscribeTheme = null;
+	const boundMaterialButtons = new WeakSet();
+	function applyInitialCompactLayout() {
+		if (!matchMedia("(max-width: 900px)").matches) return;
+		const hideDrawers = () => {
+			if (!document.body) return false;
+			document.body.setAttribute("data-hide-pages", "");
+			document.body.setAttribute("data-hide-meta", "");
+			return true;
+		};
+		if (hideDrawers()) return;
+		if (typeof MutationObserver === "function") {
+			const observer = new MutationObserver(() => {
+				if (hideDrawers()) observer.disconnect();
+			});
+			observer.observe(root, { childList: true });
+			document.addEventListener("DOMContentLoaded", () => {
+				observer.disconnect();
+				hideDrawers();
+			}, { once: true });
+		} else if (document.readyState === "loading") {
+			document.addEventListener("DOMContentLoaded", hideDrawers, { once: true });
+		}
+	}
+	applyInitialCompactLayout();
 	function setRootPropIfChanged(name, value) {
 		if (root.style.getPropertyValue(name).trim() !== value) root.style.setProperty(name, value);
 	}
@@ -123,10 +147,17 @@
 	function apply() {
 		root.dataset.themeMode = mode;
 		const dark = mode === "system" ? (hostDark !== null ? hostDark : preference.matches) : mode === "dark";
-		root.dataset.theme = dark ? "dark" : "light";
-		document.querySelector('meta[name="theme-color"]').content = root.dataset.theme === "dark" ? "#272e33" : "#fafbfc";
+		const nextTheme = dark ? "dark" : "light";
+		const switched = Boolean(root.dataset.theme && root.dataset.theme !== nextTheme);
+		if (switched) root.setAttribute("data-theme-switching", "");
+		root.dataset.theme = nextTheme;
+		document.querySelector('meta[name="theme-color"]').content = dark ? "#222528" : "#fbfcfd";
 		for (const button of document.querySelectorAll("[data-theme-choice]")) button.dataset.pressed = String(button.dataset.themeChoice === mode);
 		for (const button of document.querySelectorAll("[data-material-choice]")) button.dataset.pressed = String(button.dataset.materialChoice === material);
+		if (switched) {
+			void root.offsetHeight;
+			root.removeAttribute("data-theme-switching");
+		}
 	}
 	function sync() {
 		if (!host) return;
@@ -180,7 +211,10 @@
 			document.querySelector(".appearance-material").hidden = false;
 			for (const button of document.querySelectorAll("[data-material-choice]")) {
 				button.hidden = !materials.includes(button.dataset.materialChoice);
-				button.addEventListener("click", () => { material = button.dataset.materialChoice; apply(); sync(); });
+				if (!boundMaterialButtons.has(button)) {
+					boundMaterialButtons.add(button);
+					button.addEventListener("click", () => { material = button.dataset.materialChoice; apply(); sync(); });
+				}
 			}
 		}
 		apply();

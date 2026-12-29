@@ -228,6 +228,8 @@ func richShapeLine(chars []rune, owners []int, value RichText, metrics []richMet
 				end++
 			}
 			font := metrics[owner].font
+			synBold := options.SyntheticBoldAdvance && metrics[owner].bold
+			boldExtra := format.Size * richSyntheticBoldAdvanceRatio
 			span := richSpan{start: start, end: end, owner: owner, rtl: part.Direction.Progression() == di.TowardTopLeft}
 			if options.Shape || options.Shaping != (TextShapeOptions{}) {
 				settings := options.Shaping
@@ -258,6 +260,9 @@ func richShapeLine(chars []rune, owners []int, value RichText, metrics []richMet
 				if err != nil {
 					return nil, nil, err
 				}
+				if synBold {
+					applySyntheticBoldClusterAdvances(chars[start:end], glyphs, steps, boldExtra)
+				}
 				span.glyphs = glyphs
 				copy(advances[start:end], steps)
 			} else {
@@ -269,6 +274,9 @@ func richShapeLine(chars []rune, owners []int, value RichText, metrics []richMet
 						missing = append(missing, char)
 					}
 					step := float64(font.GlyphAdvance(id)) * format.Size / float64(font.UnitsPerEm())
+					if synBold && isSyntheticBoldAdvanceRune(char) && step > 0 {
+						step += boldExtra
+					}
 					span.glyphs = append(span.glyphs, ShapedGlyph{Glyph: id, Cluster: i, VisualOrder: i, X: x, Advance: step})
 					advances[start+i] = step
 					x += step
@@ -758,6 +766,47 @@ func (e *Editor) ImportRichText(value RichText, fonts map[string][]byte) (RichTe
 	return value, nil
 }
 
+// LayoutRichText 生成局部坐标的标准文字和路径，不修改页面或编辑历史
+// 边界包含内容的排版高度和溢出墨迹，不包含空余段落宽度，可能有负的X或Y
+// 非标准RGB文档按需复用或注册RGB颜色空间，返回对象可直接用于当前文档
+// 注册不产生修订或撤销记录；失败时不保留新增资源和资源编号
+// 提交对象后应创建新的Reader；已有Reader是独立快照，不包含新注册的资源
+// 返回值的资源编号属于当前资源视图，切换文档、版本或替换资源快照后须重新排版
+// 入参: value 富文本内容, width 段落排版宽度
+// 返回: []GraphicObject 生成的标准图元, Box 局部边界, error 排版或资源错误
+func (e *Editor) LayoutRichText(value RichText, width float64) ([]GraphicObject, Box, error) {
+	result, err := e.layoutRichText(value, width)
+	if err != nil {
+		return nil, Box{}, err
+	}
+	err = e.Transaction(func(editor *Editor) error {
+		for i := range result.objects {
+			if err := editor.richTextColors(&result.objects[i]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, Box{}, err
+	}
+	return result.objects, result.bounds, nil
+}
+
+// ShapeText 返回区间相对簇索引，同时保留完整行提供的上下文
+// 入参: _ 忽略的局部字符串, size 字号
+// 返回: []ShapedGlyph 塑形字形列表, error 塑形错误
+func (s richContextShaper) ShapeText(_ string, size float64) ([]ShapedGlyph, error) {
+	glyphs, err := s.ShapeTextRun(s.text, s.start, s.end, size, s.options)
+	if err != nil {
+		return nil, err
+	}
+	for i := range glyphs {
+		glyphs[i].Cluster -= s.start
+	}
+	return glyphs, nil
+}
+
 // validate 校验完整文字格式，不解析文档资源
 // 返回: error 格式错误
 func (f TextFormat) validate() error {
@@ -839,47 +888,6 @@ func (p TextFormatPatch) apply(f TextFormat) TextFormat {
 	return f
 }
 
-// LayoutRichText 生成局部坐标的标准文字和路径，不修改页面或编辑历史
-// 边界包含内容的排版高度和溢出墨迹，不包含空余段落宽度，可能有负的X或Y
-// 非标准RGB文档按需复用或注册RGB颜色空间，返回对象可直接用于当前文档
-// 注册不产生修订或撤销记录；失败时不保留新增资源和资源编号
-// 提交对象后应创建新的Reader；已有Reader是独立快照，不包含新注册的资源
-// 返回值的资源编号属于当前资源视图，切换文档、版本或替换资源快照后须重新排版
-// 入参: value 富文本内容, width 段落排版宽度
-// 返回: []GraphicObject 生成的标准图元, Box 局部边界, error 排版或资源错误
-func (e *Editor) LayoutRichText(value RichText, width float64) ([]GraphicObject, Box, error) {
-	result, err := e.layoutRichText(value, width)
-	if err != nil {
-		return nil, Box{}, err
-	}
-	err = e.Transaction(func(editor *Editor) error {
-		for i := range result.objects {
-			if err := editor.richTextColors(&result.objects[i]); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, Box{}, err
-	}
-	return result.objects, result.bounds, nil
-}
-
-// ShapeText 返回区间相对簇索引，同时保留完整行提供的上下文
-// 入参: _ 忽略的局部字符串, size 字号
-// 返回: []ShapedGlyph 塑形字形列表, error 塑形错误
-func (s richContextShaper) ShapeText(_ string, size float64) ([]ShapedGlyph, error) {
-	glyphs, err := s.ShapeTextRun(s.text, s.start, s.end, size, s.options)
-	if err != nil {
-		return nil, err
-	}
-	for i := range glyphs {
-		glyphs[i].Cluster -= s.start
-	}
-	return glyphs, nil
-}
-
 // layoutRichText 统一计算段落换行、视觉顺序和基线，颜色资源由调用方绑定
 // 入参: value 富文本内容, width 段落排版宽度
 // 返回: richLayout 排版结果, error 校验或塑形错误
@@ -938,6 +946,13 @@ func (e *Editor) layoutRichText(value RichText, width float64) (richLayout, erro
 			_, advances, err := richShapeLine(paragraph, owners[start:end], value, metrics, local, face)
 			if err != nil {
 				return richLayout{}, err
+			}
+			if local.AutoSpace || local.CompressPunct {
+				paraSizes := make([]float64, len(paragraph))
+				for pi := range paragraph {
+					paraSizes[pi] = value.Runs[owners[start+pi]].Format.Size
+				}
+				applyEastAsianTextSpacing(paragraph, paraSizes, advances, local.AutoSpace, local.CompressPunct)
 			}
 			length := shapedLineWidth(paragraph, advances, local.LetterSpacing)
 			width = max(width, local.LeftIndent+local.RightIndent+max(0, local.FirstLineIndent)+1, local.LeftIndent+local.RightIndent+local.FirstLineIndent+length)
@@ -1196,21 +1211,48 @@ func (e *Editor) layoutRichText(value RichText, width float64) (richLayout, erro
 // 返回: bool 是否合成加粗, bool 是否合成斜体
 func (e *Editor) richSynthetic(format TextFormat) (bool, bool) {
 	bold, italic := format.Bold, format.Italic
-	var definition *Font
-	for _, resource := range e.resources {
-		if resource.font != nil && resource.font.ID == format.Font {
-			definition = resource.font
-			break
-		}
+	if !bold && !italic {
+		return false, false
 	}
-	if definition == nil && e.source != nil {
-		definition = e.source.reader.fontDefinition(format.Font)
+	id := format.Font
+	if key := editorResourceID(id); key != "" {
+		id = key
+	}
+	var definition *Font
+	if id != "" {
+		for _, resource := range e.resources {
+			if resource.font != nil && (resource.font.ID == id || editorResourceID(resource.font.ID) == id) {
+				definition = resource.font
+				break
+			}
+		}
+		if definition == nil {
+			if localFont, ok := e.pageScopeFont(id); ok && localFont != nil {
+				definition = localFont
+			}
+		}
+		if definition == nil && e.source != nil && e.source.reader != nil {
+			definition = e.source.reader.fontDefinition(id)
+		}
 	}
 	if definition != nil {
 		bold = bold && !definition.Bold
 		italic = italic && !definition.Italic
-		if definition.FontFile == "" && basefont.NoSyntheticBold(definition.FontName, definition.FamilyName) {
+		if bold && basefont.NoSyntheticBold(definition.FontName, definition.FamilyName) {
 			bold = false
+		}
+	}
+	if (bold || italic) && id != "" {
+		if metrics, err := e.editorFont(id); err == nil {
+			if sfnt, ok := asSFNTFontMetrics(metrics); ok {
+				fontBold, fontItalic := sfnt.styleFlags()
+				if fontBold {
+					bold = false
+				}
+				if fontItalic {
+					italic = false
+				}
+			}
 		}
 	}
 	return bold, italic

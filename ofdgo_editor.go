@@ -983,6 +983,8 @@ func (e *Editor) StepPendingSource(ctx context.Context) (bool, error) {
 }
 
 // EnsureComplete 补齐全部尚未转换的懒加载源页面与延迟文档结构并释放导入会话，已完成时幂等返回nil
+// 入参: ctx 取消控制上下文
+// 返回: error 转换或关闭错误
 func (e *Editor) EnsureComplete(ctx context.Context) error {
 	if e == nil || e.pendingImport == nil {
 		return nil
@@ -1637,9 +1639,10 @@ func (e *Editor) UpdateText(page int, id, value, fontID string, size float64) er
 		return fmt.Errorf("object %q is not text", id)
 	}
 	object := copyEditorGraphicObject(layer.Objects[index])
+	before := cloneEditorData(*object.TextObject)
 	object.TextObject.Font, object.TextObject.Size = fontID, size
 	_, layout := object.TextObject.TextLayout()
-	if err := e.LayoutText(object.TextObject, value, layout); err != nil {
+	if err := e.layoutTextPreservingOrigin(object.TextObject, value, layout, before); err != nil {
 		return err
 	}
 	return e.UpdateObject(page, id, object)
@@ -1743,11 +1746,18 @@ func (e *Editor) AlignObject(page int, id, alignment string) error {
 // 入参: obj 文字对象, value 原文, options 段落排版选项
 // 返回: error 字体或排版错误
 func (e *Editor) LayoutText(obj *TextObject, value string, options TextLayout) error {
+	if obj == nil {
+		return LayoutText(obj, value, options, nil)
+	}
 	metrics, err := e.editorFont(obj.Font)
 	if err != nil {
 		return err
 	}
-	return LayoutText(obj, value, options, metrics)
+	synBold := false
+	if options.SyntheticBoldAdvance && obj.Weight >= 600 {
+		synBold, _ = e.richSynthetic(TextFormat{Font: obj.Font, Bold: true})
+	}
+	return layoutText(obj, value, options, metrics, synBold)
 }
 
 // addDecodedImage 注册图片并复用与编码数据一致的像素
@@ -1921,6 +1931,7 @@ func (e *Editor) newRenderer(reader *Reader) *Renderer {
 }
 
 // attachPendingImport 挂接懒加载导入会话并原子标记待物化状态
+// 入参: pending 待挂接的懒加载导入会话
 func (e *Editor) attachPendingImport(pending *editorPendingImport) {
 	if e == nil {
 		return
@@ -1973,6 +1984,7 @@ func (e *Editor) ensurePendingPageContext(ctx context.Context, index int) error 
 }
 
 // markPendingPageReady 为新完成懒加载物化的页面分配递增物化序号并记录初始干净页面
+// 入参: index 页面索引
 func (e *Editor) markPendingPageReady(index int) {
 	if e == nil || e.pendingImport == nil || index < 0 || index >= len(e.pages) {
 		return

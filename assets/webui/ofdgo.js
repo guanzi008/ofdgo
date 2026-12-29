@@ -135,7 +135,7 @@ let compatibilitySyncQueue = Promise.resolve();
 let assistantFeature = null;
 const credentialWaiters = [];
 const el = Object.assign(
-	Object.fromEntries("appearanceButton appearancePanel appearanceProgress appearanceSpinner appearanceStatus printButton printPanel documentTitleBar documentTabs documentNewTab aboutButton aboutPanel aboutVersion compatibilitySection compatibilityStampOpacity associationSection associationCategory printerSection printerCategory printerNotice printerState printerSystemRow printerSystemState printerInstallButton printerUninstallButton printerListenAddr printerLocalButton printerAllButton printerOutputState signButton signPanel signForm signCertificate signKey signKeyPassword signRoots signIntermediates signSeal signPlacementFields signPlacement signPages signX signY signWidth signHeight signMode signLock signPrepareAllRow signPrepareAll signEncryptionFields signEncryptionType signEncryptionUserRow signEncryptionUser signEncryptionPasswordRow signEncryptionPassword signEncryptionConfirmRow signEncryptionConfirm signEncryptionCertificatesRow signEncryptionCertificates signStatus signCancel verifyButton verifyPanel verifyForm verifyRoots verifyCerts verifyTimeRoots verifyTokens verifyCRLs verifyOCSP verifyTime verifyRequireTime verifyRequireRevocation verifyStatus verifyCancel securityPanel securityEncryption securityMethod securityMethodRow securityScheme securitySchemeRow encryptSaveButton credentialsPanel credentialsFileRow credentialsFile credentialsType credentialsTypeRow credentialsUserRow credentialsPasswordRow credentialsCertificateRow credentialsKeyRow credentialsCertificate credentialsKey credentialsKeyPassword credentialsKeyPasswordRow credentialsForm credentialsUser credentialsPassword credentialsStatus credentialsCancel encryptionPanel encryptionForm encryptionKeep encryptionCurrentRow encryptionCurrent encryptionChange encryptionCancel encryptionSubmit encryptionStatus encryptionType encryptionUserRow encryptionPasswordRow encryptionConfirmRow encryptionCertificatesRow encryptionCertificates encryptionUser encryptionPassword encryptionConfirm ofdInput ofdButton closeButton confirmPanel closePanel newButton editButton editNotice editorTools selectObjectButton deleteObjectButton editObjectButton copyObjectButton objectOrder objectAlign objectDistribute objectRotate objectFlip imageFit cropImageButton saveImageButton resetCropButton multiSelectButton textWrap textLineHeight textSpacing textFont textFontToggle textFontList paragraphButton infoButton documentSelect documentManageButton invoiceButton documentPanel documentForm documentList documentStatus documentClose documentRow documentAddButton documentImportButton documentDeleteButton documentUpButton documentDownButton versionManageButton versionTitle versionNameRow versionActions versionPanel versionForm versionNotice versionList versionName versionStatus versionAdd versionRename versionDefault versionDelete versionSelect versionExport versionClose infoPanel infoForm infoDocId infoTitle infoAuthor infoSubject infoAbstract infoCreationDate infoModDate infoDocUsage infoCover infoKeywordRows infoKeywordAdd infoCreator infoCreatorVersion infoCustomRows infoCustomAdd infoCancel infoStatus paragraphPanel paragraphForm paragraphCancel paragraphStatus leftIndent rightIndent firstLineIndent importPanel importTitle importForm importFile importRange importPagesRow importPages importPagesLabel importDocuments importPosition importPositionRow importOutlinesRow importOutlines importStatus importCancel importSubmit textSize textSizeToggle textSizeList textHighlight textColorButton textColor textReflow lineButton lineTool barcodeButton barcodeTool shapeButton shapeTool insertTableButton tableGridPopover tableGridSize tableGridMatrix tableGridCustom editorImageGroup editorTableGroup tableRowCol tableMergeButton tableBorder tableAlign tableSettingsButton tablePanel tableForm tablePanelTitle tableRowsInput tableColsInput tableHeightMode tablePadV tablePadH tableHeaderCheck tablePresetSelect tableStatus tableCancel tableSubmit tableBorderPanel tableBorderForm tableBorderStyle tableBorderWidth tableBorderColor tableBorderPreview tableBorderStatus tableBorderCancel tableBorderSubmit headerFooterPanel headerFooterForm editorHeaderFooterGroup eraseButton eraseMode shapeFill shapeFillLabel shapeFillColor shapeStroke shapeStrokeLabel shapeStrokeColor shapeWidth shapeGroupTitle undoButton redoButton insertTextButton insertImageButton addPageButton copyPageButton deletePageButton movePagePrevButton movePageNextButton pageSettingsButton batchPagesButton batchPagesPanel batchPagesForm batchPageAction batchPagesTitle batchPageRange batchPagePositionRow batchPagePosition batchPageRotateRow batchPageAngle batchPageCropRows batchCropTop batchCropBottom batchCropLeft batchCropRight batchPagesStatus batchPagesCancel batchPagesSubmit objectStyleButton copyStyleButton pasteStyleButton exportSelectionButton pasteIntoButton objectBoundsButton objectBoundsPanel objectBoundsForm objectBoundsCancel objectBoundsStatus objectX objectY objectWidth objectHeight objectAspect objectAngle objectSkewX objectSkewY objectStylePanel objectStyleForm groupObjectsButton ungroupObjectButton objectOpacity objectLinkFields objectLinkKind objectLinkAddress objectLinkPage objectLinkAddressRow objectLinkPageRow objectGradientFields gradientTarget objectBorderFields borderEnabled borderWidth borderColor borderColorOriginal borderHorizontal borderVertical patternTarget gradientKind gradientControls gradientAngle gradientStops gradientAdd objectPatternFields patternWidth patternHeight patternXStep patternYStep patternCTM objectStrokeFields objectDash objectDashRow objectDashPattern objectDashOffset objectCap objectJoin objectStyleStatus objectStyleCancel outlinePanel outlinePanelTitle outlineForm outlineTitle outlineParent outlinePosition outlinePositionRow outlinePage outlineStatus outlineCancel outlineSubmit pagePanel pageForm pagePortrait pageLandscape pageWidth pageRangeRow pageRange pageHeight pageRotateNone pageRotateCW pageRotateCCW pageRotate180 pageCropFields pageCropTop pageCropBottom pageCropLeft pageCropRight pageStatus pageCancel saveButton saveAsButton createPanel createTitle createMode createImages createImageQueue createImageList createImageAdd createImageOrder createPortrait createLandscape createSize createMargin createPosition createSubmit createForm createName createWidth createHeight createStatus createCancel insertPanel insertTitle insertForm insertImage insertFitRow insertFit insertStatus insertCancel insertSubmit barcodePanel barcodeForm barcodeTitle barcodeKind barcodeContent barcodeX barcodeY barcodeWidth barcodeHeight barcodeForeground barcodeBackground barcodeTransparent barcodeErrorRow barcodeErrorLevel barcodeShowTextRow barcodeShowText barcodePreview barcodePreviewStage barcodePreviewHint barcodeStatus barcodeCancel barcodeSubmit fontInput fontDirectoryInput togglePagesButton toggleMetaButton fontAddButton fontDirectoryButton localFontButton prevButton nextButton pageInput pageTotal zoomOutButton zoomInButton zoomLabel fitButton fitHeightButton rotateButton panButton continuousButton pageLayoutButton annotationButton imageDPI outputCompression compressionValue dpiValue exportButton exportPanel exportForm exportFormat exportDPIRow exportDPI exportOOXLayoutRow exportOOXLayout exportHTMLModeRow exportHTMLMode exportHTMLOutlineRow exportHTMLOutline exportOOXOptionsRow exportOOXEmbedFonts exportOOXPreserveVectors exportOOXDOCXRow exportOOXRevisionMode exportOOXCommentsRow exportOOXShowCommentsDefault exportOOXShowCommentsOn exportOOXShowCommentsOff exportOOXExcelRow exportOOXExcelFitToWidth exportOOXExcelAutoLandscape exportOOXPPTXRow exportSkipHiddenSlides exportOOXIncludeNotesSlides exportAll exportCurrent exportSpecified exportRangeRow exportRange exportRangeStatus exportCancel exportSubmit emptyState progressPanel progressLabel cancelExportButton progressBar pageFrame svgHost xlsxSheetBar pageListTitle navigationTabs pageSelectionTools pageSelectionCount selectAllPages finishPageSelection navigationContent pagesTab annotationsTab annotationsPanel annotationsFilter annotationsKind annotationsStatus annotationsList outlinesTab pageList outlineList searchTab searchPanel searchForm searchInput searchCase searchWord searchRegex searchCrossLine searchReplacePanel replaceInput replaceOneButton replaceAllButton redactSearchButton searchStatus searchCount searchPrev searchNext searchResults searchPager searchPagePrev searchPageNext searchPageInfo renderVectorButton renderRasterButton refreshAppButton metaFile metaTitle conversionNotice conversionWarnings metaSubject metaAuthor metaCreationDate metaModDate metaCreator metaType metaVersion metaSignatures metaFonts attachmentDialog attachmentForm attachmentTitle attachmentFile attachmentFileRow attachmentName attachmentNameRow attachmentStatus attachmentCancel attachmentSubmit signaturePanel structurePanel structureList structureSummary structureManage structureDialog structureForm structureEntry structureNodeSelect structureAction structureFields structureType structureName structureNamespace structureText structureAttributes structureBinding structureReferences structureSource structureXMLTypeRow structureXMLType structureXMLNamespaceRow structureXMLNamespace structureXMLFile structureXML structureStatus structureSubmit signatureSummary signatureClear signatureList annotationNote annotationNoteTitle annotationTool penButton penTool annotationCreate annotationCreateTitle annotationCreateStatus objectPicker objectPickerTitle objectPickerList annotationForm annotationFields annotationRemark annotationCreator annotationStatus annotationClose annotationSubmit annotationDetail redactPanel redactForm redactFillColor redactOverlayColor redactOverlayText redactCleanRemarks redactStatus redactCancel redactSubmit stampLibraryPanel stampLibraryForm stampTabGenerator stampTabSignature stampGeneratorView stampSignatureView stampGeneratorActions stampSignatureActions sealPreviewImage sealPreviewPlaceholder sealStyle sealColor sealTitle sealSubTitle sealCode sealWidthMM sealNormal sealInverted sealDownloadButton signaturePad signatureColor signatureWidth signaturePhotoFile signatureClearButton signaturePhotoButton signatureDownloadButton stampLibraryStatus stampLibraryClose stampInsertButton docFontList docFontSummary embedAllFontsButton externalizeAllFontsButton availableFontSummary fontPermissionHint fontList statusText".split(" ").map(id => [id, document.getElementById(id)])),
+	Object.fromEntries("appearanceButton appearancePanel appearanceProgress appearanceSpinner appearanceStatus printButton printPanel documentTitleBar documentTabs documentNewTab aboutButton aboutPanel aboutVersion compatibilitySection compatibilityStampOpacity associationSection associationCategory printerSection printerCategory printerNotice printerState printerSystemRow printerSystemState printerInstallButton printerUninstallButton printerListenAddr printerLocalButton printerAllButton printerOutputState signButton signPanel signForm signCertificate signKey signKeyPassword signRoots signIntermediates signSeal signPlacementFields signPlacement signPages signX signY signWidth signHeight signMode signLock signPrepareAllRow signPrepareAll signEncryptionFields signEncryptionType signEncryptionUserRow signEncryptionUser signEncryptionPasswordRow signEncryptionPassword signEncryptionConfirmRow signEncryptionConfirm signEncryptionCertificatesRow signEncryptionCertificates signStatus signCancel verifyButton verifyPanel verifyForm verifyRoots verifyCerts verifyTimeRoots verifyTokens verifyCRLs verifyOCSP verifyTime verifyRequireTime verifyRequireRevocation verifyStatus verifyCancel securityPanel securityEncryption securityMethod securityMethodRow securityScheme securitySchemeRow encryptSaveButton credentialsPanel credentialsFileRow credentialsFile credentialsType credentialsTypeRow credentialsUserRow credentialsPasswordRow credentialsCertificateRow credentialsKeyRow credentialsCertificate credentialsKey credentialsKeyPassword credentialsKeyPasswordRow credentialsForm credentialsUser credentialsPassword credentialsStatus credentialsCancel encryptionPanel encryptionForm encryptionKeep encryptionCurrentRow encryptionCurrent encryptionChange encryptionCancel encryptionSubmit encryptionStatus encryptionType encryptionUserRow encryptionPasswordRow encryptionConfirmRow encryptionCertificatesRow encryptionCertificates encryptionUser encryptionPassword encryptionConfirm ofdInput ofdButton closeButton confirmPanel closePanel newButton editButton editNotice editorTools selectObjectButton deleteObjectButton editObjectButton copyObjectButton objectOrder objectAlign objectDistribute objectRotate objectFlip imageFit cropImageButton saveImageButton resetCropButton multiSelectButton textWrap textLineHeight textSpacing textFont textFontToggle textFontList paragraphButton infoButton documentSelect documentManageButton invoiceButton documentPanel documentForm documentList documentStatus documentClose documentRow documentAddButton documentImportButton documentDeleteButton documentUpButton documentDownButton versionManageButton versionTitle versionNameRow versionActions versionPanel versionForm versionNotice versionList versionName versionStatus versionAdd versionRename versionDefault versionDelete versionSelect versionExport versionClose infoPanel infoForm infoDocId infoTitle infoAuthor infoSubject infoAbstract infoCreationDate infoModDate infoDocUsage infoCover infoKeywordRows infoKeywordAdd infoCreator infoCreatorVersion infoCustomRows infoCustomAdd infoCancel infoStatus paragraphPanel paragraphForm paragraphCancel paragraphStatus leftIndent rightIndent firstLineIndent importPanel importTitle importForm importFile importRange importPagesRow importPages importPagesLabel importDocuments importPosition importPositionRow importOutlinesRow importOutlines importStatus importCancel importSubmit textSize textSizeToggle textSizeList textHighlight textColorButton textColor textReflow lineButton lineTool barcodeButton barcodeTool shapeButton shapeTool insertTableButton tableGridPopover tableGridSize tableGridMatrix tableGridCustom editorImageGroup editorTableGroup tableRowCol tableMergeButton tableBorder tableAlign tableSettingsButton tablePanel tableForm tablePanelTitle tableRowsInput tableColsInput tableHeightMode tablePadV tablePadH tableHeaderCheck tablePresetSelect tableStatus tableCancel tableSubmit tableBorderPanel tableBorderForm tableBorderStyle tableBorderWidth tableBorderColor tableBorderPreview tableBorderStatus tableBorderCancel tableBorderSubmit headerFooterPanel headerFooterForm editorHeaderFooterGroup eraseButton eraseMode shapeFill shapeFillLabel shapeFillColor shapeStroke shapeStrokeLabel shapeStrokeColor shapeWidth shapeGroupTitle undoButton redoButton insertTextButton insertImageButton addPageButton copyPageButton deletePageButton movePagePrevButton movePageNextButton pageSettingsButton batchPagesButton batchPagesPanel batchPagesForm batchPageAction batchPagesTitle batchPageRange batchPagePositionRow batchPagePosition batchPageRotateRow batchPageAngle batchPageCropRows batchCropTop batchCropBottom batchCropLeft batchCropRight batchPagesStatus batchPagesCancel batchPagesSubmit objectStyleButton copyStyleButton pasteStyleButton exportSelectionButton pasteIntoButton objectBoundsButton objectBoundsPanel objectBoundsForm objectBoundsCancel objectBoundsStatus objectX objectY objectWidth objectHeight objectAspect objectAngle objectSkewX objectSkewY objectStylePanel objectStyleForm groupObjectsButton ungroupObjectButton objectOpacity objectLinkFields objectLinkKind objectLinkAddress objectLinkPage objectLinkAddressRow objectLinkPageRow objectGradientFields gradientTarget objectBorderFields borderEnabled borderWidth borderColor borderColorOriginal borderHorizontal borderVertical patternTarget gradientKind gradientControls gradientAngle gradientStops gradientAdd objectPatternFields patternWidth patternHeight patternXStep patternYStep patternCTM objectStrokeFields objectDash objectDashRow objectDashPattern objectDashOffset objectCap objectJoin objectStyleStatus objectStyleCancel outlinePanel outlinePanelTitle outlineForm outlineTitle outlineParent outlinePosition outlinePositionRow outlinePage outlineStatus outlineCancel outlineSubmit pagePanel pageForm pagePortrait pageLandscape pageWidth pageRangeRow pageRange pageHeight pageRotateNone pageRotateCW pageRotateCCW pageRotate180 pageCropFields pageCropTop pageCropBottom pageCropLeft pageCropRight pageStatus pageCancel saveButton saveAsButton createPanel createTitle createMode createImages createImageQueue createImageList createImageAdd createImageOrder createPortrait createLandscape createSize createMargin createPosition createSubmit createForm createName createWidth createHeight createStatus createCancel insertPanel insertTitle insertForm insertImage insertFitRow insertFit insertStatus insertCancel insertSubmit barcodePanel barcodeForm barcodeTitle barcodeKind barcodeContent barcodeX barcodeY barcodeWidth barcodeHeight barcodeForeground barcodeBackground barcodeTransparent barcodeErrorRow barcodeErrorLevel barcodeShowTextRow barcodeShowText barcodePreview barcodePreviewStage barcodePreviewHint barcodeStatus barcodeCancel barcodeSubmit fontInput fontDirectoryInput togglePagesButton toggleMetaButton fontAddButton fontDirectoryButton localFontButton prevButton nextButton pageInput pageTotal zoomOutButton zoomInButton zoomLabel fitButton fitHeightButton rotateButton panButton continuousButton pageLayoutButton annotationButton imageDPI outputCompression compressionValue dpiValue exportButton exportPanel exportForm exportFormat exportDPIRow exportDPI exportOOXLayoutRow exportOOXLayout exportHTMLModeRow exportHTMLMode exportHTMLOutlineRow exportHTMLOutline exportOOXOptionsRow exportOOXEmbedFonts exportOOXPreserveVectors exportOOXDOCXRow exportOOXRevisionMode exportOOXCommentsRow exportOOXShowCommentsDefault exportOOXShowCommentsOn exportOOXShowCommentsOff exportOOXExcelRow exportOOXExcelFitToWidth exportOOXExcelAutoLandscape exportOOXPPTXRow exportSkipHiddenSlides exportOOXIncludeNotesSlides exportAll exportCurrent exportSpecified exportRangeRow exportRange exportRangeStatus exportCancel exportSubmit emptyState progressPanel progressLabel cancelExportButton progressBar pageFrame svgHost xlsxSheetBar pageListTitle navigationTabs pageSelectionTools pageSelectionCount selectAllPages finishPageSelection navigationContent pagesTab annotationsTab annotationsPanel annotationsFilter annotationsKind annotationsTools annotationsStatus annotationsCount annotationsList outlinesTab pageList outlineList searchTab searchPanel searchForm searchInput searchCase searchWord searchRegex searchCrossLine searchReplacePanel replaceInput replaceOneButton replaceAllButton redactSearchButton searchStatus searchCount searchPrev searchNext searchResults searchPager searchPagePrev searchPageNext searchPageInfo renderVectorButton renderRasterButton refreshAppButton metaFile metaTitle conversionNotice conversionWarnings metaSubject metaAuthor metaCreationDate metaModDate metaCreator metaType metaVersion metaSignatures metaFonts attachmentDialog attachmentForm attachmentTitle attachmentFile attachmentFileRow attachmentName attachmentNameRow attachmentStatus attachmentCancel attachmentSubmit signaturePanel structurePanel structureList structureSummary structureManage structureDialog structureForm structureEntry structureNodeSelect structureAction structureFields structureType structureName structureNamespace structureText structureAttributes structureBinding structureReferences structureSource structureXMLTypeRow structureXMLType structureXMLNamespaceRow structureXMLNamespace structureXMLFile structureXML structureStatus structureSubmit signatureSummary signatureClear signatureList annotationNote annotationNoteTitle annotationTool penButton penTool annotationCreate annotationCreateTitle annotationCreateStatus objectPicker objectPickerTitle objectPickerList annotationForm annotationFields annotationRemark annotationCreator annotationStatus annotationClose annotationSubmit annotationDetail redactPanel redactForm redactFillColor redactOverlayColor redactOverlayText redactCleanRemarks redactStatus redactCancel redactSubmit stampLibraryPanel stampLibraryForm stampTabGenerator stampTabSignature stampGeneratorView stampSignatureView stampGeneratorActions stampSignatureActions sealPreviewImage sealPreviewPlaceholder sealStyle sealColor sealTitle sealSubTitle sealCode sealWidthMM sealNormal sealInverted sealDownloadButton signaturePad signatureColor signatureWidth signaturePhotoFile signatureClearButton signaturePhotoButton signatureDownloadButton stampLibraryStatus stampLibraryClose stampInsertButton docFontList docFontSummary embedAllFontsButton externalizeAllFontsButton availableFontSummary fontPermissionHint fontList statusText".split(" ").map(id => [id, document.getElementById(id)])),
 	{
 		app: document.querySelector(".app"),
 		confirmMessage: document.querySelector("#confirmPanel .confirm-message"),
@@ -248,7 +248,12 @@ function buildCanvasEditorOptions() {
 	onTextAutoWidth: item => saveTextParagraphs(item, { wrap: false }),
 	onCrop: (item, box) => changeDocument("ofdgoCropImage", item, box.x, box.y, box.width, box.height),
 	onCropChange: () => {
-		if (canvasEditor.crop?.item?.surface) pageView.syncSurfaceOverlayScale(canvasEditor.crop.item.surface);
+		if (canvasEditor.crop?.item?.surface) {
+			pageView.syncSurfaceOverlayScale(canvasEditor.crop.item.surface);
+			pageView.snapPageHairlines(canvasEditor.crop.item.surface);
+		} else {
+			pageView.snapVisiblePageHairlines();
+		}
 		updatePendingChanges();
 		updateObjectControls(canvasEditor.selected);
 		syncSelection();
@@ -1123,7 +1128,7 @@ resourceElements.Rename.addEventListener("click", () => {
 resourceElements.Delete.addEventListener("click", () => resourceTask(async () => {
 	const item = resourceManager.selected;
 	if (!item) return;
-	const message = item.kind === "Attachment" ? `删除附件“${item.name}”？相关附件链接将一并移除。` : `删除资源“${item.name}”？`;
+	const message = item.kind === "Attachment" ? `删除附件“${item.name}”？相关附件链接将一并移除` : `删除资源“${item.name}”？`;
 	if (await requestConfirmation(message)) await changeManagedResource("delete", item);
 }));
 for (const [button, action] of [[resourceElements.Bind, "bind"], [resourceElements.Unbind, "unbind"]]) {
@@ -2501,9 +2506,9 @@ document.addEventListener("keydown", event => {
 	if (event.target.closest?.("input, textarea, select")) return;
 	if (event.key !== "Tab") { event.preventDefault(); event.stopImmediatePropagation(); }
 }, true);
-el.viewerPanel.addEventListener("pointermove", moveSealDrag, true);
-el.viewerPanel.addEventListener("pointerup", confirmSealPosition, true);
-el.viewerPanel.addEventListener("pointercancel", () => { if (sealPreview) finishSealPosition(); }, true);
+window.addEventListener("pointermove", moveSealDrag, true);
+window.addEventListener("pointerup", confirmSealPosition, true);
+window.addEventListener("pointercancel", () => { if (sealPreview) finishSealPosition(); }, true);
 el.verifyButton.addEventListener("click", async () => {
 	const tab = documentTab();
 	if (!state.doc || document.body.hasAttribute("data-busy")) return;
@@ -2556,12 +2561,12 @@ el.credentialsForm.addEventListener("submit", async event => {
 el.togglePagesButton.addEventListener("click", () => toggleSidebar("pages"));
 el.toggleMetaButton.addEventListener("click", () => toggleSidebar("meta"));
 el.pagesTab.addEventListener("click", () => showNavigation(el.pagesTab));
-el.annotationsTab.addEventListener("click", () => showNavigation(el.annotationsTab));
+el.annotationsTab.addEventListener("click", () => focusAnnotations());
 el.annotationsList.addEventListener("scroll", () => {
 	if (!el.annotationsPanel.hidden && annotationList.view === state.annotationSummary?.view) state.annotationFilter.top = el.annotationsList.scrollTop;
 });
 el.annotationsFilter.addEventListener("input", () => { state.annotationFilter.query = el.annotationsFilter.value; state.annotationFilter.top = 0; renderAnnotationSummary(); });
-el.annotationsKind.addEventListener("change", () => { state.annotationFilter.kind = el.annotationsKind.value; state.annotationFilter.top = 0; renderAnnotationSummary(); });
+el.annotationsKind.addEventListener("change", () => { state.annotationFilter.kind = el.annotationsKind.value; syncAnnotationsKindState(); state.annotationFilter.top = 0; renderAnnotationSummary(); });
 el.versionExport.addEventListener("click", exportManagedVersion);
 editorClick(settingsElements.Button, () => openDocumentSettings(), false, false);
 editorClick(el.invoiceButton, () => openDocumentSettings(true), false, false);
@@ -2823,7 +2828,14 @@ window.addEventListener("resize", () => {
 el.documentTabs.addEventListener("scroll", () => scheduleTitleBarLayout(false), { passive: true });
 window.addEventListener("blur", () => {
 	pageView.endPan();
+	endSignatureStroke();
 	el.viewerPanel.classList.remove("drop-active");
+});
+document.addEventListener("visibilitychange", () => {
+	if (document.hidden) {
+		pageView.endPan();
+		endSignatureStroke();
+	}
 });
 COMPACT_LAYOUT.addEventListener("change", syncLayoutMode);
 el.viewerPanel.addEventListener("scroll", () => {
@@ -2872,9 +2884,9 @@ el.viewerPanel.addEventListener("pointerdown", event => {
 	const shell = event.target.closest(".page-shell");
 	if (shell && state.doc) pageView.setCurrentPage(Number(shell.dataset.pageIndex));
 });
-el.viewerPanel.addEventListener("pointermove", pageView.movePan);
-el.viewerPanel.addEventListener("pointerup", pageView.endPan);
-el.viewerPanel.addEventListener("pointercancel", pageView.endPan);
+window.addEventListener("pointermove", pageView.movePan);
+window.addEventListener("pointerup", pageView.endPan);
+window.addEventListener("pointercancel", pageView.endPan);
 el.viewerPanel.addEventListener("lostpointercapture", pageView.endPan);
 el.viewerPanel.addEventListener("click", () => {
 	if (COMPACT_LAYOUT.matches && (state.showPages || state.showMeta)) {
@@ -2917,7 +2929,18 @@ if (nativeHost) document.title = "OFDGo - OFD编辑器";
 documentTab();
 renderDocumentTabs();
 el.documentNewTab.addEventListener("click", openEmptyDocumentTab);
-updateSidebarState();
+if (COMPACT_LAYOUT.matches) {
+	const root = document.documentElement;
+	const switching = !root.hasAttribute("data-theme-switching");
+	if (switching) root.setAttribute("data-theme-switching", "");
+	updateSidebarState();
+	if (switching) {
+		void root.offsetHeight;
+		root.removeAttribute("data-theme-switching");
+	}
+} else {
+	updateSidebarState();
+}
 boot();
 
 function editableTextControl(target) {
@@ -4112,7 +4135,15 @@ function applyTitleBarInfo(info, options = null) {
 	const wasReady = Boolean(workspace.titleBarReady);
 	workspace.titleBarReady = true;
 	if (info.material !== undefined) {
-		document.documentElement.toggleAttribute("data-window-material", info.material === "micaAlt" || info.material === "acrylic");
+		const nextMaterial = info.material === "micaAlt" || info.material === "acrylic" ? info.material : "";
+		const currentMaterial = document.documentElement.getAttribute("data-window-material") || "";
+		if (currentMaterial !== nextMaterial) {
+			document.documentElement.setAttribute("data-theme-switching", "");
+			if (nextMaterial) document.documentElement.dataset.windowMaterial = nextMaterial;
+			else document.documentElement.removeAttribute("data-window-material");
+			void document.documentElement.offsetHeight;
+			document.documentElement.removeAttribute("data-theme-switching");
+		}
 	}
 	const h = `${info.height}px`;
 	const l = `${info.left || 0}px`;
@@ -4567,7 +4598,7 @@ function detachDocumentView() {
 		search: el.searchInput.value,
 		replace: el.replaceInput.value,
 		searchOptions: { ...(state.searchOptions || {}) } };
-	tab.view.searchStatus = state.searchRunning ? "搜索已暂停" : el.searchStatus.textContent;
+	tab.view.searchStatus = state.searchRunning ? "暂停" : el.searchStatus.textContent;
 	if (state.searchRunning) {
 		state.searchController?.abort();
 		state.searchController = null;
@@ -4671,14 +4702,51 @@ function flushPendingViewDetach(clearDOM = false) {
 		return;
 	}
 	workspace.pendingViewDetach = null;
+	if (pending.clearHighlightsPending) {
+		clearSearchHighlights();
+		clearRegionHighlights();
+	}
 	if (!pending.discard && !pending.tab.closed) {
 		pageView.stashVisiblePagesForTabSwitch(pending.state, pending.snapshot);
 	}
 	pageView.releasePendingTabSwitchStash(pending.snapshot);
+	if (pending.assistantPending && isForegroundDocument(pending.assistantPending)) {
+		assistantFeature?.switchSession(pending.assistantPending.id);
+	}
+	if (pending.sidePanelsPending && isForegroundDocument(pending.sidePanelsPending)) {
+		resetTabSidePanels(pending.sidePanelsPending, pending.searchReset);
+	}
 	if (clearDOM) {
 		clearDocumentViewDOM();
 		updateEditorTools();
 	}
+}
+
+function resetTabSidePanels(tab = documentTab(), searchReset = null) {
+	if (!tab || !isForegroundDocument(tab)) return;
+	const target = tab.state;
+	outlineList.set(null);
+	for (const node of [...el.outlineList.children]) {
+		if (node !== outlineVirtualHost) node.remove();
+	}
+	target.outlinesDirty = true;
+	const fp = target.doc ? annotationSummaryFingerprint(target) : null;
+	const keepAnnotations = Boolean(fp && sameAnnotationSummaryFingerprint(target.annotationSummary, fp) && !target.annotationSummary.loading);
+	if (!keepAnnotations) {
+		annotationList.set(null);
+		el.annotationsStatus.textContent = "";
+		el.annotationsCount.textContent = "0 / 0";
+		el.annotationsKind.replaceChildren(new Option("全部", ""));
+	}
+	syncAnnotationsKindState();
+	el.annotationsFilter.value = target.annotationFilter.query;
+	el.searchInput.value = searchReset === "all" ? "" : (tab.view?.search || "");
+	el.replaceInput.value = searchReset === "all" ? "" : (tab.view?.replace || "");
+	syncSearchOptionButtons();
+	el.searchStatus.textContent = searchReset ? "" : (tab.view?.searchStatus || "");
+	updateSearchActionButton();
+	el.searchResults.replaceChildren();
+	renderSearchResults();
 }
 
 function attachDocumentTab(tab) {
@@ -4702,35 +4770,31 @@ function attachDocumentTab(tab) {
 	advanceDocumentSequence();
 	pageView.syncDetachedPagesOpenSeq(state, state.openSeq);
 	if (state.annotationCreate) state.annotationCreate.openSeq = state.openSeq;
+	if (state.annotationSummary && !state.annotationSummary.loading) state.annotationSummary.seq = state.openSeq;
 	el.attachmentDialog.attachmentEdit = tab.attachmentEdit ? {...tab.attachmentEdit, openSeq: state.openSeq} : null;
 	tableController.syncTabOpenSeq(tab);
-	assistantFeature?.switchSession(tab.id);
 	el.pageFrame.style.visibility = "";
-	clearSearchHighlights();
-	clearRegionHighlights();
 	const willMountDocument = Boolean(state.doc && !tab.opening && !tab.error && !(state.wasmExited && state.editorInfo));
+	const deferSidePanels = Boolean(willMountDocument && workspace.pendingViewDetach);
+	if (!deferSidePanels) {
+		assistantFeature?.switchSession(tab.id);
+		clearSearchHighlights();
+		clearRegionHighlights();
+	}
 	if (!willMountDocument) {
 		clearDocumentViewDOM();
 	} else {
 		canvasEditor.clearPages();
 	}
-	outlineList.set(null);
-	for (const node of [...el.outlineList.children]) {
-		if (node !== outlineVirtualHost) node.remove();
-	}
 	state.outlinesDirty = true;
-	annotationList.set(null);
-	el.annotationsStatus.textContent = "";
-	el.annotationsFilter.value = state.annotationFilter.query;
-	el.annotationsKind.replaceChildren(new Option("全部", ""));
-	el.searchInput.value = tab.view?.search || "";
-	el.replaceInput.value = tab.view?.replace || "";
 	state.searchOptions = { caseSensitive: false, wholeWord: false, regex: false, crossLine: false, ...(tab.view?.searchOptions || state.searchOptions || {}) };
-	syncSearchOptionButtons();
-	el.searchStatus.textContent = tab.view?.searchStatus || "";
-	updateSearchActionButton();
-	el.searchResults.replaceChildren();
-	renderSearchResults();
+	if (deferSidePanels) {
+		workspace.pendingViewDetach.sidePanelsPending = tab;
+		workspace.pendingViewDetach.assistantPending = tab;
+		workspace.pendingViewDetach.clearHighlightsPending = true;
+	} else {
+		resetTabSidePanels(tab);
+	}
 	el.ofdInput.value = "";
 	canvasEditor.pendingSelection = tab.view?.selection || null;
 	documentDialogs.setOwner(tab);
@@ -4749,7 +4813,7 @@ function attachDocumentTab(tab) {
 		const busyText = latest.text || tab.progress?.text || "";
 		const busyPercent = latest.percent ?? tab.progress?.percent ?? 0;
 		const busyStatus = latest.status || tab.status || "";
-		const immediateVisual = Boolean(tab.busyVisualActive || !nativeHost || tab.state.exporting || tab.state.saving || tab.state.importing);
+		const immediateVisual = isImmediateBusyVisual(tab);
 		if (immediateVisual) {
 			clearBusyVisualTimer(tab);
 			tab.busyVisualActive = true;
@@ -4921,15 +4985,14 @@ async function mountDocumentTab(tab) {
 			const restoreNavTab = !keepLivePreview && !tab.initialLoad ? (view?.navigation || el.pagesTab) : null;
 			const restoreNavTop = !keepLivePreview && !tab.initialLoad ? (view?.navigationTop || 0) : null;
 			const deferPagesTab = Boolean(restoreNavTab === el.pagesTab && el.pagesTab.getAttribute("data-selected") !== "true" && workspace.pendingViewDetach);
-			if (restoreNavTab && restoreNavTab !== el.pagesTab) {
+			const deferNavTab = Boolean(deferPagesTab || restoreNavTab && restoreNavTab !== el.pagesTab && workspace.pendingViewDetach);
+			if (restoreNavTab && !deferNavTab && (restoreNavTab !== el.pagesTab || el.pagesTab.getAttribute("data-selected") !== "true")) {
 				showNavigation(restoreNavTab);
-			} else if (restoreNavTab === el.pagesTab && el.pagesTab.getAttribute("data-selected") !== "true" && !deferPagesTab) {
-				showNavigation(el.pagesTab);
 			}
 			await openDocument({ doc: state.wasmExited ? undefined : state.doc, documentIndex: state.doc.documentIndex, versionID: state.doc.documentVersion, pageIndex: state.pageIndex, fitMode: tab.initialLoad ? undefined : (state.fitMode || "free"), scale: tab.initialLoad ? undefined : state.scale,
-				skipAutoFonts: !tab.initialLoad && !pendingAutoFonts, keepLocalFonts: !tab.initialLoad && pendingAutoFonts, keepSearch: !tab.refreshPending, keepCache: !tab.refreshPending && !configured,
+				skipAutoFonts: !tab.initialLoad && !pendingAutoFonts, keepLocalFonts: !tab.initialLoad && pendingAutoFonts, keepSearch: !tab.refreshPending, keepSearchResults: !tab.refreshPending && !configured && !state.wasmExited, keepCache: !tab.refreshPending && !configured,
 				keepPreview: keepLivePreview, preserveThumbnails: keepLivePreview, previewScroll: keepLivePreview ? { scrollLeft: el.viewerPanel.scrollLeft, scrollTop: el.viewerPanel.scrollTop } : null,
-				silentBusy: Boolean(tab.refreshPending && !tab.initialLoad), restoreTab: !tab.initialLoad, restoreAnchor, restoreNavTop: restoreNavTab === el.pagesTab ? restoreNavTop : null, preferredNavTab: deferPagesTab ? el.pagesTab : null, resetScroll: Boolean(tab.initialLoad), openSeq });
+				silentBusy: Boolean(tab.refreshPending && !tab.initialLoad), restoreTab: !tab.initialLoad, restoreAnchor, restoreNavTop: restoreNavTab === el.pagesTab ? restoreNavTop : null, preferredNavTab: deferNavTab ? restoreNavTab : null, resetScroll: Boolean(tab.initialLoad), openSeq });
 			if (!isForegroundDocument(tab) || openSeq !== state.openSeq) return;
 			tab.configurePending = false;
 			tab.initialLoad = false;
@@ -4939,7 +5002,7 @@ async function mountDocumentTab(tab) {
 			pageView.flushSizeRelayout(state);
 			if (!keepLivePreview) {
 				if (restoreNavTab !== el.pagesTab || !state.thumbnailWindow) {
-					showNavigation(view?.navigation || el.pagesTab);
+					showNavigation(view?.navigation && !view.navigation.hidden ? view.navigation : el.pagesTab);
 					el.navigationContent.scrollTop = view?.navigationTop || 0;
 				}
 				el.metaContent.scrollTop = view?.metaTop || 0;
@@ -6335,6 +6398,11 @@ async function toggleEditor(options = {}) {
 				for (const [pageIdx, page] of [...state.pageCache]) {
 					if (!Array.isArray(page.objects) || !page.hasEditorObjects || !page.hasObjectIDs) state.pageCache.delete(pageIdx);
 				}
+			} else if (state.pageWindow) {
+				syncThumbnailEditingState();
+				pageView.invalidateViewportMetrics(state.pageWindow);
+				pageView.applyFit(false);
+				pageView.restoreScaleAnchor(anchor);
 			}
 			if (state.renderMode !== "svg") {
 				state.pageCache.clear();
@@ -6363,6 +6431,12 @@ async function toggleEditor(options = {}) {
 				updateControls({ immediate: true });
 				renderOutlines(false);
 				renderMeta(true);
+				if (state.pageWindow) {
+					syncThumbnailEditingState();
+					pageView.invalidateViewportMetrics(state.pageWindow);
+					pageView.applyFit(false);
+					pageView.restoreScaleAnchor(anchor);
+				}
 				if (state.renderMode !== "svg") {
 					state.pageCache.clear();
 				}
@@ -6519,7 +6593,7 @@ async function toggleEditor(options = {}) {
 		canvasEditor.clear();
 		pageView.setPan(false);
 		await openDocument({ doc, openSeq, skipAutoFonts: true, pageIndex, fitMode, scale,
-			keepPreview: true, preserveThumbnails: true, previewAnchor: anchor, silentBusy: silent });
+			keepPreview: true, preserveThumbnails: true, keepSearch: true, keepSearchResults: true, previewAnchor: anchor, silentBusy: silent });
 		if (keepPendingSource && !tab.closed && openSeq === state.openSeq) completeSource(tab);
 	} catch (err) {
 		if (isForegroundDocument(tab) && openSeq === state.openSeq) showError(err, false);
@@ -7013,7 +7087,7 @@ async function submitRedactForm(event) {
 		if (report) {
 			const total = (report.removedText || 0) + (report.maskedImages || 0) + (report.maskedPaths || 0) + (report.removedAnnotations || 0);
 			const msg = total > 0 ? `已脱敏 ${total} 处` : "无匹配内容";
-			if (req.mode === "search") el.searchStatus.textContent = msg;
+			if (req.mode === "search") el.searchStatus.textContent = total > 0 ? "完成" : "暂无";
 			setStatus(msg);
 		}
 	} finally {
@@ -8629,7 +8703,7 @@ async function insertObject(event) {
 }
 
 function displayPoints(length) {
-	return Number((length * 72 / 25.4).toPrecision(6));
+	return Math.round(length * 72 / 25.4 * 100) / 100;
 }
 
 function pointsMillimeters(points, original) {
@@ -9917,6 +9991,10 @@ async function refreshEditorPage(doc, index, openSeq, clearSelection = false, op
 			cancelScheduledObjectControlsUpdate();
 			canvasEditor.closeText(true);
 		}
+		const closingCommittingCrop = Boolean(canvasEditor.crop?.committing);
+		if (closingCommittingCrop) {
+			canvasEditor.closeCrop(true);
+		}
 		const pendingForPage = canvasEditor.pendingSelection?.index === index;
 		if (clearSelection) {
 			if (pendingForPage) {
@@ -9928,7 +10006,7 @@ async function refreshEditorPage(doc, index, openSeq, clearSelection = false, op
 				canvasEditor.pendingSelection = pending;
 			}
 		}
-		pageView.mountPageSVG(index, page, openSeq, null, { patch: inPlace, dirtyObjectIds: options.dirtyObjectIds || null });
+		pageView.mountPageSVG(index, page, openSeq, null, { patch: inPlace, dirtyObjectIds: closingCommittingCrop ? null : (options.dirtyObjectIds || null) });
 		if (clearSelection && pendingForPage && canvasEditor.pendingSelection) {
 			const pending = canvasEditor.pendingSelection;
 			canvasEditor.clearSelection();
@@ -10582,9 +10660,16 @@ function updateSidebarState() {
 }
 
 function syncLayoutMode(event) {
+	const root = document.documentElement;
+	const switching = !root.hasAttribute("data-theme-switching");
+	if (switching) root.setAttribute("data-theme-switching", "");
 	state.showPages = !event.matches;
 	state.showMeta = !event.matches;
 	updateSidebarState();
+	if (switching) {
+		void root.offsetHeight;
+		root.removeAttribute("data-theme-switching");
+	}
 	resizeViewer();
 }
 
@@ -11421,8 +11506,12 @@ async function loadWASM(tab = documentTab()) {
 				if (data.ok) {
 					request.resolve(data.data);
 				} else {
-					const err = new Error(missingGlyphMessage(data.missingGlyphs) || (data.reasonCode === "layoutRequired" ? "跨段或换行修改需先设置段落排版" : data.error));
+					const layoutMsg = typeof data.error === "string" && data.error.includes("horizontal")
+						? "当前文字方向不支持段落重排"
+						: "跨段或换行修改需先设置段落排版";
+					const err = new Error(missingGlyphMessage(data.missingGlyphs) || (data.reasonCode === "layoutRequired" ? layoutMsg : data.error));
 					err.code = data.code;
+					err.reasonCode = data.reasonCode;
 					if (data.errorName) err.name = data.errorName;
 					err.missingGlyphs = data.missingGlyphs;
 					if (data.canceled || request.canceled) {
@@ -12859,8 +12948,14 @@ async function openDocument(options = {}) {
 		return;
 	}
 	const resetLocalFonts = !options.skipAutoFonts && !options.keepLocalFonts;
-	if (!options.keepSearch) resetSearch();
-	else if (!options.keepSearchResults && state.searchQuery) resetSearch(false);
+	const deferSearchDOM = Boolean(workspace.pendingViewDetach?.sidePanelsPending);
+	if (!options.keepSearch) {
+		resetSearch(true, !deferSearchDOM);
+		if (deferSearchDOM) workspace.pendingViewDetach.searchReset = "all";
+	} else if (!options.keepSearchResults && state.searchQuery) {
+		resetSearch(false, !deferSearchDOM);
+		if (deferSearchDOM && workspace.pendingViewDetach.searchReset !== "all") workspace.pendingViewDetach.searchReset = "results";
+	}
 	if (resetLocalFonts) {
 		fontManager.localFonts = [];
 		tab.matchedUserFonts = null;
@@ -13225,7 +13320,7 @@ async function openDocument(options = {}) {
 			} else if (options.resetScroll || state.outlinesDirty || el.outlineList.childElementCount === 0) {
 				renderOutlines(!options.restoreTab);
 			}
-			if (preferredNavTab && preferredNavTab !== el.pagesTab && !preferredNavTab.hidden) showNavigation(preferredNavTab);
+			if (preferredNavTab && preferredNavTab !== el.pagesTab) showNavigation(preferredNavTab.hidden ? el.pagesTab : preferredNavTab);
 			const schedulePostOpen = () => {
 				if (openSeq !== state.openSeq || !isForegroundDocument(tab)) return;
 				if (deferPageSourceConfig) void syncPageSource().catch(() => {});
@@ -13357,7 +13452,6 @@ function completeSource(tab, force = false) {
 			if (!result.done) continue;
 			state.sourceComplete = true;
 			if (state.doc) state.doc.pendingSource = false;
-			state.annotationSummary = null;
 			tab.sourceTask = null;
 			tab.sourceForce = false;
 			if (nativeHost && state.pendingSourceRelease) {
@@ -15396,7 +15490,7 @@ function renderTemplateSettings() {
 	const sourcePage = settingsPages(source, "SourcePage", settings.page);
 	sourcePage.closest("label").firstElementChild.textContent = "来源";
 	const write = async (operation, order = 0) => {
-		if (operation === "replace" && !await requestConfirmation("替换模板内容？当前文档中引用此模板的页面将同步更新。")) return;
+		if (operation === "replace" && !await requestConfirmation("替换模板内容？当前文档中引用此模板的页面将同步更新")) return;
 		const selected = settings.selected;
 		if (operation === "add") settings.selected = entries.length;
 		if (!await commitSettings("ofdgoChangeTemplate", operation, ["add", "replace"].includes(operation) ? Number(settingsValue("SourcePage")) : settings.page, entry?.ID || "", settingsValue("Name"), ["bind", "order"].includes(operation) ? settingsValue("BindingOrder") : settingsValue("TemplateOrder"), order)) settings.selected = selected;
@@ -16591,12 +16685,16 @@ function beginSealDrag(event) {
 	preview.box = null;
 	sealPosition.Stamp.hidden = true;
 	surface.append(sealPosition.Layer);
-	el.viewerPanel.setPointerCapture(event.pointerId);
+	try { el.viewerPanel.setPointerCapture(event.pointerId); } catch {}
 }
 
-function moveSealDrag(event) {
+function moveSealDrag(event, fromConfirm = false) {
 	const preview = sealPreview;
 	if (!preview?.start || preview.pointer !== event.pointerId) return;
+	if (!fromConfirm && event.type === "pointermove" && event.pointerType !== "touch" && typeof event.buttons === "number" && (event.buttons & 1) === 0) {
+		confirmSealPosition(event);
+		return;
+	}
 	event.preventDefault();
 	event.stopImmediatePropagation();
 	const point = sealPointer(event), start = preview.start, page = preview.page;
@@ -16623,9 +16721,11 @@ function moveSealDrag(event) {
 async function confirmSealPosition(event) {
 	const preview = sealPreview;
 	if (!preview?.start || preview.pointer !== event.pointerId || preview.confirming) return;
-	moveSealDrag(event);
+	moveSealDrag(event, true);
 	preview.start = null;
-	el.viewerPanel.releasePointerCapture(event.pointerId);
+	if (el.viewerPanel.hasPointerCapture?.(event.pointerId)) {
+		try { el.viewerPanel.releasePointerCapture(event.pointerId); } catch {}
+	}
 	const box = preview.box;
 	if (!box || box.width < 0.01 || box.height < 0.01) { sealPosition.Layer.remove(); return; }
 	preview.confirming = true;
@@ -19272,8 +19372,27 @@ async function focusSearch(direction = 0) {
 	el.searchInput.select();
 }
 
+function focusAnnotations() {
+	showNavigation(el.annotationsTab);
+	if (!el.annotationsFilter.disabled && !formDialogOpen()) {
+		el.annotationsFilter.focus({ preventScroll: true });
+		el.annotationsFilter.select();
+	}
+}
+
+function syncAnnotationsKindState() {
+	el.annotationsKind.dataset.filtered = String(Boolean(el.annotationsKind.value));
+}
+
 function showNavigation(selected) {
+	if (workspace.pendingViewDetach?.sidePanelsPending && isForegroundDocument(workspace.pendingViewDetach.sidePanelsPending)) {
+		const pending = workspace.pendingViewDetach;
+		const pendingTab = pending.sidePanelsPending;
+		pending.sidePanelsPending = null;
+		resetTabSidePanels(pendingTab, pending.searchReset);
+	}
 	if (selected !== el.annotationsTab) cancelAnnotationSummary(documentTab());
+	const switched = selected.getAttribute("data-selected") !== "true" || (selected === el.pagesTab && el.pageList.hidden);
 	for (const [tab, panel] of [[el.pagesTab, el.pageList], [el.outlinesTab, el.outlineList], [el.annotationsTab, el.annotationsPanel], [el.searchTab, el.searchPanel]]) {
 		if (tab.getAttribute("data-selected") === "true" && tab !== selected) {
 			const currentTop = tab === el.outlinesTab ? outlineVirtualHost.scrollTop : el.navigationContent.scrollTop;
@@ -19290,7 +19409,7 @@ function showNavigation(selected) {
 	el.navigationContent.scrollTop = selected === el.outlinesTab ? 0 : (state.navigationScroll.get(selected) || 0);
 	if (selected === el.pagesTab) {
 		pageView.syncThumbnailWindow();
-		if (state.doc) pageView.revealThumbnail(state.pageIndex);
+		if (state.doc && switched) pageView.revealThumbnail(state.pageIndex);
 	}
 	if (selected === el.outlinesTab) {
 		const savedTop = state.navigationScroll.get(el.outlinesTab) ?? state.outlineView?.top ?? 0;
@@ -19305,10 +19424,28 @@ function showNavigation(selected) {
 	if (selected === el.annotationsTab) loadAnnotationSummary();
 }
 
+function annotationSummaryFingerprint(targetState) {
+	return {
+		scope: documentContentKey(targetState),
+		revision: targetState.editorInfo?.revision ?? 0,
+		editing: Boolean(targetState.editing),
+		sourceComplete: Boolean(targetState.sourceComplete),
+	};
+}
+
+function sameAnnotationSummaryFingerprint(summary, fingerprint) {
+	return Boolean(summary
+		&& summary.scope === fingerprint.scope
+		&& summary.revision === fingerprint.revision
+		&& summary.editing === fingerprint.editing
+		&& summary.sourceComplete === fingerprint.sourceComplete);
+}
+
 function cancelAnnotationSummary(tab) {
+	tab.state.annotationSummaryPending = null;
 	for (const [id, request] of wasmRequests) {
 		if (request.tab === tab && request.name === "ofdgoAnnotationInfos" && !request.canceled) {
-			tab.state.annotationSummary = null;
+			if (tab.state.annotationSummary?.loading) tab.state.annotationSummary = null;
 			cancelOperation(id);
 		}
 	}
@@ -19317,24 +19454,41 @@ function cancelAnnotationSummary(tab) {
 async function loadAnnotationSummary() {
 	const tab = documentTab(), state = tab.state;
 	if (!state.doc || !state.ready) return;
-	const scope = documentContentKey(state);
+	const fp = annotationSummaryFingerprint(state);
+	const scope = fp.scope;
 	if (state.annotationFilter.scope !== scope) {
 		state.annotationFilter = {scope, query: "", kind: ""};
 		el.annotationsKind.replaceChildren(new Option("全部", ""));
+		if (state.annotationSummary?.scope !== scope) state.annotationSummary = null;
 	}
+	syncAnnotationsKindState();
 	el.annotationsFilter.value = state.annotationFilter.query;
 	const seq = state.openSeq;
-	if (state.annotationSummary?.seq === seq) { renderAnnotationSummary(true); return; }
-	cancelAnnotationSummary(tab);
-	if (!state.editing && state.doc.hasAnnotations === false && (!state.sourceFormat || state.sourceComplete) && !state.doc.pendingSource) {
-		state.annotationSummary = {seq, items: [], search: [], loading: false};
+	if (sameAnnotationSummaryFingerprint(state.annotationSummary, fp) && !state.annotationSummary.loading) {
+		state.annotationSummary.seq = seq;
 		renderAnnotationSummary(true);
 		return;
 	}
-	const summary = {seq, items: [], search: [], loading: true};
-	state.annotationSummary = summary;
-	annotationList.set(null);
-	el.annotationsStatus.textContent = "正在读取注解";
+	if (state.annotationSummaryPending && state.annotationSummaryPending.seq === seq && sameAnnotationSummaryFingerprint(state.annotationSummaryPending, fp)) {
+		return;
+	}
+	cancelAnnotationSummary(tab);
+	if (!state.editing && state.doc.hasAnnotations === false && (!state.sourceFormat || state.sourceComplete) && !state.doc.pendingSource) {
+		state.annotationSummary = {seq, ...fp, items: [], search: [], loading: false};
+		renderAnnotationSummary(true);
+		return;
+	}
+	const previous = state.annotationSummary && !state.annotationSummary.loading && state.annotationSummary.scope === scope ? state.annotationSummary : null;
+	const summary = {seq, ...fp, items: [], search: [], loading: true};
+	state.annotationSummaryPending = summary;
+	if (previous) {
+		previous.seq = seq;
+		if (annotationList.view !== previous.view) renderAnnotationSummary(true);
+	} else {
+		state.annotationSummary = summary;
+		el.annotationsStatus.textContent = "读取";
+		el.annotationsCount.textContent = "0 / 0";
+	}
 	try {
 		const appendItems = items => {
 			for (const item of items || []) {
@@ -19344,23 +19498,34 @@ async function loadAnnotationSummary() {
 		};
 		if (nativeHost) {
 			const items = await callTabWASM(tab, "ofdgoAnnotationInfos", wasmCallOptions({ priority: 7, background: true }));
-			if (tab.closed || seq !== state.openSeq || state.annotationSummary !== summary) return;
+			if (tab.closed || seq !== state.openSeq || state.annotationSummaryPending !== summary) return;
 			appendItems(items);
 		} else {
 			const batchSize = 256;
 			for (let page = 0; page < state.doc.pageCount; page += batchSize) {
 				const items = await callTabWASM(tab, "ofdgoAnnotationInfos", page, Math.min(batchSize, state.doc.pageCount - page), wasmCallOptions({ priority: 7, background: true }));
-				if (tab.closed || seq !== state.openSeq || state.annotationSummary !== summary) return;
+				if (tab.closed || seq !== state.openSeq || state.annotationSummaryPending !== summary) return;
 				appendItems(items);
-				if (isForegroundDocument(tab) && items?.length) renderAnnotationSummary();
+				if (!previous && isForegroundDocument(tab) && items?.length) renderAnnotationSummary();
 			}
 		}
 		summary.loading = false;
+		if (state.annotationSummaryPending === summary) state.annotationSummaryPending = null;
+		state.annotationSummary = summary;
 		if (isForegroundDocument(tab)) renderAnnotationSummary(true);
 	} catch (error) {
-		if (seq === state.openSeq && state.annotationSummary === summary) {
-			state.annotationSummary = null;
-			if (isForegroundDocument(tab)) el.annotationsStatus.textContent = error.name === "AbortError" ? "" : error.message;
+		if (seq === state.openSeq && state.annotationSummaryPending === summary) {
+			state.annotationSummaryPending = null;
+			if (!previous && state.annotationSummary === summary) state.annotationSummary = null;
+			if (isForegroundDocument(tab)) {
+				if (error.name === "AbortError") {
+					el.annotationsStatus.textContent = "";
+				} else {
+					el.annotationsStatus.textContent = "失败";
+					showError(error, false);
+				}
+				el.annotationsCount.textContent = "0 / 0";
+			}
 		}
 	}
 }
@@ -19378,6 +19543,7 @@ function renderAnnotationSummary(reset = false) {
 		if (![...el.annotationsKind.options].some(option => option.value === state.annotationFilter.kind)) state.annotationFilter.kind = "";
 		el.annotationsKind.value = state.annotationFilter.kind;
 	}
+	syncAnnotationsKindState();
 	const query = state.annotationFilter.query.trim().toLocaleLowerCase();
 	const kind = state.annotationFilter.kind;
 	const previous = summary.view;
@@ -19391,7 +19557,13 @@ function renderAnnotationSummary(reset = false) {
 	}
 	view.count = summary.search.length;
 	const items = summary.view.items;
-	el.annotationsStatus.textContent = summary.items.length ? `${items.length} / ${summary.items.length}` : summary.loading ? "正在读取注解" : "";
+	const kindLabel = kind ? (labels[kind] || kind) : "全部";
+	el.annotationsStatus.textContent = summary.loading
+		? "读取"
+		: !items.length
+			? "暂无"
+			: kindLabel;
+	el.annotationsCount.textContent = `${items.length} / ${summary.items.length}`;
 	annotationList.set(summary.view);
 }
 
@@ -19510,7 +19682,6 @@ function renderOutlines(reset = true) {
 	el.outlineList.replaceChildren();
 	state.outlinesDirty = true;
 	const target = selected && !selected.hidden ? selected : el.pagesTab;
-	if (target === el.outlinesTab) mountOutlines();
 	if (target !== el.outlinesTab) el.navigationContent.scrollTop = scrollTop;
 	showNavigation(target);
 }
@@ -19570,12 +19741,12 @@ function stopSearch() {
 	state.searchSeq += 1;
 	state.searchRunning = false;
 	state.searchPaused = false;
-	el.searchStatus.textContent = state.searchMatches.length ? "搜索已停止" : "已停止搜索";
+	el.searchStatus.textContent = "停止";
 	updateSearchActionButton();
 	updateSearchReplaceControls();
 }
 
-function resetSearch(clearInput = true) {
+function resetSearch(clearInput = true, clearDOM = true) {
 	state.searchController?.abort();
 	state.searchController = null;
 	cancelSearchRequests();
@@ -19592,6 +19763,7 @@ function resetSearch(clearInput = true) {
 	state.searchMatchMap = new Map();
 	state.searchIndex = -1;
 	state.searchResultPage = 0;
+	if (!clearDOM) return;
 	if (clearInput) {
 		el.searchInput.value = "";
 		el.replaceInput.value = "";
@@ -19617,17 +19789,30 @@ function updateSearchReplaceControls() {
 	el.searchReplacePanel.hidden = !state.editing;
 	el.replaceInput.disabled = !canEdit;
 	const query = el.searchInput.value;
-	const matched = query.length > 0 && query === state.searchQuery && state.searchOptionKey === searchOptionKey(state.searchOptions);
-	const completed = matched && !state.searchRunning && (state.searchCompleted || state.searchTruncated);
+	const hasQuery = query.length > 0;
+	const matched = hasQuery && query === state.searchQuery && state.searchOptionKey === searchOptionKey(state.searchOptions);
+	const emptyCompleted = matched && !state.searchRunning && state.searchCompleted && state.searchMatches.length === 0;
 	const hasMatch = state.searchIndex >= 0 && state.searchIndex < state.searchMatches.length;
-	el.replaceOneButton.disabled = !canEdit || !hasMatch || state.searchRunning;
-	el.replaceAllButton.disabled = !canEdit || !completed || state.searchMatches.length === 0;
-	el.redactSearchButton.disabled = !canEdit || !completed || state.searchMatches.length === 0;
+	const canRun = canEdit && hasQuery && !state.searchRunning && !emptyCompleted;
+	el.replaceOneButton.disabled = !canRun || (matched && !hasMatch);
+	el.replaceAllButton.disabled = !canRun;
+	el.redactSearchButton.disabled = !canRun;
 }
 
 async function replaceCurrentSearchMatch() {
 	const tab = documentTab();
-	if (!state.editing || !state.ready || isDocumentBusy(tab)) return;
+	if (!state.editing || !state.ready || isDocumentBusy(tab) || state.searchRunning) return;
+	const inputQuery = el.searchInput.value;
+	if (!inputQuery.length) return;
+	const matched = inputQuery === state.searchQuery && state.searchOptionKey === searchOptionKey(state.searchOptions);
+	if (!matched) {
+		await searchDocument();
+		if (!isForegroundDocument(tab) || !state.editing || !state.ready || isDocumentBusy(tab) || !state.searchMatches.length) return;
+		if (state.searchIndex < 0 || state.searchIndex >= state.searchMatches.length) {
+			await selectSearchMatch(0);
+			if (!isForegroundDocument(tab) || !state.editing || !state.ready || isDocumentBusy(tab)) return;
+		}
+	}
 	const match = state.searchMatches[state.searchIndex];
 	if (!match) return;
 	if (hasPendingCanvasEdit() && !await commitPendingEdit(tab)) return;
@@ -19694,7 +19879,7 @@ async function replaceAllSearchMatches() {
 	resetSearch(false);
 	if (stats) {
 		const msg = stats.skipped ? `已替换 ${stats.replaced} 处，跳过 ${stats.skipped} 处` : `已替换 ${stats.replaced} 处`;
-		el.searchStatus.textContent = msg;
+		el.searchStatus.textContent = stats.replaced ? "完成" : "暂无";
 		setStatus(msg);
 	}
 }
@@ -19756,13 +19941,13 @@ async function refreshSearchPages(pages, openSeq) {
 		if (isForegroundDocument(tab)) {
 			el.searchResults.replaceChildren();
 			clearSearchHighlights();
-			el.searchStatus.textContent = target.searchTruncated ? "已达结果上限" : target.searchCompleted ? nextMatches.length ? "搜索完成" : "暂无结果" : target.searchPaused ? "搜索已暂停" : target.searchScanned > 0 && pageCount > 0 ? `已搜索 ${target.searchScanned} / ${pageCount} 页` : nextMatches.length ? "搜索已停止" : "已停止搜索";
+			el.searchStatus.textContent = target.searchTruncated ? "上限" : target.searchCompleted ? nextMatches.length ? "完成" : "暂无" : target.searchPaused ? "暂停" : target.searchScanned > 0 && pageCount > 0 ? `搜索 ${target.searchScanned} / ${pageCount}` : "停止";
 			renderSearchResults();
 			for (const shell of el.svgHost.children) renderSearchHighlights(Number(shell.dataset.pageIndex));
 		}
 	} catch (err) {
 		if (err.name !== "AbortError" && target.openSeq === openSeq && target.searchSeq === seq) {
-			if (isForegroundDocument(tab)) { el.searchStatus.textContent = "搜索失败"; showError(err, false); }
+			if (isForegroundDocument(tab)) { el.searchStatus.textContent = "失败"; showError(err, false); }
 		}
 	} finally {
 		if (target.searchSeq === seq) {
@@ -19846,7 +20031,7 @@ async function searchDocument() {
 			flushTimer = 0;
 		}
 		lastFlushTime = now;
-		el.searchStatus.textContent = `正在搜索文字 · ${target.searchScanned} / ${pageCount} 页`;
+		el.searchStatus.textContent = `搜索 ${target.searchScanned} / ${pageCount}`;
 		if (pendingDirtyPages.size) {
 			renderSearchResults();
 			for (const pageIdx of pendingDirtyPages) {
@@ -19919,14 +20104,14 @@ async function searchDocument() {
 		}
 		flushUI(true);
 		target.searchCompleted = !target.searchTruncated && target.searchScanned >= pageCount;
-		el.searchStatus.textContent = target.searchTruncated ? "已达结果上限" : state.searchMatches.length ? "搜索完成" : "暂无结果";
+		el.searchStatus.textContent = target.searchTruncated ? "上限" : state.searchMatches.length ? "完成" : "暂无";
 		for (const shell of el.svgHost.children) renderSearchHighlights(Number(shell.dataset.pageIndex));
 		if (!autoSelected && state.searchIndex < 0 && state.searchMatches.length && !el.searchPanel.hidden && state.showPages) {
 			await selectSearchMatch(0);
 		}
 	} catch (err) {
 		if (err.name !== "AbortError" && target === state && seq === target.searchSeq && openSeq === target.openSeq) {
-			el.searchStatus.textContent = "搜索失败";
+			el.searchStatus.textContent = "失败";
 			showError(err, false);
 		}
 	} finally {
@@ -21125,6 +21310,10 @@ function enablePageDrag(button, index) {
 		};
 		const move = next => {
 			if (next.pointerId !== pointer) return;
+			if (next.pointerType !== "touch" && typeof next.buttons === "number" && (next.buttons & 1) === 0) {
+				finish(true);
+				return;
+			}
 			x = next.clientX; y = next.clientY;
 			dragging ||= Math.hypot(x - event.clientX, y - event.clientY) > 4;
 			button.classList.toggle("reordering", dragging);
@@ -21136,13 +21325,15 @@ function enablePageDrag(button, index) {
 		const finish = async commit => {
 			owner.state.pageDragIndex = null;
 			if (frame) { cancelAnimationFrame(frame); frame = 0; }
-			grip.removeEventListener("pointermove", move);
-			grip.removeEventListener("pointerup", up);
-			grip.removeEventListener("pointercancel", cancel);
+			window.removeEventListener("pointermove", move);
+			window.removeEventListener("pointerup", up);
+			window.removeEventListener("pointercancel", cancel);
 			grip.removeEventListener("lostpointercapture", cancel);
 			clearMarker();
 			button.classList.remove("reordering");
-			if (grip.hasPointerCapture(pointer)) grip.releasePointerCapture(pointer);
+			if (grip.hasPointerCapture?.(pointer)) {
+				try { grip.releasePointerCapture(pointer); } catch {}
+			}
 			if (commit && dragging && position !== null && seq === state.openSeq && active()) {
 				await waitLightEdit(owner);
 				if (!active()) return;
@@ -21159,10 +21350,10 @@ function enablePageDrag(button, index) {
 		};
 		const up = next => { if (next.pointerId === pointer) finish(true); };
 		const cancel = () => finish(false);
-		grip.setPointerCapture(pointer);
-		grip.addEventListener("pointermove", move);
-		grip.addEventListener("pointerup", up);
-		grip.addEventListener("pointercancel", cancel);
+		try { grip.setPointerCapture(pointer); } catch {}
+		window.addEventListener("pointermove", move);
+		window.addEventListener("pointerup", up);
+		window.addEventListener("pointercancel", cancel);
 		grip.addEventListener("lostpointercapture", cancel);
 	});
 	button.addEventListener("keydown", async event => {
@@ -22731,10 +22922,9 @@ function updateEditorTools() {
 	const saveDisabled = !state.doc || !state.ready || state.exporting || state.saving || (!state.editorInfo && !state.ofdBytes);
 	setDisabled(el.saveButton, saveDisabled);
 	setDisabled(el.saveAsButton, saveDisabled);
-	if (!deferLayoutToggle) {
-		setHidden(el.editorTools, !state.editing);
-		syncXLSXSheetBar();
-	}
+	if (deferLayoutToggle) return;
+	setHidden(el.editorTools, !state.editing);
+	syncXLSXSheetBar();
 	if (!state.editing) {
 		cancelScheduledObjectControlsUpdate();
 		headerFooterController.close();
@@ -23381,6 +23571,10 @@ function applyBusyVisual(tab, busy, text = "", percent = 0, status = "") {
 	}
 }
 
+function isImmediateBusyVisual(tab) {
+	return Boolean(tab.busyVisualActive || tab.opening || !tab.state.doc || tab.state.exporting || tab.state.saving || tab.state.importing);
+}
+
 function setBusy(busy, text = "", percent = 0, status = "", tab = documentTab()) {
 	const operation = operationRequest(tab);
 	if (!busy && operation) tab.preparationBusy = true;
@@ -23419,7 +23613,7 @@ function setBusy(busy, text = "", percent = 0, status = "", tab = documentTab())
 				|| state.doc?.pages[state.pageIndex]?.id && state.doc.pages[state.pageIndex].id !== state.openActionPage && pageView.pageHasOpenAction(state.pageIndex))) scheduleOpenActions();
 		return;
 	}
-	const deferVisual = Boolean(nativeHost) && !tab.busyVisualActive && !tab.state.exporting && !tab.state.saving && !tab.state.importing;
+	const deferVisual = !isImmediateBusyVisual(tab);
 	if (deferVisual) {
 		tab.busyVisualPayload = { text, percent, status };
 		if (!tab.busyVisualTimer) {
@@ -24245,13 +24439,17 @@ el.signaturePad.addEventListener("pointerdown", event => {
 		syncStampActionState();
 	}
 });
-el.signaturePad.addEventListener("pointermove", event => {
+window.addEventListener("pointermove", event => {
 	if (signaturePointerId === null || event.pointerId !== signaturePointerId || !signatureLastPoint) return;
+	if (event.pointerType !== "touch" && typeof event.buttons === "number" && (event.buttons & 1) === 0) {
+		endSignatureStroke(event);
+		return;
+	}
 	const coalesced = event.getCoalescedEvents?.();
 	drawSignatureSamples(coalesced?.length ? coalesced : [event]);
 });
-el.signaturePad.addEventListener("pointerup", endSignatureStroke);
-el.signaturePad.addEventListener("pointercancel", endSignatureStroke);
+window.addEventListener("pointerup", endSignatureStroke);
+window.addEventListener("pointercancel", endSignatureStroke);
 el.signaturePad.addEventListener("lostpointercapture", endSignatureStroke);
 
 el.stampLibraryClose.addEventListener("click", () => { if (!el.stampLibraryForm.inert && !tabStampDraft().submitting) el.stampLibraryPanel.close(); });
@@ -24369,7 +24567,7 @@ async function flushAIBatch(tab, end = false) {
 	const targetPage = batch.targetPage;
 	const outlinesDirty = batch.outlinesDirty;
 	const infoDirty = batch.infoDirty;
-	batch.active = false;
+	if (end) batch.active = false;
 	batch.dirtyPages.clear();
 	batch.dirtyObjectsByPage?.clear();
 	batch.allDirty = false;
@@ -24392,7 +24590,33 @@ async function flushAIBatch(tab, end = false) {
 			const rendered = Boolean(pageView.pageShell(dest)?.classList.contains("rendered"));
 			const alreadyVisible = rendered && (st.pageIndex === dest || pairIdx === dest || pageView.isPageInViewport(dest));
 			if (!alreadyVisible) {
-				await runViewAction(() => pageView.renderPage(dest, { fit: false }));
+				await runViewAction(async () => {
+					if (!isForegroundDocument(tab) || !st.doc?.pageCount || openSeq !== st.openSeq) return;
+					const destPair = st.pageLayout > 1 ? pageView.pairPageIndex(dest) : -1;
+					const targets = [dest];
+					if (destPair >= 0 && destPair !== dest && destPair < st.doc.pageCount) targets.push(destPair);
+					const missing = targets.filter(idx => !pageView.hasValidCachedPage(idx, st));
+					if (missing.length) {
+						await Promise.all(missing.map(idx => pageView.loadPageData(idx, { openSeq, priority: idx === dest ? 0 : 1 }).catch(() => null)));
+						if (!isForegroundDocument(tab) || openSeq !== st.openSeq) return;
+					}
+					await pageView.predecodePageBitmaps(targets, openSeq);
+					if (!isForegroundDocument(tab) || openSeq !== st.openSeq) return;
+					if (pageView.hasValidCachedPage(dest, st) && st.pageWindow) {
+						pageView.setCurrentPage(dest);
+						pageView.scrollToPage(dest);
+						for (const idx of targets) {
+							const cached = st.pageCache.get(idx);
+							const shell = pageView.pageShell(idx);
+							if (cached && !cached.previewOnly && shell && !shell.classList.contains("rendered")) {
+								pageView.mountPageSVG(idx, cached, openSeq, false);
+							}
+						}
+						pageView.queueNearbyPages(dest, openSeq);
+						return;
+					}
+					await pageView.renderPage(dest, { openSeq, fit: false, waitPair: st.pageLayout > 1 });
+				});
 			}
 		};
 		if (!doc || (!pages.length && !allDirty)) {
@@ -24404,10 +24628,14 @@ async function flushAIBatch(tab, end = false) {
 			}
 			await scrollToBatchTarget(tab.state.openSeq);
 			if (detailsChanged && tab.state.doc) {
-				tab.state.doc.detailsUnchanged = false;
-				tab.state.doc.detailsPending = true;
-				if (isForegroundDocument(tab)) {
-					loadDocumentDetails(tab.state.openSeq);
+				if (!end && batch.active) {
+					batch.detailsChanged = true;
+				} else {
+					tab.state.doc.detailsUnchanged = false;
+					tab.state.doc.detailsPending = true;
+					if (isForegroundDocument(tab)) {
+						loadDocumentDetails(tab.state.openSeq);
+					}
 				}
 			}
 			return;
@@ -24430,7 +24658,7 @@ async function flushAIBatch(tab, end = false) {
 					});
 				}
 			} else if (allDirty && tab.state.pageWindow?.nodes?.size > 0) {
-				await refreshAllPagesInPlace(doc, pageIdx, currentOpenSeq, clearSel, null, { skipScroll: true, previousDoc: initialDoc, deferDetails: false });
+				await refreshAllPagesInPlace(doc, pageIdx, currentOpenSeq, clearSel, null, { skipScroll: true, previousDoc: initialDoc });
 			} else if (!allDirty && pages.length === 1 && pageView.pageShell(pages[0])) {
 				await refreshEditorPage(doc, pages[0], currentOpenSeq, clearSel, { inPlace: true, previousDoc: initialDoc, dirtyObjectIds: dirtyByPage.get(pages[0]) || null });
 			} else if (!allDirty) {
@@ -24478,6 +24706,14 @@ async function flushAIBatch(tab, end = false) {
 			}
 		} else if (tab && !tab.closed && tab.aiBatch === batch) {
 			batch.active = wasActive;
+			if (isForegroundDocument(tab) && controlsPending) {
+				const needFull = !controlsPendingLight;
+				updateControls({ immediate: true, light: true });
+				if (needFull) {
+					controlsPending = true;
+					controlsPendingLight = false;
+				}
+			}
 		}
 	}
 }

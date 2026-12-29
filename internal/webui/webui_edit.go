@@ -46,6 +46,7 @@ import (
 	"github.com/xiaoqidun/pdfgo"
 )
 
+// 表格默认边框、预览解码上限与导出图像元数据常量
 const (
 	// defaultTableBorderWidthMM 表格默认边框线宽（毫米）
 	defaultTableBorderWidthMM = 0.352778
@@ -5952,6 +5953,9 @@ func (e *businessEngine) previewText(args []platformValue) (any, error) {
 		return nil, err
 	}
 	text := object.TextObject
+	before := *text
+	before.TextCode = slices.Clone(text.TextCode)
+	before.CGTransform = slices.Clone(text.CGTransform)
 	editor := e.currentEditor
 	customEditor := false
 	fontID := ""
@@ -5970,33 +5974,21 @@ func (e *businessEngine) previewText(args []platformValue) (any, error) {
 		text.Font = ""
 		customEditor = true
 	}
-	if len(args) > 4 && args[4].Float() != text.Size || len(args) > 5 && optionalBool(args[5]) {
+	hasSize, size := false, text.Size
+	if len(args) > 4 && !isNilValue(args[4]) && args[4].Type() == platformTypeNumber {
+		if v := args[4].Float(); !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0 {
+			size, hasSize = v, true
+		}
+	}
+	reflow := len(args) > 5 && optionalBool(args[5])
+	if (hasSize && size != text.Size) || reflow {
 		if fontID != "" {
 			text.Font = fontID
 		}
-		var x, y float64
-		if strings.Contains(key, "/") && len(text.TextCode) > 0 {
-			x, _ = strconv.ParseFloat(text.TextCode[0].X, 64)
-			y, _ = strconv.ParseFloat(text.TextCode[0].Y, 64)
-		}
-		text.Size = args[4].Float()
+		text.Size = size
 		_, layout := text.TextLayout()
-		if customEditor {
-			err = editor.LayoutText(text, args[2].String(), layout)
-		} else {
-			err = editor.LayoutTextAt(pageIndex, targetPath, text, args[2].String(), layout)
-		}
-		if err != nil {
+		if err = e.layoutTextPreservingOrigin(editor, pageIndex, targetPath, customEditor, strings.Contains(key, "/"), text, args[2].String(), layout, before); err != nil {
 			return nil, err
-		}
-		if strings.Contains(key, "/") && len(text.TextCode) > 0 {
-			baseline, _ := strconv.ParseFloat(text.TextCode[0].Y, 64)
-			for i := range text.TextCode {
-				code := &text.TextCode[i]
-				cx, _ := strconv.ParseFloat(code.X, 64)
-				cy, _ := strconv.ParseFloat(code.Y, 64)
-				code.X, code.Y = fmt.Sprint(cx+x), fmt.Sprint(cy+y-baseline)
-			}
 		}
 	} else {
 		if customEditor {
@@ -6580,72 +6572,225 @@ func (e *businessEngine) updateTextSelection(args []platformValue) (any, error) 
 // 入参: args 页码、对象标识、内容、字体数据、字号、颜色及可选重排标记
 // 返回: any 文档信息, error 错误信息
 func (e *businessEngine) updateText(args []platformValue) (any, error) {
-	return e.changeObjects(func() error { return e.applyTextUpdate(args) })
+	return e.changeAtomicObjects(func() error { return e.applyTextUpdate(args) })
 }
 
-// applyTextUpdate 在当前事务中修改文字及字体，不刷新会话
+// applyTextUpdate 在事务中修改顶层文字对象内容、字体、字号与颜色，不刷新会话
 // 入参: args 页码、对象标识、内容、字体数据、字号、颜色及可选重排标记
 // 返回: error 字体、排版或提交错误
 func (e *businessEngine) applyTextUpdate(args []platformValue) error {
-	page, id := args[0].Int(), args[1].String()
-	object, err := e.currentEditor.Object(page, id)
-	if err != nil {
-		return err
+	hasText, textValue := false, ""
+	if len(args) > 2 && !isNilValue(args[2]) {
+		hasText, textValue = true, args[2].String()
 	}
-	if object.Type != "TextObject" || object.TextObject == nil {
-		return fmt.Errorf("object %q is not text", id)
-	}
-	if !isNilValue(args[3]) {
-		data, err := e.bytesFromJS(args[3])
-		if err != nil {
-			return err
-		}
-		value := object.TextObject.Text()
-		if !isNilValue(args[2]) {
-			value = args[2].String()
-		}
-		if err := e.checkFontGlyphs(data, value); err != nil {
-			return err
-		}
-		object.TextObject.Font, err = e.currentEditor.AddFont(ofdgo.FontFile{Data: data}, 0)
+	var fontData []byte
+	if len(args) > 3 && !isNilValue(args[3]) {
+		var err error
+		fontData, err = e.bytesFromJS(args[3])
 		if err != nil {
 			return err
 		}
 	}
-	if !isNilValue(args[2]) {
-		if args[4].Float() == object.TextObject.Size || len(args) > 6 && optionalBool(args[6]) {
-			style := ofdgo.TextStyle{Reflow: len(args) > 6 && optionalBool(args[6])}
-			if style.Reflow {
-				style.Size = args[4].Float()
+	hasSize, size := false, 0.0
+	if len(args) > 4 && !isNilValue(args[4]) && args[4].Type() == platformTypeNumber {
+		if v := args[4].Float(); !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0 {
+			size, hasSize = v, true
+		}
+	}
+	hasColor, colorHex := false, ""
+	if len(args) > 5 && !isNilValue(args[5]) {
+		hasColor, colorHex = true, args[5].String()
+	}
+	reflow := len(args) > 6 && optionalBool(args[6])
+	return e.applyTopLevelTextUpdate(args[0].Int(), args[1].String(), hasText, textValue, fontData, hasSize, size, hasColor, colorHex, reflow)
+}
+
+// applyTopLevelTextUpdate 在同一事务中完成顶层文字对象的字体注册与内容样式更新
+// 入参: page 页码, id 对象标识, hasText 是否更新文本, textValue 新文本内容, fontData 可选字体字节, hasSize 是否更新字号, size 新字号, hasColor 是否更新颜色, colorHex 新颜色值, reflow 是否显式重排
+// 返回: error 字体、排版或提交错误
+func (e *businessEngine) applyTopLevelTextUpdate(page int, id string, hasText bool, textValue string, fontData []byte, hasSize bool, size float64, hasColor bool, colorHex string, reflow bool) error {
+	return e.currentEditor.Transaction(func(editor *ofdgo.Editor) error {
+		object, err := editor.Object(page, id)
+		if err != nil {
+			return err
+		}
+		if object.Type != "TextObject" || object.TextObject == nil {
+			return fmt.Errorf("object %q is not text", id)
+		}
+		addedFont := ""
+		if len(fontData) > 0 {
+			value := object.TextObject.Text()
+			if hasText {
+				value = textValue
 			}
-			if !isNilValue(args[3]) {
-				style.Font = object.TextObject.Font
+			if err := e.checkFontGlyphs(fontData, value); err != nil {
+				return err
 			}
-			if !isNilValue(args[5]) {
+			addedFont, err = editor.AddFont(ofdgo.FontFile{Data: fontData}, 0)
+			if err != nil {
+				return err
+			}
+			object.TextObject.Font = addedFont
+		}
+		if hasText {
+			effSize := object.TextObject.Size
+			if hasSize && size > 0 {
+				effSize = size
+			}
+			style := ofdgo.TextStyle{Reflow: reflow}
+			if hasSize && effSize != object.TextObject.Size {
+				style.Size = effSize
+				style.Reflow = true
+			} else if style.Reflow && hasSize {
+				style.Size = effSize
+			}
+			if addedFont != "" {
+				style.Font = addedFont
+			}
+			if hasColor {
 				var fill ofdgo.FillColor
-				if err := e.setEditorColor(&fill, args[5].String()); err != nil {
+				if err := e.setEditorColor(&fill, colorHex); err != nil {
 					return err
 				}
 				style.Color = fill.Value
 			}
-			return e.currentEditor.UpdateTextContent(page, id, args[2].String(), style)
+			return editor.UpdateTextContent(page, id, textValue, style)
 		}
-		object.TextObject.Size = args[4].Float()
-		_, layout := object.TextObject.TextLayout()
-		if err := e.currentEditor.LayoutText(object.TextObject, args[2].String(), layout); err != nil {
-			return err
-		}
-	} else if len(args) > 4 && !isNilValue(args[4]) && args[4].Type() == platformTypeNumber {
-		if size := args[4].Float(); size > 0 {
+		if hasSize && size > 0 {
 			object.TextObject.Size = size
 		}
+		if hasColor {
+			if err := e.setTextColor(object.TextObject, colorHex); err != nil {
+				return err
+			}
+		}
+		return editor.UpdateObject(page, id, object)
+	})
+}
+
+// layoutTextPreservingOrigin 在WebUI重排已有文字对象时保留原始水平偏移与对应垂直锚点
+// 入参: editor 目标编辑器, page 页面索引, path 对象路径, customEditor 是否使用临时字体编辑器, isComposite 是否为复合或模板子文字对象, text 目标文字对象, value 新文本, layout 目标排版选项, before 重排前文字快照
+// 返回: error 排版错误
+func (e *businessEngine) layoutTextPreservingOrigin(editor *ofdgo.Editor, page int, path ofdgo.ObjectPath, customEditor, isComposite bool, text *ofdgo.TextObject, value string, layout ofdgo.TextLayout, before ofdgo.TextObject) error {
+	oldBaseline, hasOldBaseline := 0.0, false
+	computeOldBaseline := func() float64 {
+		if hasOldBaseline {
+			return oldBaseline
+		}
+		oldBaseline = before.Size
+		if e.currentEditor != nil && before.Font != "" {
+			if raw, fErr := e.currentEditor.FontDataAt(page, path, before.Font); fErr == nil && len(raw) > 0 {
+				if sfnt, pErr := basefont.ParseSFNTCached(raw); pErr == nil && sfnt.UnitsPerEm() > 0 {
+					asc, _, _ := sfnt.VerticalMetrics()
+					oldBaseline = float64(asc) * before.Size / float64(sfnt.UnitsPerEm())
+				}
+			}
+		}
+		hasOldBaseline = true
+		return oldBaseline
 	}
-	if !isNilValue(args[5]) {
-		if err := e.setTextColor(object.TextObject, args[5].String()); err != nil {
-			return err
+	var originX, originY float64
+	hasOrigin := false
+	if len(before.TextCode) > 0 {
+		sx := strings.Fields(before.TextCode[0].X)
+		sy := strings.Fields(before.TextCode[0].Y)
+		var ox, oy float64
+		var xErr, yErr error
+		if len(sx) > 0 {
+			ox, xErr = strconv.ParseFloat(sx[0], 64)
+		}
+		if len(sy) > 0 {
+			oy, yErr = strconv.ParseFloat(sy[0], 64)
+		} else {
+			oy = computeOldBaseline()
+		}
+		if xErr == nil && yErr == nil && !math.IsNaN(ox) && !math.IsInf(ox, 0) && !math.IsNaN(oy) && !math.IsInf(oy, 0) {
+			originX, originY, hasOrigin = ox, oy, true
 		}
 	}
-	return e.currentEditor.UpdateObject(page, id, object)
+	if isComposite {
+		oldValue, oldLayout := before.TextLayout()
+		compBaseX := oldLayout.LeftIndent + oldLayout.FirstLineIndent
+		compZeroX := layout.Align == "center" || layout.Align == "right" || layout.Align == "justify" || layout.Align == "distributed"
+		if hasOrigin && !compZeroX && e.currentEditor != nil {
+			probe := before
+			probe.TextCode = slices.Clone(before.TextCode)
+			probe.CGTransform = slices.Clone(before.CGTransform)
+			if pErr := e.currentEditor.LayoutTextAt(page, path, &probe, oldValue, oldLayout); pErr == nil && len(probe.TextCode) > 0 {
+				if bx, xErr := strconv.ParseFloat(probe.TextCode[0].X, 64); xErr == nil && !math.IsNaN(bx) && !math.IsInf(bx, 0) {
+					compBaseX = bx
+				}
+			}
+		}
+		var err error
+		if customEditor {
+			err = editor.LayoutText(text, value, layout)
+		} else {
+			err = editor.LayoutTextAt(page, path, text, value, layout)
+		}
+		if err != nil || !hasOrigin || len(text.TextCode) == 0 {
+			return err
+		}
+		newBaseline, _ := strconv.ParseFloat(text.TextCode[0].Y, 64)
+		dx, dy := originX-compBaseX, originY-newBaseline
+		if compZeroX {
+			dx = 0
+		}
+		if math.Abs(dx) <= 1e-6 && math.Abs(dy) <= 1e-6 {
+			return nil
+		}
+		for i := range text.TextCode {
+			code := &text.TextCode[i]
+			cx, _ := strconv.ParseFloat(code.X, 64)
+			cy, _ := strconv.ParseFloat(code.Y, 64)
+			code.X = strconv.FormatFloat(cx+dx, 'f', -1, 64)
+			code.Y = strconv.FormatFloat(cy+dy, 'f', -1, 64)
+		}
+		return nil
+	}
+	var baseX, baseY float64
+	hasBase := false
+	centerOrRight := layout.Align == "center" || layout.Align == "right"
+	if hasOrigin && !centerOrRight && e.currentEditor != nil {
+		probe := before
+		probe.TextCode = slices.Clone(before.TextCode)
+		probe.CGTransform = slices.Clone(before.CGTransform)
+		oldValue, oldLayout := before.TextLayout()
+		if pErr := e.currentEditor.LayoutTextAt(page, path, &probe, oldValue, oldLayout); pErr == nil && len(probe.TextCode) > 0 {
+			bx, xErr := strconv.ParseFloat(probe.TextCode[0].X, 64)
+			by, yErr := strconv.ParseFloat(probe.TextCode[0].Y, 64)
+			if xErr == nil && yErr == nil && !math.IsNaN(bx) && !math.IsInf(bx, 0) && !math.IsNaN(by) && !math.IsInf(by, 0) {
+				baseX, baseY, hasBase = bx, by, true
+			}
+		}
+	}
+	var err error
+	if customEditor {
+		err = editor.LayoutText(text, value, layout)
+	} else {
+		err = editor.LayoutTextAt(page, path, text, value, layout)
+	}
+	if err != nil || !hasOrigin || len(text.TextCode) == 0 {
+		return err
+	}
+	if !hasBase {
+		baseX, baseY = 0, computeOldBaseline()
+	}
+	dx, dy := originX-baseX, originY-baseY
+	if centerOrRight {
+		dx = 0
+	}
+	if math.Abs(dx) <= 1e-6 && math.Abs(dy) <= 1e-6 {
+		return nil
+	}
+	for i := range text.TextCode {
+		code := &text.TextCode[i]
+		cx, _ := strconv.ParseFloat(code.X, 64)
+		cy, _ := strconv.ParseFloat(code.Y, 64)
+		code.X = strconv.FormatFloat(cx+dx, 'f', -1, 64)
+		code.Y = strconv.FormatFloat(cy+dy, 'f', -1, 64)
+	}
+	return nil
 }
 
 // checkFontGlyphs 只检查候选字体，不注册资源或改变文档
@@ -7236,7 +7381,7 @@ func (e *businessEngine) browserRichText(value ofdgo.RichText) map[string]any {
 	}
 	layout := value.Layout
 	return map[string]any{"autoWidth": value.AutoWidth, "runs": runs, "paragraphs": paragraphs, "layout": map[string]any{
-		"autoBidi": layout.AutoBidi, "autoSpace": layout.AutoSpace, "compressPunct": layout.CompressPunct, "shape": layout.Shape,
+		"autoBidi": layout.AutoBidi, "autoSpace": layout.AutoSpace, "compressPunct": layout.CompressPunct, "syntheticBoldAdvance": layout.SyntheticBoldAdvance, "shape": layout.Shape,
 		"shaping": map[string]any{
 			"Bidi": layout.Shaping.Bidi, "Direction": layout.Shaping.Direction,
 			"Script": layout.Shaping.Script, "Language": layout.Shaping.Language, "Features": layout.Shaping.Features,
@@ -7588,6 +7733,7 @@ func (e *businessEngine) layoutEditorText(page int, path ofdgo.ObjectPath, args 
 		layout.WordSpacing = prev.Layout.WordSpacing
 		layout.AutoSpace = prev.Layout.AutoSpace
 		layout.CompressPunct = prev.Layout.CompressPunct
+		layout.SyntheticBoldAdvance = prev.Layout.SyntheticBoldAdvance
 	}
 	return e.currentEditor.LayoutTextFrame(page, path, layout, offset, width)
 }

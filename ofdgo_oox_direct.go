@@ -849,7 +849,7 @@ func convertOOXDirectPagedFormat(ctx context.Context, ooxRenderer *ooxgo.Rendere
 	return progress("export", len(indices), len(indices))
 }
 
-// ooxFilterXLSXSheetNames 将SheetFilter列表映射为工作簿中的真实工作表名集合，优先精确匹配再委托ooxgo.MatchSheetName兜底
+// ooxFilterXLSXSheetNames 将SheetFilter列表映射为工作簿中的真实工作表名集合，优先精确匹配再委托ooxgo.MatchSheetName回退
 // 入参: wb Excel工作簿模型, rawFilter 调用方指定的工作表筛选名列表
 // 返回: map[string]bool 命中的真实工作表名集合
 func ooxFilterXLSXSheetNames(wb *ooxgo.Workbook, rawFilter []string) map[string]bool {
@@ -2695,7 +2695,7 @@ func (b *ooxDirectPDFPageBuilder) emitText(t *ooxgo.SceneText, state ooxGroupFra
 		for _, g := range t.Glyphs {
 			for _, cl := range g.ColorLayers {
 				if cl.Paint != nil && cl.Paint.Kind != ooxgo.ScenePaintNone {
-					tp := ooxTransformGlyphPaint(cl.Paint, cl.StopUseFg, t.Color, gfxgo.Identity())
+					tp := ooxTransformGlyphPaint(cl.Paint, cl.StopUseForeground, t.Color, gfxgo.Identity())
 					if _, vis, native := ooxNativePDFScenePaint(tp, effOp); vis && !native {
 						complexFill = true
 						break
@@ -2824,7 +2824,7 @@ func (b *ooxDirectPDFPageBuilder) emitText(t *ooxgo.SceneText, state ooxGroupFra
 				var lPaint gfxgo.Paint
 				var okP bool
 				if cl.Paint != nil && cl.Paint.Kind != ooxgo.ScenePaintNone {
-					tp := ooxTransformGlyphPaint(cl.Paint, cl.StopUseFg, t.Color, gm)
+					tp := ooxTransformGlyphPaint(cl.Paint, cl.StopUseForeground, t.Color, gm)
 					var vis, native bool
 					lPaint, vis, native = ooxNativePDFScenePaint(tp, effOp)
 					okP = vis && native
@@ -3023,7 +3023,7 @@ func (b *ooxDirectPDFPageBuilder) emitImage(img *ooxgo.SceneImage, state ooxGrou
 		if has3D {
 			pad := 0.0
 			if img.Shape3D != nil {
-				pad += max(img.Shape3D.ExtrusionH, 0) + max(img.Shape3D.ContourW, 0) + max(img.Shape3D.BevelTopW, 0) + max(img.Shape3D.BevelBottomW, 0)
+				pad += max(img.Shape3D.ExtrusionHeight, 0) + max(img.Shape3D.ContourWidth, 0) + max(img.Shape3D.BevelTopWidth, 0) + max(img.Shape3D.BevelBottomWidth, 0)
 			}
 			if img.Scene3D != nil {
 				pad = max(pad, max(wb.Width(), wb.Height())*0.15)

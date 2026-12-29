@@ -1893,7 +1893,7 @@ func failureResult(err error) apiResult {
 	result := apiResult{Error: err.Error()}
 	switch {
 	case errors.Is(err, ofdgo.ErrOFDEntryProtected):
-		result.Code, result.Error = "ofdEntryProtected", "OFD.xml 入口受现有签名保护，无法直接修改入口或共享签名列表"
+		result.Code, result.Error = "ofdEntryProtected", "OFD.xml入口受现有签名保护，无法直接修改入口或共享签名列表"
 	case errors.Is(err, ofdgo.ErrSignatureDependency):
 		result.Code, result.Error = "signatureDependency", "存在签名或版本依赖冲突，无法执行当前操作"
 	case errors.Is(err, ofdgo.ErrIncompleteDocument):
@@ -4435,7 +4435,7 @@ func buildWebUIOOXOpenOptions(password []byte, decrypter crypto.Decrypter, stric
 	openOpts := make([]ooxgo.ReaderOption, 0, len(extra)+7)
 	openOpts = append(openOpts, extra...)
 	if strict {
-		openOpts = append(openOpts, ooxgo.WithStrict(true))
+		openOpts = append(openOpts, ooxgo.WithStrictValidation(true))
 	}
 	if len(password) > 0 {
 		openOpts = append(openOpts, ooxgo.WithPassword(password))
@@ -5049,7 +5049,7 @@ func buildOOXBaseInspectInfo(ctx context.Context, ooxReader *ooxgo.Reader, cache
 		"isMacroEnabled": ooxReader.HasMacros(),
 		"hasMacros":      ooxReader.HasMacros(),
 		"isStrictOOXML":  ooxReader.IsStrictOOXML(),
-		"encrypted":      ooxReader.Encrypted(),
+		"encrypted":      ooxReader.IsEncrypted(),
 	}
 	if labels, labelErr := ooxReader.SensitivityLabels(); labelErr == nil && len(labels) > 0 {
 		info["sensitivityLabels"] = labels
@@ -16681,7 +16681,7 @@ func (e *businessEngine) verifyOOXImportedSignatures(ctx context.Context, source
 	if ov, ovErr := ooxReader.InspectOverview(ctx); ovErr == nil && !ov.HasSignatures {
 		return nil, nil
 	}
-	sigs, err := ooxReader.VerifyDigitalSignaturesWithOptions(ctx, ooxVerifyOpts)
+	sigs, err := ooxReader.VerifyDigitalSignaturesWithOptionsContext(ctx, ooxVerifyOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -16799,7 +16799,7 @@ func (e *businessEngine) inspectOfficeSource(args []platformValue) (any, error) 
 		if needCells && wb != nil {
 			var target *ooxgo.Sheet
 			if sheetName != "" {
-				target = wb.SheetByName(sheetName)
+				target = wb.FindSheet(sheetName)
 				if target == nil {
 					return nil, fmt.Errorf("sheet %q not found", sheetName)
 				}
@@ -17038,8 +17038,8 @@ func (e *businessEngine) inspectOfficeSource(args []platformValue) (any, error) 
 			if pres.SlideSizeType != "" {
 				pptxData["slideSizeType"] = pres.SlideSizeType
 			}
-			if pres.ShowSpecialPlsOnTitleSlide != nil {
-				pptxData["showSpecialPlsOnTitleSlide"] = *pres.ShowSpecialPlsOnTitleSlide
+			if pres.ShowSpecialPlaceholdersOnTitleSlide != nil {
+				pptxData["showSpecialPlsOnTitleSlide"] = *pres.ShowSpecialPlaceholdersOnTitleSlide
 			}
 			if pres.RTL {
 				pptxData["rtl"] = true

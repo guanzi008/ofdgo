@@ -4,6 +4,7 @@ const BROWSER_PRINT_DESTROYED_TIMEOUT_MS = 60000;
 const BROWSER_PRINT_FALLBACK_DELAY_MS = 800;
 const PRINT_PREVIEW_LRU_LIMIT = 8;
 const PRINT_MOUNT_BATCH_SIZE = 12;
+const COMMON_PAPERS = ["A4", "A3", "A5", "B5", "ISO B5", "B4", "ISO B4", "Letter", "Legal"];
 let printQueue = Promise.resolve();
 let printInstanceSequence = 0;
 
@@ -119,7 +120,7 @@ export class PrintDialog {
 					for (const img of this.root.querySelectorAll("img")) img.src = "";
 				}
 				delete this.root.dataset.printOwner;
-				this.root.textContent = "请先在OFDGo中打开打印预览，准备完整文档后打印。";
+				this.root.textContent = "请先在OFDGo中打开打印预览，准备完整文档后打印";
 			}
 		};
 		window.addEventListener("afterprint", this.afterPrint);
@@ -159,12 +160,24 @@ export class PrintDialog {
 	isDevice() { return this.el.Printer.value.startsWith("device:"); }
 	manual() { return this.el.Duplex.value.startsWith("manual"); }
 
-	createPaperOption(paper) {
-		const option = new Option(paper.name, paper.id ? `id:${paper.id}` : `${paper.width},${paper.height}`);
-		option.dataset.paperId = paper.id || "";
-		option.dataset.width = String(paper.width);
-		option.dataset.height = String(paper.height);
-		return option;
+	setDevicePapers(profile) {
+		const order = name => {
+			const index = COMMON_PAPERS.indexOf(name);
+			return index < 0 ? COMMON_PAPERS.length : index;
+		};
+		const names = new Intl.Collator(undefined, { numeric: true });
+		const papers = [...profile.papers].sort((a, b) => order(a.name) - order(b.name) || names.compare(a.name, b.name));
+		const options = papers.map(paper => {
+			const size = `${paper.width} × ${paper.height} mm`;
+			const option = new Option(paper.name || size, paper.id ? `id:${paper.id}` : `${paper.width},${paper.height}`);
+			option.title = size;
+			option.dataset.paperId = paper.id || "";
+			option.dataset.width = String(paper.width);
+			option.dataset.height = String(paper.height);
+			return option;
+		});
+		if (profile.customPaper) options.push(new Option("自定尺寸", "custom"));
+		this.el.Paper.replaceChildren(...options);
 	}
 
 	selectPaper(options, customPaper) {
@@ -327,8 +340,7 @@ export class PrintDialog {
 				const profile = await this.nativeHost.call("print.query", {printer:this.el.Printer.value.slice(7), copies:1, duplex:"simplex"});
 				if (!this.current(sequence)) return;
 				this.profile = profile;
-				this.el.Paper.replaceChildren(...profile.papers.map(paper => this.createPaperOption(paper)));
-				if (profile.customPaper) this.el.Paper.add(new Option("自定尺寸", "custom"));
+				this.setDevicePapers(profile);
 				if (!this.selectPaper(profile.options, profile.customPaper)) throw new Error("设备默认纸张不在支持列表中");
 				this.el.Orientation.value = profile.options.orientation;
 				this.el.Copies.max = Math.min(999, profile.maxCopies || 999);
@@ -387,8 +399,7 @@ export class PrintDialog {
 		const currentPaper = el.Paper.value;
 		const currentWidth = el.Width.value;
 		const currentHeight = el.Height.value;
-		el.Paper.replaceChildren(...after.papers.map(paper => this.createPaperOption(paper)));
-		if (after.customPaper) el.Paper.add(new Option("自定尺寸", "custom"));
+		this.setDevicePapers(after);
 		const paperChanged = !before || (after.options.paperId || "") !== (before.options.paperId || "") || after.options.width !== before.options.width || after.options.height !== before.options.height;
 		if (!paperChanged) {
 			el.Paper.value = currentPaper;
@@ -761,6 +772,7 @@ export class PrintDialog {
 			style.textContent = this.layout.sides.map((side, i) => `@page ofdgoPrint${i}{size:${side.width}mm ${side.height}mm;margin:0}`).join("");
 			this.root.append(style);
 			const raster = this.el.Raster.checked || this.el.Grayscale.checked;
+			const gtkPrint = job.deviceOptions && navigator.userAgent.includes("Linux");
 			const sides = this.layout.sides;
 			const layout = this.layout;
 			const concurrency = Math.min(sides.length, raster ? 4 : 6);
@@ -841,6 +853,12 @@ export class PrintDialog {
 					img.src = url;
 					section.append(img);
 					section.style.cssText = `page:ofdgoPrint${i};width:${side.width}mm;height:${side.height}mm`;
+					if (gtkPrint) {
+						// WebKitGTK 分页时会把纸面高度向下取整，留出取整误差，避免多打一页。
+						section.style.maxHeight = `calc(${side.height}mm - 3px)`;
+						img.style.objectFit = "contain";
+						img.style.objectPosition = "left top";
+					}
 					if (deferDecode) {
 						if (!img.complete) await loaded;
 					} else {

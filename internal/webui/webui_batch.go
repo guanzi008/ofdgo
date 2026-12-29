@@ -62,6 +62,12 @@ type compositeDeleteGroup struct {
 	beforeTotal int
 }
 
+// batchAppearanceGroup 记录跨容器外观应用时按父路径聚合的复合或模板成员索引
+type batchAppearanceGroup struct {
+	path    ofdgo.ObjectPath
+	indexes []int
+}
+
 // batchOpTracker 维护单事务复合批处理过程中的选区追踪、ID映射与按页脏集合
 type batchOpTracker struct {
 	currentIDs     []string
@@ -210,38 +216,6 @@ func readBoxFromOp(op platformValue, nestedKey string) (ofdgo.Box, bool, error) 
 		return ofdgo.Box{}, false, fmt.Errorf("incomplete box coordinates")
 	}
 	return ofdgo.Box{X: x, Y: y, W: w, H: h}, true, nil
-}
-
-// setGraphicObjectVisible 就地修改图形对象的显隐标志指针
-// 入参: object 图形对象指针, visible 目标可见状态
-// 返回: error 不支持的类型错误
-func setGraphicObjectVisible(object *ofdgo.GraphicObject, visible bool) error {
-	v := visible
-	switch object.Type {
-	case "TextObject":
-		if object.TextObject == nil {
-			return fmt.Errorf("text object is nil")
-		}
-		object.TextObject.Visible = &v
-	case "PathObject":
-		if object.PathObject == nil {
-			return fmt.Errorf("path object is nil")
-		}
-		object.PathObject.Visible = &v
-	case "ImageObject":
-		if object.ImageObject == nil {
-			return fmt.Errorf("image object is nil")
-		}
-		object.ImageObject.Visible = &v
-	case "CompositeObject":
-		if object.CompositeObject == nil {
-			return fmt.Errorf("composite object is nil")
-		}
-		object.CompositeObject.Visible = &v
-	default:
-		return fmt.Errorf("unsupported object type %q for visible", object.Type)
-	}
-	return nil
 }
 
 // applyBatchIDStepDetail 按单步结构变换映射对象标识并指示对象是否仍然存活
@@ -639,6 +613,10 @@ func (e *businessEngine) parseBatchAppearance(op platformValue) (ofdgo.ObjectApp
 		src = nested
 	}
 	style := e.objectStyle(src)
+	if vField := src.Get("visible"); !isNilValue(vField) && vField.Type() == platformTypeBoolean {
+		v := vField.Bool()
+		style.Visible = &v
+	}
 	if style.Alpha == nil {
 		if f, ok, err := readFiniteFloat(src.Get("opacity"), "opacity"); err != nil {
 			return ofdgo.ObjectAppearance{}, err
@@ -1279,63 +1257,15 @@ func (e *businessEngine) applyBatchTextOp(page int, ids []string, scope objectOp
 		}
 		return e.currentEditor.StyleCompositeText(page, path, indexes, style)
 	}
-	id := ids[0]
-	object, err := e.currentEditor.Object(page, id)
-	if err != nil {
-		return err
-	}
-	if object.Type != "TextObject" || object.TextObject == nil {
-		return fmt.Errorf("object %q is not text", id)
-	}
-	if len(fontData) > 0 {
-		value := object.TextObject.Text()
-		if hasText {
-			value = textField.String()
-		}
-		if err := e.checkFontGlyphs(fontData, value); err != nil {
-			return err
-		}
-		object.TextObject.Font, err = e.currentEditor.AddFont(ofdgo.FontFile{Data: fontData}, 0)
-		if err != nil {
-			return err
-		}
-	}
+	textValue := ""
 	if hasText {
-		effSize := object.TextObject.Size
-		if hasSize && size > 0 {
-			effSize = size
-		}
-		if effSize == object.TextObject.Size || reflow {
-			style := ofdgo.TextStyle{Reflow: reflow}
-			if reflow {
-				style.Size = effSize
-			}
-			if len(fontData) > 0 {
-				style.Font = object.TextObject.Font
-			}
-			if hasColor {
-				var fill ofdgo.FillColor
-				if err := e.setEditorColor(&fill, colorField.String()); err != nil {
-					return err
-				}
-				style.Color = fill.Value
-			}
-			return e.currentEditor.UpdateTextContent(page, id, textField.String(), style)
-		}
-		object.TextObject.Size = effSize
-		_, layout := object.TextObject.TextLayout()
-		if err := e.currentEditor.LayoutText(object.TextObject, textField.String(), layout); err != nil {
-			return err
-		}
-	} else if hasSize && size > 0 {
-		object.TextObject.Size = size
+		textValue = textField.String()
 	}
+	colorHex := ""
 	if hasColor {
-		if err := e.setTextColor(object.TextObject, colorField.String()); err != nil {
-			return err
-		}
+		colorHex = colorField.String()
 	}
-	return e.currentEditor.UpdateObject(page, id, object)
+	return e.applyTopLevelTextUpdate(page, ids[0], hasText, textValue, fontData, hasSize && size > 0, size, hasColor, colorHex, reflow)
 }
 
 // applyBatchStyleTextOp 在事务中批量修改纯文本与富文本的字体、字号和颜色
@@ -1346,7 +1276,7 @@ func (e *businessEngine) applyBatchStyleTextOp(page int, ids []string, op platfo
 	if err != nil {
 		return err
 	}
-	style := ofdgo.TextStyle{Size: size}
+	style := ofdgo.TextStyle{Size: size, Reflow: optionalBool(op.Get("reflow"))}
 	fontData, err := e.readOpBytes(op.Get("fontData"))
 	if err != nil {
 		return err
@@ -1915,19 +1845,101 @@ func (e *businessEngine) applyBatchStyleOp(page int, ids []string, scope objectO
 		if err != nil {
 			return err
 		}
+		if appearance.SetLink || appearance.Border != nil || appearance.FillPattern != nil || appearance.StrokePattern != nil {
+			return e.applySelectionAppearance(page, paths, appearance)
+		}
 		return e.currentEditor.StyleTargets(page, paths, appearance.Style)
 	}
 	return e.currentEditor.ApplyAppearance(page, ids, appearance)
 }
 
-// applyBatchVisibleOp 在事务中修改顶层对象、复合子路径、模板及批注路径的显隐状态
+// applySelectionAppearance 在跨容器选区上原子应用含链接、图片边框或图案布局的完整外观增量
+// 入参: page 零基页码, paths 目标对象路径切片, appearance 完整外观增量
+// 返回: error 路径校验或外观应用错误
+func (e *businessEngine) applySelectionAppearance(page int, paths []ofdgo.ObjectPath, appearance ofdgo.ObjectAppearance) error {
+	var objects, annotations []string
+	var groups []batchAppearanceGroup
+	for i, path := range paths {
+		kinds := 0
+		if path.ID != "" {
+			kinds++
+		}
+		if path.Template != "" {
+			kinds++
+		}
+		if path.Annotation != "" {
+			kinds++
+		}
+		if path.Signature != "" || kinds != 1 || path.Template != "" && len(path.Children) == 0 || slices.ContainsFunc(path.Children, func(index int) bool { return index < 0 }) {
+			return fmt.Errorf("选区包含不支持设置外观的对象路径")
+		}
+		for _, other := range paths[:i] {
+			length := min(len(path.Children), len(other.Children))
+			if path.ID == other.ID && path.Template == other.Template && path.Annotation == other.Annotation && slices.Equal(path.Children[:length], other.Children[:length]) {
+				return fmt.Errorf("选区对象路径存在重叠")
+			}
+		}
+		if len(path.Children) == 0 {
+			if path.Annotation != "" {
+				annotations = append(annotations, path.Annotation)
+			} else {
+				objects = append(objects, path.ID)
+			}
+			continue
+		}
+		index := path.Children[len(path.Children)-1]
+		parent := ofdgo.ObjectPath{ID: path.ID, Template: path.Template, Annotation: path.Annotation, Children: slices.Clone(path.Children[:len(path.Children)-1])}
+		groupIdx := slices.IndexFunc(groups, func(group batchAppearanceGroup) bool {
+			return parent.ID == group.path.ID && parent.Template == group.path.Template && parent.Annotation == group.path.Annotation && slices.Equal(parent.Children, group.path.Children)
+		})
+		if groupIdx < 0 {
+			groups = append(groups, batchAppearanceGroup{path: parent, indexes: []int{index}})
+		} else {
+			groups[groupIdx].indexes = append(groups[groupIdx].indexes, index)
+		}
+	}
+	return e.currentEditor.Transaction(func(editor *ofdgo.Editor) error {
+		for _, group := range groups {
+			if err := editor.ApplyCompositeAppearance(page, group.path, group.indexes, appearance); err != nil {
+				return err
+			}
+		}
+		if len(objects) != 0 {
+			if err := editor.ApplyAppearance(page, objects, appearance); err != nil {
+				return err
+			}
+		}
+		for _, id := range annotations {
+			path := ofdgo.ObjectPath{Annotation: id}
+			count, err := editor.CompositeObjectCount(page, path)
+			if err != nil {
+				return err
+			}
+			if count == 0 {
+				return fmt.Errorf("批注%q不包含可设置外观的成员", id)
+			}
+			indexes := make([]int, count)
+			for i := range indexes {
+				indexes[i] = i
+			}
+			if err := editor.ApplyCompositeAppearance(page, path, indexes, appearance); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// applyBatchVisibleOp 在事务中无损修改顶层对象、复合子路径、模板及批注路径的显隐状态
 // 入参: page 页码, ids 对象ID列表, scope 作用域, visible 目标可见状态
 // 返回: error 执行错误
 func (e *businessEngine) applyBatchVisibleOp(page int, ids []string, scope objectOpScope, visible bool) error {
-	alpha := 0
-	if visible {
-		alpha = 255
+	for _, id := range ids {
+		if strings.HasPrefix(id, "signature:") {
+			return fmt.Errorf("signature %q does not support visible", id)
+		}
 	}
+	style := ofdgo.ObjectStyle{Visible: &visible}
 	if scope.mode == "composite" {
 		path, err := e.compositePath(scope.scope)
 		if err != nil {
@@ -1937,57 +1949,16 @@ func (e *businessEngine) applyBatchVisibleOp(page int, ids []string, scope objec
 		if err != nil {
 			return err
 		}
-		return e.currentEditor.StyleCompositeObjects(page, path, indexes, ofdgo.ObjectStyle{Alpha: &alpha})
+		return e.currentEditor.StyleCompositeObjects(page, path, indexes, style)
 	}
 	if scope.mode == "selection" {
-		var topIDs []string
-		var scopedIDs []string
-		for _, id := range ids {
-			if strings.HasPrefix(id, "signature:") {
-				return fmt.Errorf("signature %q does not support visible", id)
-			}
-			if strings.Contains(id, "/") || strings.HasPrefix(id, "annotation:") || strings.HasPrefix(id, "template:") {
-				scopedIDs = append(scopedIDs, id)
-			} else {
-				topIDs = append(topIDs, id)
-			}
-		}
-		for _, id := range topIDs {
-			object, err := e.currentEditor.Object(page, id)
-			if err != nil {
-				return err
-			}
-			if err := setGraphicObjectVisible(&object, visible); err != nil {
-				return err
-			}
-			if err := e.currentEditor.UpdateObject(page, id, object); err != nil {
-				return err
-			}
-		}
-		if len(scopedIDs) > 0 {
-			paths, err := e.editorTargetPaths(scopedIDs)
-			if err != nil {
-				return err
-			}
-			if err := e.currentEditor.StyleTargets(page, paths, ofdgo.ObjectStyle{Alpha: &alpha}); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	for _, id := range ids {
-		object, err := e.currentEditor.Object(page, id)
+		paths, err := e.editorTargetPaths(ids)
 		if err != nil {
 			return err
 		}
-		if err := setGraphicObjectVisible(&object, visible); err != nil {
-			return err
-		}
-		if err := e.currentEditor.UpdateObject(page, id, object); err != nil {
-			return err
-		}
+		return e.currentEditor.StyleTargets(page, paths, style)
 	}
-	return nil
+	return e.currentEditor.StyleObjects(page, ids, style)
 }
 
 // applyBatchActionsOp 在事务中替换指定对象列表的动作集合

@@ -34,9 +34,9 @@ import (
 
 // 单作业载荷超限及作业取消与中止原因错误
 var (
-	errSpoolLimitExceeded = errors.New("print job payload exceeds size limit")
-	errJobCanceled        = errors.New("print job canceled")
-	errJobAborted         = errors.New("print job aborted")
+	errSpoolLimitExceeded = errors.New("打印作业载荷超出大小限制")
+	errJobCanceled        = errors.New("打印作业已取消")
+	errJobAborted         = errors.New("打印作业已中止")
 )
 
 // parseEndpointPath 校验并提取IPP端点基础路径及可选作业编号尾部
@@ -567,13 +567,6 @@ func (s *Server) handleFormatFailure(id int32, jobCtx context.Context, declaredF
 		return statusClientFormatNotSupp
 	}
 	return statusClientDocumentFormatError
-}
-
-// spoolPayload 将HTTP流中的文档载荷按可选字节配额流式写入临时文件，实时响应取消并清理临时文件
-// 入参: ctx 取消上下文, path 临时文件路径, r 文档载荷流, appendMode 是否追加, limit 本次最大允许写入字节数（0表示不限制）
-// 返回: int64 本次写入字节数, error 写入、取消或超限错误
-func (s *Server) spoolPayload(ctx context.Context, path string, r io.Reader, appendMode bool, limit int64) (int64, error) {
-	return s.spoolPayloadWithLimit(ctx, path, r, appendMode, limit, limit != 0)
 }
 
 // spoolPayloadWithLimit 按显式限流开关将文档载荷流式写入临时文件，剩余配额为0时仍允许0字节EOF收尾

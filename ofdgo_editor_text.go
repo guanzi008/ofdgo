@@ -38,6 +38,9 @@ const textTagType = "OFDGo.Text"
 // textNamespace 标识普通文字编辑语义的命名空间，版本仅随不兼容的语义变更升级
 const textNamespace = "https://ofdgo.aite.me/ns/text/1"
 
+// richSyntheticBoldAdvanceRatio 与OOXGo合成粗体对齐的单字步进增量比例
+const richSyntheticBoldAdvanceRatio = 0.032
+
 // errNoTextReplaced 内部事务回滚哨兵，用于零替换时避免残留无用字体和空撤销记录
 var errNoTextReplaced = errors.New("no text replaced")
 
@@ -59,20 +62,22 @@ type MissingGlyphError struct {
 // LeftIndent和RightIndent为左右缩进，FirstLineIndent为每段首行相对左缩进的偏移，单位为毫米
 // AutoBidi自动识别双向文字并启用塑形，零值保持显式换行和左对齐
 // AutoSpace启用中日韩文字与拉丁字母数字间的自动微距，CompressPunct启用东亚全角标点挤压
+// SyntheticBoldAdvance启用与合成粗体对齐的字符步进增量，仅对非真粗体字库的粗体文字（TextObject的Weight>=600或RichText的Bold）生效，避免无独立粗体字库在重排时整体缩窄
 type TextLayout struct {
-	AutoBidi        bool
-	AutoSpace       bool
-	CompressPunct   bool
-	Shape           bool
-	Shaping         TextShapeOptions
-	Wrap            bool
-	Align           string
-	LineHeight      float64
-	LetterSpacing   float64
-	WordSpacing     float64
-	LeftIndent      float64
-	RightIndent     float64
-	FirstLineIndent float64
+	AutoBidi             bool
+	AutoSpace            bool
+	CompressPunct        bool
+	SyntheticBoldAdvance bool
+	Shape                bool
+	Shaping              TextShapeOptions
+	Wrap                 bool
+	Align                string
+	LineHeight           float64
+	LetterSpacing        float64
+	WordSpacing          float64
+	LeftIndent           float64
+	RightIndent          float64
+	FirstLineIndent      float64
 }
 
 // TextStyle 文字样式增量
@@ -479,19 +484,34 @@ func breakTextLinesWithOptions(runes []rune, sizes, advances []float64, width fl
 			length := sums[visible] - sums[start]
 			if visible > start {
 				length -= spacing
+				if (autoSpace || compressPunct) && visible < len(runes) && work[visible-1] != advances[visible-1] {
+					length -= work[visible-1] - advances[visible-1]
+				}
 			}
 			if length > available && end > start {
 				var subSizes []float64
 				if len(sizes) >= visible {
 					subSizes = sizes[start:visible]
 				}
-				if compressPunct && eastAsianLinePunctCompressCap(runes[start:visible], subSizes, work[start:visible]) >= length-available {
-					end = candidate
-					next++
-					if breaks[end] {
-						legal = end
+				if compressPunct {
+					saved, restored := 0.0, false
+					if visible > start && visible < len(runes) && work[visible-1] != advances[visible-1] {
+						saved = work[visible-1]
+						work[visible-1] = advances[visible-1]
+						restored = true
 					}
-					continue
+					capW := eastAsianLinePunctCompressCap(runes[start:visible], subSizes, work[start:visible])
+					if restored {
+						work[visible-1] = saved
+					}
+					if capW >= length-available {
+						end = candidate
+						next++
+						if breaks[end] {
+							legal = end
+						}
+						continue
+					}
 				}
 				break
 			}
@@ -1066,54 +1086,6 @@ func (e *MissingGlyphError) Error() string {
 	return msg
 }
 
-// enrichMissingGlyphError 为缺字错误补充字体名称与可选出错位置信息
-// 入参: err 原始错误, location 可选出错位置描述
-// 返回: error 补充后的错误
-func (e *Editor) enrichMissingGlyphError(err error, location string) error {
-	var missing *MissingGlyphError
-	if !errors.As(err, &missing) || missing == nil {
-		return err
-	}
-	if missing.FontName == "" && missing.FontID != "" {
-		missing.FontName = e.fontDisplayName(missing.FontID)
-	}
-	if missing.Location == "" && location != "" {
-		missing.Location = location
-	}
-	return err
-}
-
-// fontDisplayName 根据字体资源标识解析可读字体名
-// 入参: id 字体资源标识
-// 返回: string 字体名称（未找到时为空）
-func (e *Editor) fontDisplayName(id string) string {
-	key := editorResourceID(id)
-	if key == "" {
-		return ""
-	}
-	for _, res := range e.resources {
-		if res.font != nil && editorResourceID(res.font.ID) == key {
-			if name := strings.TrimSpace(res.font.FontName); name != "" {
-				return name
-			}
-			return strings.TrimSpace(res.font.FamilyName)
-		}
-	}
-	if e.source != nil && e.source.reader != nil {
-		if fonts, err := e.source.reader.DocumentFonts(); err == nil {
-			for _, f := range fonts {
-				if editorResourceID(f.ID) == key {
-					if name := strings.TrimSpace(f.FontName); name != "" {
-						return name
-					}
-					return strings.TrimSpace(f.FamilyName)
-				}
-			}
-		}
-	}
-	return ""
-}
-
 // StyleText 原子更新同页文字样式，全部校验通过后提交一次撤销记录
 // 已知段落重新排版；原布局未知时替换字体和颜色保留坐标，不允许自动调整字号
 // 入参: page 页面索引, ids 文字对象标识, style 样式增量
@@ -1169,6 +1141,7 @@ func (e *Editor) UpdateTextContent(page int, id, value string, style TextStyle) 
 			e.restoreResources(rollback)
 		}
 	}()
+	before := cloneEditorData(*object.TextObject)
 	reflow := style.Reflow
 	if reflow {
 		if object.TextObject.ReadDirection != 0 || object.TextObject.CharDirection != 0 {
@@ -1184,11 +1157,20 @@ func (e *Editor) UpdateTextContent(page int, id, value string, style TextStyle) 
 		if capability.LayoutKnown {
 			_, layout = object.TextObject.TextLayout()
 		}
-		if err := e.LayoutText(object.TextObject, value, layout); err != nil {
+		if err := e.layoutTextPreservingOrigin(object.TextObject, value, layout, before); err != nil {
 			return err
 		}
 		style.Font, style.Size = "", 0
 		style.Reflow = false
+	}
+	if capability.LayoutKnown && !reflow && (style.Font != "" || style.Size != 0) {
+		if style.Font != "" {
+			object.TextObject.Font = style.Font
+		}
+		if style.Size != 0 {
+			object.TextObject.Size = style.Size
+		}
+		style.Font, style.Size = "", 0
 	}
 	if !capability.LayoutKnown && !reflow && style.Font != "" {
 		if err := e.RewriteTextWithFont(object.TextObject, value, style.Font); err != nil {
@@ -1206,7 +1188,7 @@ func (e *Editor) UpdateTextContent(page int, id, value string, style TextStyle) 
 	}
 	if capability.LayoutKnown {
 		_, layout := text.TextLayout()
-		err = e.LayoutText(text, value, layout)
+		err = e.layoutTextPreservingOrigin(text, value, layout, before)
 	} else {
 		err = e.RewriteText(text, value)
 	}
@@ -2067,6 +2049,54 @@ func (obj TextObject) textMetadata() (string, error) {
 	return string(data), err
 }
 
+// enrichMissingGlyphError 为缺字错误补充字体名称与可选出错位置信息
+// 入参: err 原始错误, location 可选出错位置描述
+// 返回: error 补充后的错误
+func (e *Editor) enrichMissingGlyphError(err error, location string) error {
+	var missing *MissingGlyphError
+	if !errors.As(err, &missing) || missing == nil {
+		return err
+	}
+	if missing.FontName == "" && missing.FontID != "" {
+		missing.FontName = e.fontDisplayName(missing.FontID)
+	}
+	if missing.Location == "" && location != "" {
+		missing.Location = location
+	}
+	return err
+}
+
+// fontDisplayName 根据字体资源标识解析可读字体名
+// 入参: id 字体资源标识
+// 返回: string 字体名称（未找到时为空）
+func (e *Editor) fontDisplayName(id string) string {
+	key := editorResourceID(id)
+	if key == "" {
+		return ""
+	}
+	for _, res := range e.resources {
+		if res.font != nil && editorResourceID(res.font.ID) == key {
+			if name := strings.TrimSpace(res.font.FontName); name != "" {
+				return name
+			}
+			return strings.TrimSpace(res.font.FamilyName)
+		}
+	}
+	if e.source != nil && e.source.reader != nil {
+		if fonts, err := e.source.reader.DocumentFonts(); err == nil {
+			for _, f := range fonts {
+				if editorResourceID(f.ID) == key {
+					if name := strings.TrimSpace(f.FontName); name != "" {
+						return name
+					}
+					return strings.TrimSpace(f.FamilyName)
+				}
+			}
+		}
+	}
+	return ""
+}
+
 // styleTextObjects 生成文字样式副本，不提交文档或历史
 // 入参: objects 原文字对象, style 样式增量
 // 返回: []GraphicObject 更新对象, error 错误信息
@@ -2079,6 +2109,7 @@ func (e *Editor) styleTextObjects(objects []GraphicObject, style TextStyle) ([]G
 		}
 		updates[i] = cloneEditorData(object)
 		text := updates[i].TextObject
+		before := cloneEditorData(*text)
 		value, layout := text.TextLayout()
 		known := e.objectOrigin(id) == nil || text.layout != nil
 		if style.Reflow {
@@ -2104,7 +2135,7 @@ func (e *Editor) styleTextObjects(objects []GraphicObject, style TextStyle) ([]G
 			text.Size = style.Size
 		}
 		if known && (fontChanged || sizeChanged || style.Reflow) {
-			if err := e.LayoutText(text, value, layout); err != nil {
+			if err := e.layoutTextPreservingOrigin(text, value, layout, before); err != nil {
 				return nil, err
 			}
 		}
@@ -2828,4 +2859,97 @@ func (e *Editor) findNewPageCompositeID(page int, before map[string]bool) string
 		}
 	}
 	return ""
+}
+
+// textObjectOriginOffset 计算已有文字对象相对默认排版的水平与顶部基线偏移
+// 入参: before 原文字对象快照, nextLayout 目标段落选项
+// 返回: float64 水平偏移dx, float64 垂直基线偏移dy, bool 是否存在有效原始坐标
+func (e *Editor) textObjectOriginOffset(before TextObject, nextLayout TextLayout) (float64, float64, bool) {
+	if len(before.TextCode) == 0 {
+		return 0, 0, false
+	}
+	oldBaseline, hasOldBaseline := 0.0, false
+	computeOldBaseline := func() float64 {
+		if hasOldBaseline {
+			return oldBaseline
+		}
+		oldBaseline = before.Size
+		if font, fErr := e.editorFont(before.Font); fErr == nil && font.UnitsPerEm() > 0 {
+			asc, _, _ := font.VerticalMetrics()
+			oldBaseline = float64(asc) * before.Size / float64(font.UnitsPerEm())
+		}
+		hasOldBaseline = true
+		return oldBaseline
+	}
+	ascent := 0.0
+	if before.TextCode[0].Y == "" {
+		ascent = computeOldBaseline()
+	}
+	resolved := textCodeOrigins(before.TextCode, ascent)
+	originX, okX := firstPositionValue(resolved[0].X)
+	originY, okY := firstPositionValue(resolved[0].Y)
+	if !okX || !okY || !finite(originX) || !finite(originY) {
+		return 0, 0, false
+	}
+	if nextLayout.Align == "center" || nextLayout.Align == "right" {
+		dy := originY - computeOldBaseline()
+		if !finite(dy) {
+			dy = 0
+		}
+		return 0, dy, true
+	}
+	oldValue, oldLayout := before.TextLayout()
+	baseX := oldLayout.LeftIndent + oldLayout.FirstLineIndent
+	probe := cloneEditorData(before)
+	if pErr := e.LayoutText(&probe, oldValue, oldLayout); pErr == nil && len(probe.TextCode) > 0 {
+		if px, ok := firstPositionValue(probe.TextCode[0].X); ok && finite(px) {
+			baseX = px
+		}
+		dy := 0.0
+		if py, ok := firstPositionValue(probe.TextCode[0].Y); ok && finite(py) {
+			dy = originY - py
+		} else {
+			dy = originY - computeOldBaseline()
+		}
+		dx := originX - baseX
+		if !finite(dx) {
+			dx = 0
+		}
+		if !finite(dy) {
+			dy = 0
+		}
+		return dx, dy, true
+	}
+	dy := originY - computeOldBaseline()
+	dx := originX - baseX
+	if oldLayout.Align == "center" || oldLayout.Align == "right" {
+		dx = 0
+	}
+	if !finite(dx) {
+		dx = 0
+	}
+	if !finite(dy) {
+		dy = 0
+	}
+	return dx, dy, true
+}
+
+// layoutTextPreservingOrigin 按目标段落选项重排已有文字并保持原首行偏移与顶部锚点
+// 入参: obj 目标文字对象, value 新文本, layout 目标段落选项, before 重排前文字快照
+// 返回: error 排版或字形错误
+func (e *Editor) layoutTextPreservingOrigin(obj *TextObject, value string, layout TextLayout, before TextObject) error {
+	dx, dy, hasOrigin := e.textObjectOriginOffset(before, layout)
+	if err := e.LayoutText(obj, value, layout); err != nil {
+		return err
+	}
+	if !hasOrigin || len(obj.TextCode) == 0 || (math.Abs(dx) <= 1e-6 && math.Abs(dy) <= 1e-6) {
+		return nil
+	}
+	for i := range obj.TextCode {
+		code := &obj.TextCode[i]
+		cx, _ := strconv.ParseFloat(code.X, 64)
+		cy, _ := strconv.ParseFloat(code.Y, 64)
+		code.X, code.Y = ofdNumber(cx+dx), ofdNumber(cy+dy)
+	}
+	return nil
 }

@@ -246,12 +246,6 @@ func acquireTTInterpreter(base *ttInterpreter) *ttInterpreter {
 	return c
 }
 
-// clone 为单个字形创建独立存储，避免字形顺序和并发改变输出
-// 返回: *ttInterpreter 独立执行器
-func (v *ttInterpreter) clone() *ttInterpreter {
-	return acquireTTInterpreter(v)
-}
-
 // release 清理外部引用并将常规容量执行器归还对象池
 func (v *ttInterpreter) release() {
 	v.storage = nil
@@ -453,16 +447,6 @@ func (v *ttInterpreter) read(values []int32, index int32) int32 {
 		return 0
 	}
 	return values[index]
-}
-
-// write 写入控制值或存储区
-// 入参: values 存储区, index 位置, value 存储值
-func (v *ttInterpreter) write(values []int32, index, value int32) {
-	if index < 0 || int64(index) >= int64(len(values)) {
-		v.err = fmt.Errorf("invalid TrueType storage reference")
-		return
-	}
-	values[index] = value
 }
 
 // move 沿自由向量移动点，使其投影改变指定距离

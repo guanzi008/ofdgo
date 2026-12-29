@@ -184,9 +184,9 @@ const AI_PROMPTS = {
 			"单位与色彩：坐标尺寸用mm，字号行距用pt；页码与表格行列均从1开始；颜色支持#RRGGBB与#RRGGBBAA。",
 			"字体与字符：优先选用[当前状态]列出的可用字体，无匹配时省略font由引擎默认处理，勿臆造字体名；文档内容禁止输出Emoji与生僻装饰符号以免缺字。",
 			"事实与安全：严格以工具真实返回为准，绝不编造；信息脱敏必须用redact_by_pattern，严禁用图形遮挡假脱敏。",
-			"新建与修改：仅未开文档或明确要求另建时调create_document，同轮勿重复新建；改删前先定位，外部散行用edit_paragraph，批量改字用replace_text，表格/发票/批注水印/眉脚/大纲均走对应专用工具，避免删除重建。",
+			"新建与修改：仅未开文档或明确要求另建时调create_document，同轮勿重复新建；改删前先定位，外部散行用edit_paragraph，批量改字用replace_text，表格/发票/批注水印/眉脚/目录均走对应专用工具，避免删除重建。",
 			"排版与续排：成篇文档首选append_flow_content自动分页，长文按章节分批续排（传入上批endPage与cursorY）直至完整交付；封面与自由版式组合图形、条码、SVG、图片、文字及layout_objects，保持层级清晰、留白克制、无重叠截断。",
-			"执行与核验：互不依赖的只读查询可并行调用，写操作顺序执行" + (visionEnabled ? "；复杂排版落位后集中调用一次inspect_page_image巡检并按需微调。" : "。"),
+			"执行与核验：互不依赖的只读查询可并行调用，未编辑Office文档查原生公式、修订、批注回复或备注优先调inspect_office_source；写操作顺序执行" + (visionEnabled ? "；复杂排版落位后集中调用一次inspect_page_image巡检并按需微调。" : "。"),
 			"用简洁中文回复最终结果，不使用表情符号。",
 		];
 		const lines = [
@@ -3020,7 +3020,7 @@ const AI_TOOLS = [
 				const after = ctx.getState();
 				await ctx.navigatePage(Math.max(0, (after.doc?.pageCount || 1) - 1));
 				return {
-					detail: invoice.number ? `号码${invoice.number}` : "已创建",
+					detail: "已创建",
 					result: { ok: true, pageCount: after.doc?.pageCount || 1, invoiceResult: after.doc?.invoiceResult || null },
 				};
 			}
@@ -4015,7 +4015,7 @@ const AI_TOOLS = [
 	},
 	{
 		name: "manage_table",
-		label: a => ({ read: "读取表格", update_cells: "更新表格", style_cells: "美化表格", preset: "美化表格" }[a?.action] || "调整表格"),
+		label: a => ({ read: "读取表格", update_cells: "修改表格", style_cells: "美化表格", preset: "美化表格" }[a?.action] || "编辑表格"),
 		description: "原地读取或修改已有表格（含正文表格与template:<id>/<idx>模板表格；新建表格请用append_flow_content的table块）：支持read读全表、update_cells批量改格、style_cells改底纹/边框/文字样式、insert_row/delete_rows/insert_col/delete_cols、merge/split合并拆分、resize_col/resize_row/distribute_cols/distribute_rows与preset风格。行列均从1开始且第1行包含表头。",
 		parameters: {
 			type: "object",
@@ -4324,8 +4324,8 @@ const AI_TOOLS = [
 				content: { type: "string", description: "条码内容（必填）" },
 				x: { type: "number", description: "左上角X坐标mm（支持0）" },
 				y: { type: "number", description: "左上角Y坐标mm（支持0）" },
-				width: { type: "number", description: "宽度mm（可选；缺省按码制默认：qr 30、code128 50、ean13 38、pdf417 64）" },
-				height: { type: "number", description: "高度mm（可选；缺省按码制默认：qr同width或30、code128 18、ean13 22、pdf417 20）" },
+				width: { type: "number", description: "宽度mm（可选；默认按码制规格：qr 30、code128 50、ean13 38、pdf417 64）" },
+				height: { type: "number", description: "高度mm（可选；默认按码制规格：qr同width或30、code128 18、ean13 22、pdf417 20）" },
 				errorLevel: { type: "string", description: "纠错级别（可选；qr为L/M/Q/H默认M，pdf417为0-8默认2）" },
 				showText: { type: "boolean", description: "code128/ean13是否显示下方矢量明文，默认true" },
 				foreground: { type: "string", description: "前景色#RRGGBB或#RRGGBBAA，默认#000000" },
@@ -4363,7 +4363,7 @@ const AI_TOOLS = [
 		label: a => {
 			if (a?.action === "list") return "读取批注";
 			if (a?.action === "update") return "修改批注";
-			if (a?.action === "delete") return ({ watermark: "清除水印", stamp: "删除印章", highlight: "清除高亮", link: "删除链接" }[a?.kind] || "删除批注");
+			if (a?.action === "delete") return ({ watermark: "删除水印", stamp: "删除印章", highlight: "删除高亮", link: "删除链接" }[a?.kind] || "删除批注");
 			return a?.kind === "highlight" ? "添加高亮" : "添加批注";
 		},
 		description: "查询、添加、修改或删除批注、高亮与水印：list按页/类型列出全文档批注；add在指定页添加高亮或批注；update按页与ID原地修改批注说明/作者；delete按ID精确删除或按kind（如watermark/note/highlight/all）及页码范围单步原子清除。",
@@ -4618,7 +4618,7 @@ const AI_TOOLS = [
 	},
 	{
 		name: "manage_pages",
-		label: a => ({ add: "新增页面", copy: "复制页面", delete: "删除页面", rotate: "旋转页面", resize: "调整尺寸", move: "移动页面" }[a?.action] || "管理页面"),
+		label: a => ({ add: "新增页面", copy: "复制页面", delete: "删除页面", rotate: "旋转页面", resize: "调整尺寸", move: "移动页面" }[a?.action] || "编辑页面"),
 		description: "增删改页面：add(新增空白页)、copy(复制)、delete(删页)、rotate(旋转90/180/270)、resize(改宽高mm)、move(移动到目标页)。",
 		parameters: {
 			type: "object",
@@ -5050,6 +5050,7 @@ const AI_TOOLS = [
 					}
 				}
 				const remainingPlain = plainIDs.filter(tid => !richTargets.includes(tid) && objMap.get(tid)?.type === "TextObject");
+				const canReflowID = tid => objMap.get(tid)?.capabilities?.reflow !== false;
 				if (remainingPlain.length) {
 					if (args.text !== undefined) {
 						const nextText = normalizeModelText(String(args.text));
@@ -5057,15 +5058,16 @@ const AI_TOOLS = [
 						for (const tid of remainingPlain) {
 							assertOpScope("text", [tid]);
 							const plainObj = objMap.get(tid);
-							let curSize = ptToMM(args.fontSize);
-							if (!curSize && plainObj?.size) curSize = plainObj.size;
-							const effSize = curSize || ptToMM(10.5);
+							const explicitSize = ptToMM(args.fontSize);
+							const sizeChanged = Boolean(explicitSize > 0 && (!plainObj?.size || Math.abs(explicitSize - plainObj.size) > 1e-4));
+							const hasLayoutChange = args.align !== undefined || args.lineHeight !== undefined || args.letterSpacing !== undefined;
+							const needReflow = Boolean(canReflowID(tid) && (sizeChanged || hasLayoutChange || plainObj?.capabilities?.layoutKnown));
 							const op = {
 								op: "text",
 								id: tid,
 								text: nextText,
-								size: effSize,
-								reflow: true,
+								reflow: needReflow,
+								...(explicitSize > 0 ? { size: explicitSize } : {}),
 								...(explicitFontBytes ? { fontData: explicitFontBytes } : {}),
 								...(args.color ? { color: String(args.color) } : {}),
 							};
@@ -5088,7 +5090,11 @@ const AI_TOOLS = [
 					if (typeof args.underline === "boolean") fmtPatch.underline = args.underline;
 					if (typeof args.strikeout === "boolean") fmtPatch.strikeout = args.strikeout;
 					if (Object.keys(fmtPatch).length) {
-						ops.push({ op: "formatText", ids: remainingPlain, patch: JSON.stringify(fmtPatch), reflow: true });
+						const affectsMetrics = fmtPatch.size !== undefined || fmtPatch.bold !== undefined || fmtPatch.italic !== undefined;
+						const reflowIDs = affectsMetrics ? remainingPlain.filter(tid => objMap.get(tid)?.capabilities?.layoutKnown && canReflowID(tid)) : [];
+						const keepIDs = reflowIDs.length ? remainingPlain.filter(tid => !reflowIDs.includes(tid)) : remainingPlain;
+						if (keepIDs.length) ops.push({ op: "formatText", ids: keepIDs, patch: JSON.stringify(fmtPatch), reflow: false });
+						if (reflowIDs.length) ops.push({ op: "formatText", ids: reflowIDs, patch: JSON.stringify(fmtPatch), reflow: true });
 					}
 					if (args.align !== undefined || args.lineHeight !== undefined || args.letterSpacing !== undefined) {
 						const layoutPatch = {};
@@ -5431,12 +5437,48 @@ const AI_TOOLS = [
 			}
 			if (ops.length) {
 				const attemptedFonts = new Set();
+				let retriedReflow = false;
 				let ok = false;
 				while (true) {
 					try {
 						ok = await ctx.changeDocument("ofdgoApplyObjectOps", pageIdx, ops);
 						break;
 					} catch (err) {
+						if (!retriedReflow && err?.reasonCode === "layoutRequired") {
+							const canReflow = tid => objMap.get(tid)?.capabilities?.reflow !== false;
+							let upgraded = false;
+							for (let i = 0; i < ops.length; i++) {
+								const op = ops[i];
+								if (op.op === "text" && !op.reflow && canReflow(op.id)) {
+									op.reflow = true;
+									upgraded = true;
+								} else if ((op.op === "formatText" || op.op === "styleText") && !op.reflow && Array.isArray(op.ids)) {
+									let isOnlyColor = false;
+									if (op.op === "formatText") {
+										try {
+											const keys = Object.keys(JSON.parse(op.patch || "{}"));
+											isOnlyColor = keys.length > 0 && keys.every(k => k === "color");
+										} catch {}
+									}
+									if (isOnlyColor) continue;
+									const eligible = op.ids.filter(canReflow);
+									if (!eligible.length) continue;
+									if (eligible.length === op.ids.length) {
+										op.reflow = true;
+									} else {
+										const rest = op.ids.filter(tid => !canReflow(tid));
+										op.ids = rest;
+										ops.splice(i + 1, 0, { ...op, ids: eligible, reflow: true });
+										i++;
+									}
+									upgraded = true;
+								}
+							}
+							if (upgraded) {
+								retriedReflow = true;
+								continue;
+							}
+						}
 						const fontID = err?.missingGlyphs?.fontID;
 						if (!fontID || attemptedFonts.has(fontID) || !fontRecoverySpecs.length) throw formatMissingGlyphError(err);
 						attemptedFonts.add(fontID);
@@ -7499,8 +7541,63 @@ function buildMarkdownBlockNode(blk) {
 	return p;
 }
 
+function canAppendInlineMarkdownSuffix(prevText, nextText, suffix) {
+	if (!suffix || suffix.includes("\n")) return false;
+	if (!/[*`]/.test(suffix)) return true;
+	const pattern = /(\*\*([^*\n]+)\*\*|`([^`\n]+)`)/g;
+	for (const match of nextText.matchAll(pattern)) {
+		if (match.index + match[0].length > prevText.length) return false;
+	}
+	return true;
+}
+
 function patchMarkdownBlockInPlace(node, prevBlk, nextBlk) {
 	if (!node || !prevBlk || !nextBlk || prevBlk.type !== nextBlk.type) return false;
+	if (nextBlk.type === "p") {
+		if (node.tagName !== "P") return false;
+		const prevLines = prevBlk.lines;
+		const nextLines = nextBlk.lines;
+		if (!Array.isArray(prevLines) || !Array.isArray(nextLines) || !prevLines.length || nextLines.length < prevLines.length) return false;
+		const fixedCount = prevLines.length - 1;
+		for (let idx = 0; idx < fixedCount; idx++) {
+			if (prevLines[idx] !== nextLines[idx]) return false;
+		}
+		let brCount = 0;
+		let lastBr = null;
+		for (let child = node.firstChild; child; child = child.nextSibling) {
+			if (child.nodeType === 1 && child.tagName === "BR") {
+				brCount++;
+				lastBr = child;
+			}
+		}
+		if (brCount !== fixedCount) return false;
+		const prevLast = prevLines[fixedCount];
+		const nextLast = nextLines[fixedCount];
+		if (prevLast !== nextLast) {
+			const suffix = nextLast.startsWith(prevLast) ? nextLast.slice(prevLast.length) : "";
+			if (canAppendInlineMarkdownSuffix(prevLast, nextLast, suffix)) {
+				if (node.lastChild?.nodeType === 3) node.lastChild.appendData(suffix);
+				else node.append(document.createTextNode(suffix));
+			} else {
+				let cur = lastBr ? lastBr.nextSibling : node.firstChild;
+				while (cur) {
+					const next = cur.nextSibling;
+					cur.remove();
+					cur = next;
+				}
+				appendInlineMarkdown(node, nextLast);
+			}
+		}
+		if (nextLines.length > prevLines.length) {
+			const frag = document.createDocumentFragment();
+			for (let idx = prevLines.length; idx < nextLines.length; idx++) {
+				frag.append(document.createElement("br"));
+				appendInlineMarkdown(frag, nextLines[idx]);
+			}
+			node.append(frag);
+		}
+		return true;
+	}
 	if (nextBlk.type === "pre") {
 		if (!nextBlk.content.startsWith(prevBlk.content)) return false;
 		const codeEl = node.tagName === "PRE" ? node.firstElementChild : null;
@@ -7648,13 +7745,21 @@ function createMarkdownStreamRenderer(container) {
 				tailPrefix++;
 			}
 			const keepTotal = committedCount + tailPrefix;
-			const canPatchTailInPlace = tailBlocks.length > 0
-				&& tailPrefix === tailBlocks.length - 1
-				&& existingTailLen === tailBlocks.length
+			const canPatchTailInPlace = existingTailLen > 0
+				&& tailPrefix === existingTailLen - 1
+				&& tailBlocks.length >= existingTailLen
 				&& container.childNodes.length === committedCount + existingTailLen
 				&& patchMarkdownBlockInPlace(container.lastChild, prevTailBlocks[tailPrefix], tailBlocks[tailPrefix]);
 			if (canPatchTailInPlace) {
 				prevKeys[keepTotal] = tailBlocks[tailPrefix].key;
+				if (tailBlocks.length > existingTailLen) {
+					const frag = document.createDocumentFragment();
+					for (let i = existingTailLen; i < tailBlocks.length; i++) {
+						frag.append(buildMarkdownBlockNode(tailBlocks[i]));
+						prevKeys.push(tailBlocks[i].key);
+					}
+					container.append(frag);
+				}
 				prevTailBlocks = tailBlocks;
 			} else {
 				while (container.childNodes.length > keepTotal) container.lastChild.remove();
@@ -8971,7 +9076,7 @@ class AssistantController {
 						}
 						const label = formatToolLabel(tc.name, tc.args);
 						if (tc.parseError) {
-							this.appendStepNote(stepsWrap, "failed", `${label} · 参数截断，自动续写`, ts);
+							this.appendStepNote(stepsWrap, "failed", `${label} · 参数截断`, ts);
 							rawToolOutputs.push({ tc, outputObj: { error: AI_PROMPTS.truncatedToolArgsError }, imageBase64: "", isError: true, passthrough: false });
 							continue;
 						}
@@ -9051,7 +9156,7 @@ class AssistantController {
 				let haltNote = "";
 				if (abortController.signal.aborted) haltNote = "任务中止 · 已停止";
 				else if (tabClosed) haltNote = "任务中止 · 标签关闭";
-				else if (consecutiveErrorCount >= MAX_CONSECUTIVE_TOOL_ERRORS) haltNote = "任务中止 · 连续错误熔断";
+				else if (consecutiveErrorCount >= MAX_CONSECUTIVE_TOOL_ERRORS) haltNote = "任务中止 · 连续失败";
 				if (haltNote) {
 					this.appendStepNote(stepsWrap, "skipped", haltNote, ts);
 					if (protocol === "anthropic") {
@@ -9078,7 +9183,7 @@ class AssistantController {
 			if (err?.name === "AbortError") {
 				this.appendStepNote(stepsWrap, "skipped", "任务中止 · 已停止", ts);
 			} else if (isContextOverflowError(err)) {
-				this.appendStepNote(stepsWrap, "failed", "请求失败 · 上下文超限，请清空", ts);
+				this.appendStepNote(stepsWrap, "failed", "请求失败 · 上下文超限", ts);
 			} else {
 				this.appendStepNote(stepsWrap, "failed", `请求失败 · ${parseAPIError(err?.message || err, err?.status)}`, ts);
 			}
